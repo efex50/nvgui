@@ -1,0 +1,1832 @@
+//! Oturum tarafı canvas sunucusu (`CanvasServer`).
+//!
+//! Her surface için `c<id>-<generation>.sock` (tek üretici, `SO_PEERCRED` ile aynı uid)
+//! açar. Kök `Cargo.toml` içinde `rustix` crate'inin `event` özelliği etkin olmadığı için
+//! (`poll` + `eventfd` mevcut değil), her bağlantı kendi okuyucu ve yazıcı thread'inde
+//! çalışır; `send` ve `try_recv` hiçbir zaman soket G/Ç'si üzerinde bloklanmaz, yavaş
+//! üreticiler sınırlı kuyruk taştığında düşürülür ve diğer surface'leri etkilemez.
+
+use crate::PROTOCOL_VERSION;
+use crate::canvas::{self, Lease, ToProducer, Viewport};
+use crate::shm::{self, MAX_SLOTS, ShmRegion};
+use crate::wire::{self, ClientPacket, WireError};
+use nvgui_core::{
+    frame::{CpuFrame, PixelLayout},
+    geometry::{PixelRect, Size},
+    id::{ImageKey, PartId, SurfaceRef},
+};
+use rustix::fd::{AsFd, OwnedFd};
+use rustix::net::sockopt::{Timeout, set_socket_timeout, socket_peercred};
+use rustix::process::getuid;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::CString;
+use std::fs::{self, Permissions};
+use std::io;
+use std::net::Shutdown;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use thiserror::Error;
+
+/// Bağlantı başına en fazla bekleyen giden komut sayısı (`Viewport` hariç).
+const MAX_OUTBOX_ITEMS: usize = 256;
+/// Bağlantı başına en fazla bekleyen giden bayt sayısı (32 MiB).
+const MAX_OUTBOX_BYTES: usize = 32 * 1024 * 1024;
+/// Tek bir surface için bekleyen `Message`/`ContentSize` üst sınırı.
+const MAX_INCOMING_CONTROL_PER_SURFACE: usize = 256;
+/// Tek bir `sendmsg` çağrısının takılma üst sınırı.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Birleştirilmeden tutulabilecek en fazla damage dikdörtgeni.
+const MAX_MERGED_DAMAGE: usize = 16;
+
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error("çalışma dizini geçersiz veya 0700 değil: {0}")]
+    InvalidRuntimeDir(PathBuf),
+    #[error("surface zaten açık: {0:?}")]
+    AlreadyOpen(SurfaceRef),
+    #[error("bilinmeyen veya kapalı surface: {0:?}")]
+    UnknownSurface(SurfaceRef),
+    #[error("mesaj çok büyük: {len} bayt (en fazla {max})")]
+    MessageTooLarge { len: usize, max: usize },
+    #[error("üretici çıkış kuyruğu taştı: {0:?}")]
+    QueueFull(SurfaceRef),
+    #[error("G/Ç hatası: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Oturumdan üreticiye gönderilen komutlar.
+#[derive(Debug, Clone)]
+pub enum CanvasCmd {
+    Resized {
+        size: Size,
+        scale: f64,
+    },
+    Visible(bool),
+    Message(Vec<u8>),
+    /// Yalnızca son değer tutulur; öncekilerle birleştirilir.
+    Viewport(Viewport),
+    Click {
+        u: f32,
+        v: f32,
+        button: u32,
+    },
+    Close,
+}
+
+/// Üreticiden oturuma gelen olaylar.
+#[derive(Debug, Clone)]
+pub enum CanvasEvent {
+    Connected(SurfaceRef),
+    /// `PartId(0)` kök surface; paylaşılan bellekten sahipli kopya.
+    Frame(CpuFrame),
+    Message(SurfaceRef, Vec<u8>),
+    ContentSize(SurfaceRef, Size),
+    Disconnected(SurfaceRef),
+    Failed(SurfaceRef, String),
+}
+
+enum Outgoing {
+    Welcome {
+        version: u32,
+        surface: SurfaceRef,
+    },
+    Buffers {
+        layout: PixelLayout,
+        slots: u32,
+        fds: Vec<OwnedFd>,
+    },
+    Release {
+        lease: Lease,
+    },
+    Resized {
+        size: Size,
+        scale: f64,
+    },
+    Visible(bool),
+    Message(Vec<u8>),
+    Viewport(Viewport),
+    Click {
+        u: f32,
+        v: f32,
+        button: u32,
+    },
+    Closed,
+}
+
+impl Outgoing {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Outgoing::Message(data) => data.len() + 32,
+            _ => 64,
+        }
+    }
+}
+
+struct Outbox {
+    welcome: Option<Outgoing>,
+    welcomed: bool,
+    items: VecDeque<Outgoing>,
+    queued_bytes: usize,
+    pending_viewport: Option<Viewport>,
+    closing: bool,
+    closed: bool,
+}
+
+impl Outbox {
+    fn new() -> Self {
+        Self {
+            welcome: None,
+            welcomed: false,
+            items: VecDeque::new(),
+            queued_bytes: 0,
+            pending_viewport: None,
+            closing: false,
+            closed: false,
+        }
+    }
+
+    fn set_welcome(&mut self, msg: Outgoing) {
+        self.welcome = Some(msg);
+        self.welcomed = true;
+    }
+
+    fn push(&mut self, msg: Outgoing) -> Result<(), ()> {
+        if self.closed || self.closing {
+            return Err(());
+        }
+        if let Outgoing::Viewport(vp) = msg {
+            self.pending_viewport = Some(vp);
+            return Ok(());
+        }
+        let is_close = matches!(msg, Outgoing::Closed);
+        let size = msg.approx_bytes();
+        if self.items.len() >= MAX_OUTBOX_ITEMS
+            || self.queued_bytes.saturating_add(size) > MAX_OUTBOX_BYTES
+        {
+            return Err(());
+        }
+        self.queued_bytes += size;
+        self.items.push_back(msg);
+        if is_close {
+            self.closing = true;
+        }
+        Ok(())
+    }
+
+    fn pop_next(&mut self) -> Option<Outgoing> {
+        if let Some(w) = self.welcome.take() {
+            return Some(w);
+        }
+        if !self.welcomed {
+            return None;
+        }
+        if let Some(item) = self.items.pop_front() {
+            self.queued_bytes = self.queued_bytes.saturating_sub(item.approx_bytes());
+            return Some(item);
+        }
+        self.pending_viewport.take().map(Outgoing::Viewport)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.welcome.is_some()
+            || (self.welcomed && (!self.items.is_empty() || self.pending_viewport.is_some()))
+    }
+}
+
+struct EventQueueState {
+    controls: VecDeque<CanvasEvent>,
+    pending_frames: HashMap<SurfaceRef, CpuFrame>,
+    frame_order: VecDeque<SurfaceRef>,
+    incoming_ctrl_counts: HashMap<SurfaceRef, usize>,
+    closed_surfaces: HashMap<SurfaceRef, ()>,
+}
+
+struct EventQueue {
+    state: Mutex<EventQueueState>,
+    space_cv: Condvar,
+    waker: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl EventQueue {
+    fn new(waker: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            state: Mutex::new(EventQueueState {
+                controls: VecDeque::new(),
+                pending_frames: HashMap::new(),
+                frame_order: VecDeque::new(),
+                incoming_ctrl_counts: HashMap::new(),
+                closed_surfaces: HashMap::new(),
+            }),
+            space_cv: Condvar::new(),
+            waker,
+        }
+    }
+
+    fn push_control(&self, event: CanvasEvent) {
+        {
+            let mut st = lock_unpoison(&self.state);
+            st.controls.push_back(event);
+        }
+        (self.waker)();
+    }
+
+    fn push_bounded_control(
+        &self,
+        surface: SurfaceRef,
+        event: CanvasEvent,
+        stop: &AtomicBool,
+    ) -> bool {
+        {
+            let mut st = lock_unpoison(&self.state);
+            while st.incoming_ctrl_counts.get(&surface).copied().unwrap_or(0)
+                >= MAX_INCOMING_CONTROL_PER_SURFACE
+            {
+                if stop.load(Ordering::Acquire) || st.closed_surfaces.contains_key(&surface) {
+                    return false;
+                }
+                st = wait_unpoison(&self.space_cv, st);
+            }
+            if stop.load(Ordering::Acquire) || st.closed_surfaces.contains_key(&surface) {
+                return false;
+            }
+            *st.incoming_ctrl_counts.entry(surface).or_insert(0) += 1;
+            st.controls.push_back(event);
+        }
+        (self.waker)();
+        true
+    }
+
+    fn push_frame(&self, surface: SurfaceRef, mut frame: CpuFrame) {
+        {
+            let mut st = lock_unpoison(&self.state);
+            if let Some(prev) = st.pending_frames.remove(&surface) {
+                frame.damage = if prev.layout == frame.layout {
+                    merge_damage(
+                        prev.damage,
+                        frame.damage,
+                        frame.layout.width,
+                        frame.layout.height,
+                    )
+                } else {
+                    vec![PixelRect {
+                        x: 0,
+                        y: 0,
+                        width: frame.layout.width,
+                        height: frame.layout.height,
+                    }]
+                };
+            } else {
+                st.frame_order.push_back(surface);
+            }
+            st.pending_frames.insert(surface, frame);
+        }
+        (self.waker)();
+    }
+
+    fn mark_surface_closed(&self, surface: SurfaceRef) {
+        let mut st = lock_unpoison(&self.state);
+        st.closed_surfaces.insert(surface, ());
+        self.space_cv.notify_all();
+    }
+
+    fn wake_waiters(&self) {
+        self.space_cv.notify_all();
+    }
+
+    fn pop(&self) -> Option<CanvasEvent> {
+        let mut st = lock_unpoison(&self.state);
+        let front_is_non_terminal = matches!(
+            st.controls.front(),
+            Some(
+                CanvasEvent::Connected(_)
+                    | CanvasEvent::Message(_, _)
+                    | CanvasEvent::ContentSize(_, _)
+            )
+        );
+        if front_is_non_terminal {
+            let ev = st.controls.pop_front()?;
+            if let CanvasEvent::Message(surface, _) | CanvasEvent::ContentSize(surface, _) = &ev
+                && let Some(cnt) = st.incoming_ctrl_counts.get_mut(surface)
+            {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    st.incoming_ctrl_counts.remove(surface);
+                }
+                self.space_cv.notify_all();
+            }
+            return Some(ev);
+        }
+        while let Some(surface) = st.frame_order.pop_front() {
+            if let Some(frame) = st.pending_frames.remove(&surface) {
+                return Some(CanvasEvent::Frame(frame));
+            }
+        }
+        st.controls.pop_front()
+    }
+}
+
+fn merge_damage(
+    mut a: Vec<PixelRect>,
+    b: Vec<PixelRect>,
+    width: u32,
+    height: u32,
+) -> Vec<PixelRect> {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    a.extend(b);
+    if a.len() <= MAX_MERGED_DAMAGE {
+        return a;
+    }
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for r in a {
+        min_x = min_x.min(r.x);
+        min_y = min_y.min(r.y);
+        max_x = max_x.max(r.x.saturating_add(r.width).min(width));
+        max_y = max_y.max(r.y.saturating_add(r.height).min(height));
+    }
+    if max_x <= min_x || max_y <= min_y {
+        Vec::new()
+    } else {
+        vec![PixelRect {
+            x: min_x,
+            y: min_y,
+            width: max_x - min_x,
+            height: max_y - min_y,
+        }]
+    }
+}
+
+struct SurfaceShared {
+    surface: SurfaceRef,
+    socket_path: PathBuf,
+    outbox: Mutex<Outbox>,
+    outbox_cv: Condvar,
+    stream: Mutex<Option<UnixStream>>,
+    stopping: AtomicBool,
+    closed_by_server: AtomicBool,
+    terminated: AtomicBool,
+    events: Arc<EventQueue>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl SurfaceShared {
+    fn fail(&self, reason: String) {
+        if self.terminated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.events.mark_surface_closed(self.surface);
+        self.close_transport();
+        if !self.closed_by_server.load(Ordering::Acquire) {
+            self.events
+                .push_control(CanvasEvent::Failed(self.surface, reason));
+        }
+    }
+
+    fn disconnect(&self) {
+        if self.terminated.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.events.mark_surface_closed(self.surface);
+        self.close_transport();
+        if !self.closed_by_server.load(Ordering::Acquire) {
+            self.events
+                .push_control(CanvasEvent::Disconnected(self.surface));
+        }
+    }
+
+    fn close_transport(&self) {
+        self.stopping.store(true, Ordering::Release);
+        {
+            let mut out = lock_unpoison(&self.outbox);
+            out.closed = true;
+            out.items.clear();
+            out.queued_bytes = 0;
+            out.pending_viewport = None;
+            out.welcome = None;
+            self.outbox_cv.notify_all();
+        }
+        if let Some(stream) = lock_unpoison(&self.stream).take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let _ = fs::remove_file(&self.socket_path);
+        self.events.wake_waiters();
+    }
+
+    fn enqueue_welcome(&self, msg: Outgoing) -> bool {
+        let mut out = lock_unpoison(&self.outbox);
+        if out.closed {
+            return false;
+        }
+        out.set_welcome(msg);
+        self.outbox_cv.notify_all();
+        true
+    }
+
+    fn enqueue(&self, msg: Outgoing) -> Result<(), ()> {
+        let mut out = lock_unpoison(&self.outbox);
+        out.push(msg)?;
+        self.outbox_cv.notify_all();
+        Ok(())
+    }
+
+    fn wake_listener(&self) {
+        self.stopping.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.socket_path);
+    }
+
+    fn join_threads(&self) {
+        loop {
+            let handles = {
+                let mut guard = lock_unpoison(&self.threads);
+                std::mem::take(&mut *guard)
+            };
+            if handles.is_empty() {
+                break;
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+struct SlotState {
+    region: ShmRegion,
+    seq: u64,
+    owned_by_producer: bool,
+}
+
+struct ConnState {
+    welcomed: bool,
+    layout: Option<PixelLayout>,
+    slots: Vec<SlotState>,
+    next_seq: u64,
+}
+
+impl ConnState {
+    fn new() -> Self {
+        Self {
+            welcomed: false,
+            layout: None,
+            slots: Vec::new(),
+            next_seq: 1,
+        }
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        seq
+    }
+}
+
+/// Oturum tarafındaki canvas IPC sunucusu.
+pub struct CanvasServer {
+    runtime_dir: PathBuf,
+    events: Arc<EventQueue>,
+    surfaces: Mutex<HashMap<SurfaceRef, Arc<SurfaceShared>>>,
+}
+
+impl CanvasServer {
+    /// `0700` izinli ve geçerli kullanıcıya ait `runtime_dir` üzerinde sunucu başlatır.
+    pub fn bind(
+        runtime_dir: &Path,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, ServerError> {
+        let meta = fs::metadata(runtime_dir)
+            .map_err(|_| ServerError::InvalidRuntimeDir(runtime_dir.to_path_buf()))?;
+        let my_uid = getuid().as_raw();
+        if !meta.is_dir() || meta.uid() != my_uid || (meta.mode() & 0o777) != 0o700 {
+            return Err(ServerError::InvalidRuntimeDir(runtime_dir.to_path_buf()));
+        }
+        Ok(Self {
+            runtime_dir: runtime_dir.to_path_buf(),
+            events: Arc::new(EventQueue::new(waker)),
+            surfaces: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Surface için `c<id>-<generation>.sock` soketini açar ve üretici beklemeye başlar.
+    pub fn open(&self, surface: SurfaceRef) -> Result<PathBuf, ServerError> {
+        let socket_path = self
+            .runtime_dir
+            .join(format!("c{}-{}.sock", surface.id.0, surface.generation));
+        let mut map = lock_unpoison(&self.surfaces);
+        if map.contains_key(&surface) {
+            return Err(ServerError::AlreadyOpen(surface));
+        }
+        match fs::remove_file(&socket_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ServerError::Io(e)),
+        }
+        let listener = UnixListener::bind(&socket_path)?;
+        fs::set_permissions(&socket_path, Permissions::from_mode(0o600))?;
+
+        let shared = Arc::new(SurfaceShared {
+            surface,
+            socket_path: socket_path.clone(),
+            outbox: Mutex::new(Outbox::new()),
+            outbox_cv: Condvar::new(),
+            stream: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+            closed_by_server: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
+            events: Arc::clone(&self.events),
+            threads: Mutex::new(Vec::new()),
+        });
+
+        let listener_shared = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name(format!(
+                "nvgui-canvas-acc-{}-{}",
+                surface.id.0, surface.generation
+            ))
+            .spawn(move || accept_loop(listener, listener_shared))?;
+        lock_unpoison(&shared.threads).push(handle);
+        map.insert(surface, shared);
+        Ok(socket_path)
+    }
+
+    /// Üreticiye bloklamayan komut gönderir. `Viewport` birleştirilir; kuyruk taşarsa
+    /// üretici bağlantısı diğerlerini etkilemeden düşürülür.
+    pub fn send(&self, surface: SurfaceRef, cmd: CanvasCmd) -> Result<(), ServerError> {
+        let shared = {
+            let map = lock_unpoison(&self.surfaces);
+            map.get(&surface).cloned()
+        }
+        .ok_or(ServerError::UnknownSurface(surface))?;
+        if shared.terminated.load(Ordering::Acquire) {
+            self.remove_surface(surface);
+            return Err(ServerError::UnknownSurface(surface));
+        }
+
+        match cmd {
+            CanvasCmd::Resized { size, scale } => {
+                if shared.enqueue(Outgoing::Resized { size, scale }).is_err() {
+                    shared.fail("üretici çıkış kuyruğu taştı".into());
+                    self.remove_surface(surface);
+                    return Err(ServerError::QueueFull(surface));
+                }
+            }
+            CanvasCmd::Visible(v) => {
+                if shared.enqueue(Outgoing::Visible(v)).is_err() {
+                    shared.fail("üretici çıkış kuyruğu taştı".into());
+                    self.remove_surface(surface);
+                    return Err(ServerError::QueueFull(surface));
+                }
+            }
+            CanvasCmd::Message(data) => {
+                if data.len() > canvas::MAX_MESSAGE_BYTES {
+                    return Err(ServerError::MessageTooLarge {
+                        len: data.len(),
+                        max: canvas::MAX_MESSAGE_BYTES,
+                    });
+                }
+                if shared.enqueue(Outgoing::Message(data)).is_err() {
+                    shared.fail("üretici çıkış kuyruğu taştı".into());
+                    self.remove_surface(surface);
+                    return Err(ServerError::QueueFull(surface));
+                }
+            }
+            CanvasCmd::Viewport(vp) => {
+                if shared.enqueue(Outgoing::Viewport(vp)).is_err() {
+                    shared.fail("üretici çıkış kuyruğu taştı".into());
+                    self.remove_surface(surface);
+                    return Err(ServerError::QueueFull(surface));
+                }
+            }
+            CanvasCmd::Click { u, v, button } => {
+                if shared.enqueue(Outgoing::Click { u, v, button }).is_err() {
+                    shared.fail("üretici çıkış kuyruğu taştı".into());
+                    self.remove_surface(surface);
+                    return Err(ServerError::QueueFull(surface));
+                }
+            }
+            CanvasCmd::Close => {
+                shared.closed_by_server.store(true, Ordering::Release);
+                shared.events.mark_surface_closed(surface);
+                let queued = shared.enqueue(Outgoing::Closed).is_ok();
+                let connected = lock_unpoison(&shared.stream).is_some();
+                if !queued || !connected {
+                    shared.wake_listener();
+                    shared.close_transport();
+                }
+                self.remove_surface(surface);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bekleyen bir olay varsa bloklamadan döndürür.
+    pub fn try_recv(&self) -> Option<CanvasEvent> {
+        self.events.pop()
+    }
+
+    fn remove_surface(&self, surface: SurfaceRef) {
+        lock_unpoison(&self.surfaces).remove(&surface);
+    }
+}
+
+impl Drop for CanvasServer {
+    fn drop(&mut self) {
+        let all: Vec<Arc<SurfaceShared>> = {
+            let mut map = lock_unpoison(&self.surfaces);
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for shared in &all {
+            shared.closed_by_server.store(true, Ordering::Release);
+            shared.events.mark_surface_closed(shared.surface);
+            shared.wake_listener();
+            shared.close_transport();
+        }
+        for shared in all {
+            shared.join_threads();
+        }
+    }
+}
+
+fn accept_loop(listener: UnixListener, shared: Arc<SurfaceShared>) {
+    let my_uid = getuid();
+    let stream = loop {
+        if shared.stopping.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&shared.socket_path);
+            return;
+        }
+        let (stream, _) = match listener.accept() {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = fs::remove_file(&shared.socket_path);
+                return;
+            }
+        };
+        if shared.stopping.load(Ordering::Acquire) {
+            let _ = fs::remove_file(&shared.socket_path);
+            return;
+        }
+        match socket_peercred(stream.as_fd()) {
+            Ok(cred) if cred.uid == my_uid => break stream,
+            _ => {
+                // Farklı uid'li bağlantıyı reddet ve meşru üreticiyi beklemeye devam et.
+                drop(stream);
+                continue;
+            }
+        }
+    };
+
+    // Tek üretici: kabulden sonra dinleyici ve soket yolunu kapat.
+    drop(listener);
+    let _ = fs::remove_file(&shared.socket_path);
+
+    let _ = set_socket_timeout(&stream, Timeout::Send, Some(WRITE_TIMEOUT));
+    let Ok(reader_stream) = stream.try_clone() else {
+        shared.fail("soket kopyalanamadı".into());
+        return;
+    };
+    let Ok(writer_stream) = stream.try_clone() else {
+        shared.fail("soket kopyalanamadı".into());
+        return;
+    };
+
+    {
+        let mut slot = lock_unpoison(&shared.stream);
+        if shared.stopping.load(Ordering::Acquire) {
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        *slot = Some(stream);
+    }
+
+    let writer_shared = Arc::clone(&shared);
+    let writer_handle = thread::Builder::new()
+        .name(format!(
+            "nvgui-canvas-tx-{}-{}",
+            shared.surface.id.0, shared.surface.generation
+        ))
+        .spawn(move || writer_loop(writer_stream, writer_shared));
+
+    let reader_shared = Arc::clone(&shared);
+    let reader_handle = thread::Builder::new()
+        .name(format!(
+            "nvgui-canvas-rx-{}-{}",
+            shared.surface.id.0, shared.surface.generation
+        ))
+        .spawn(move || reader_loop(reader_stream, reader_shared));
+
+    let mut threads = lock_unpoison(&shared.threads);
+    match writer_handle {
+        Ok(h) => threads.push(h),
+        Err(_) => shared.fail("yazıcı thread başlatılamadı".into()),
+    }
+    match reader_handle {
+        Ok(h) => threads.push(h),
+        Err(_) => shared.fail("okuyucu thread başlatılamadı".into()),
+    }
+}
+
+fn writer_loop(stream: UnixStream, shared: Arc<SurfaceShared>) {
+    loop {
+        let msg = {
+            let mut out = lock_unpoison(&shared.outbox);
+            while !out.closed && !out.has_pending() {
+                out = wait_unpoison(&shared.outbox_cv, out);
+            }
+            if out.closed {
+                return;
+            }
+            out.pop_next()
+        };
+        let Some(msg) = msg else {
+            continue;
+        };
+        let is_close = matches!(msg, Outgoing::Closed);
+        let send_res = send_outgoing(&stream, msg);
+        if let Err(err) = send_res {
+            if !shared.stopping.load(Ordering::Acquire) {
+                match err {
+                    WireError::Io(rustix::io::Errno::PIPE | rustix::io::Errno::CONNRESET) => {
+                        shared.disconnect();
+                    }
+                    other => shared.fail(format!("gönderim hatası: {other}")),
+                }
+            }
+            return;
+        }
+        if is_close {
+            shared.close_transport();
+            return;
+        }
+    }
+}
+
+fn send_outgoing(stream: &UnixStream, msg: Outgoing) -> Result<(), WireError> {
+    match msg {
+        Outgoing::Welcome { version, surface } => {
+            let bytes = wire::encode_to_producer(&ToProducer::Welcome { version, surface })?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Buffers { layout, slots, fds } => {
+            let bytes = wire::encode_to_producer(&ToProducer::Buffers { layout, slots })?;
+            let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+            wire::send_frame(stream, &bytes, &borrowed)
+        }
+        Outgoing::Release { lease } => {
+            let bytes = wire::encode_to_producer(&ToProducer::Release { lease })?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Resized { size, scale } => {
+            let bytes = wire::encode_to_producer(&ToProducer::Resized { size, scale })?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Visible(v) => {
+            let bytes = wire::encode_to_producer(&ToProducer::Visible(v))?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Message(data) => {
+            let bytes = wire::encode_producer_message(&data)?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Viewport(vp) => {
+            let bytes = wire::encode_to_producer(&ToProducer::Viewport(vp))?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Click { u, v, button } => {
+            let bytes = wire::encode_to_producer(&ToProducer::Click { u, v, button })?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Closed => {
+            let bytes = wire::encode_to_producer(&ToProducer::Closed)?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+    }
+}
+
+fn reader_loop(stream: UnixStream, shared: Arc<SurfaceShared>) {
+    let mut state = ConnState::new();
+    loop {
+        if shared.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let raw = match wire::recv_frame(&stream) {
+            Ok(frame) => frame,
+            Err(WireError::Eof | WireError::Io(rustix::io::Errno::CONNRESET)) => {
+                shared.disconnect();
+                return;
+            }
+            Err(err) => {
+                shared.fail(format!("geçersiz çerçeve: {err}"));
+                return;
+            }
+        };
+        let payload = match wire::expect_no_fds(raw) {
+            Ok(p) => p,
+            Err(err) => {
+                shared.fail(format!("beklenmeyen FD: {err}"));
+                return;
+            }
+        };
+        let pkt = match wire::decode_client_packet(&payload) {
+            Ok(p) => p,
+            Err(err) => {
+                shared.fail(format!("bozuk msgpack: {err}"));
+                return;
+            }
+        };
+        if let Err(reason) = handle_packet(&shared, &mut state, pkt) {
+            shared.fail(reason);
+            return;
+        }
+    }
+}
+
+fn handle_packet(
+    shared: &SurfaceShared,
+    state: &mut ConnState,
+    pkt: ClientPacket,
+) -> Result<(), String> {
+    match pkt {
+        ClientPacket::Hello { version } => {
+            if state.welcomed {
+                return Err("yinelenen Hello".into());
+            }
+            if version != PROTOCOL_VERSION {
+                return Err(format!(
+                    "desteklenmeyen protokol sürümü: {version} (beklenen {PROTOCOL_VERSION})"
+                ));
+            }
+            state.welcomed = true;
+            if !shared.enqueue_welcome(Outgoing::Welcome {
+                version: PROTOCOL_VERSION,
+                surface: shared.surface,
+            }) {
+                return Err("bağlantı kapandı".into());
+            }
+            shared
+                .events
+                .push_control(CanvasEvent::Connected(shared.surface));
+            Ok(())
+        }
+        ClientPacket::Configure { layout, slots } => {
+            if !state.welcomed {
+                return Err("Hello öncesi Configure".into());
+            }
+            if slots == 0 || slots > MAX_SLOTS {
+                return Err(format!("geçersiz slot sayısı: {slots} (1..={MAX_SLOTS})"));
+            }
+            let total_bytes =
+                shm::validate_layout(&layout).map_err(|e| format!("geçersiz layout: {e}"))?;
+
+            let mut new_slots = Vec::with_capacity(slots as usize);
+            let mut fds = Vec::with_capacity(slots as usize);
+            let mut initial_seqs = Vec::with_capacity(slots as usize);
+
+            for slot_idx in 0..slots {
+                let name_str = format!(
+                    "nvgui-c{}-{}-s{slot_idx}",
+                    shared.surface.id.0, shared.surface.generation
+                );
+                let name =
+                    CString::new(name_str).map_err(|_| "memfd adı oluşturulamadı".to_string())?;
+                let region = ShmRegion::create_readonly(&name, total_bytes)
+                    .map_err(|e| format!("memfd oluşturulamadı: {e}"))?;
+                let dup_fd = region
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .map_err(|e| format!("memfd kopyalanamadı: {e}"))?;
+                let seq = state.alloc_seq();
+                fds.push(dup_fd);
+                initial_seqs.push(seq);
+                new_slots.push(SlotState {
+                    region,
+                    seq,
+                    owned_by_producer: true,
+                });
+            }
+
+            // Eski tamponlar burada düşürülür ve yeni tamponlarla değiştirilir.
+            state.layout = Some(layout);
+            state.slots = new_slots;
+
+            shared
+                .enqueue(Outgoing::Buffers { layout, slots, fds })
+                .map_err(|()| "üretici çıkış kuyruğu taştı".to_string())?;
+
+            for (idx, seq) in initial_seqs.into_iter().enumerate() {
+                shared
+                    .enqueue(Outgoing::Release {
+                        lease: Lease {
+                            owner: shared.surface,
+                            slot: idx as u32,
+                            seq,
+                        },
+                    })
+                    .map_err(|()| "üretici çıkış kuyruğu taştı".to_string())?;
+            }
+            Ok(())
+        }
+        ClientPacket::Present { lease, damage } => {
+            if !state.welcomed {
+                return Err("Hello öncesi Present".into());
+            }
+            let Some(layout) = state.layout else {
+                return Err("Configure öncesi Present".into());
+            };
+            if lease.owner != shared.surface {
+                return Err(format!(
+                    "lease sahibi/generation uyuşmazlığı: {:?} != {:?}",
+                    lease.owner, shared.surface
+                ));
+            }
+            let slot_idx = lease.slot as usize;
+            let Some(slot) = state.slots.get_mut(slot_idx) else {
+                return Err(format!(
+                    "slot aralık dışında: {} (toplam {})",
+                    lease.slot,
+                    state.slots.len()
+                ));
+            };
+            if lease.seq != slot.seq {
+                return Err(format!(
+                    "eski veya çift present lease seq: gelen {}, beklenen {}",
+                    lease.seq, slot.seq
+                ));
+            }
+            if !slot.owned_by_producer {
+                return Err(format!("çift present reddedildi: slot {}", lease.slot));
+            }
+            validate_damage(&damage, layout.width, layout.height)?;
+
+            slot.owned_by_producer = false;
+            let pixels = slot.region.copy_to_arc();
+
+            // Kopyadan hemen sonra yeni seq ile slotu üreticiye iade et.
+            let next_seq = state.next_seq;
+            state.next_seq = state.next_seq.wrapping_add(1).max(1);
+            slot.seq = next_seq;
+            slot.owned_by_producer = true;
+
+            shared
+                .enqueue(Outgoing::Release {
+                    lease: Lease {
+                        owner: shared.surface,
+                        slot: lease.slot,
+                        seq: next_seq,
+                    },
+                })
+                .map_err(|()| "üretici çıkış kuyruğu taştı".to_string())?;
+
+            let frame = CpuFrame {
+                key: ImageKey {
+                    owner: shared.surface,
+                    part: PartId(0),
+                },
+                seq: lease.seq,
+                layout,
+                pixels,
+                damage,
+            };
+            shared.events.push_frame(shared.surface, frame);
+            Ok(())
+        }
+        ClientPacket::Message(bytes) => {
+            if !state.welcomed {
+                return Err("Hello öncesi Message".into());
+            }
+            let _ = shared.events.push_bounded_control(
+                shared.surface,
+                CanvasEvent::Message(shared.surface, bytes),
+                &shared.stopping,
+            );
+            Ok(())
+        }
+        ClientPacket::ContentSize(size) => {
+            if !state.welcomed {
+                return Err("Hello öncesi ContentSize".into());
+            }
+            let _ = shared.events.push_bounded_control(
+                shared.surface,
+                CanvasEvent::ContentSize(shared.surface, size),
+                &shared.stopping,
+            );
+            Ok(())
+        }
+    }
+}
+
+fn validate_damage(damage: &[PixelRect], width: u32, height: u32) -> Result<(), String> {
+    for r in damage {
+        let end_x =
+            r.x.checked_add(r.width)
+                .ok_or_else(|| "damage x taşması".to_string())?;
+        let end_y =
+            r.y.checked_add(r.height)
+                .ok_or_else(|| "damage y taşması".to_string())?;
+        if end_x > width || end_y > height {
+            return Err(format!(
+                "damage tampon dışında: ({}, {}, {}x{}) > {}x{}",
+                r.x, r.y, r.width, r.height, width, height
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wait_unpoison<'a, T>(
+    cv: &Condvar,
+    guard: std::sync::MutexGuard<'a, T>,
+) -> std::sync::MutexGuard<'a, T> {
+    cv.wait(guard).unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{CanvasClient, ClientError, Event};
+    use nvgui_core::{
+        frame::{AlphaMode, PixelFormat},
+        id::SurfaceId,
+    };
+    use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    static NEXT_DIR_ID: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempRuntimeDir(PathBuf);
+
+    impl TempRuntimeDir {
+        fn new(mode: u32) -> Self {
+            let n = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("nvgui-ipc-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRuntimeDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sref(id: u64, generation: u64) -> SurfaceRef {
+        SurfaceRef {
+            id: SurfaceId(id),
+            generation,
+        }
+    }
+
+    fn wait_event(server: &CanvasServer, timeout: Duration) -> CanvasEvent {
+        let dl = Instant::now() + timeout;
+        loop {
+            if let Some(ev) = server.try_recv() {
+                return ev;
+            }
+            assert!(Instant::now() < dl, "zaman aşımı: CanvasEvent gelmedi");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_failed(server: &CanvasServer, target: SurfaceRef, timeout: Duration) -> String {
+        let dl = Instant::now() + timeout;
+        loop {
+            if let Some(ev) = server.try_recv() {
+                match ev {
+                    CanvasEvent::Failed(s, reason) if s == target => return reason,
+                    CanvasEvent::Connected(s) if s == target => continue,
+                    CanvasEvent::Frame(f) if f.key.owner == target => continue,
+                    other => panic!("beklenmeyen olay: {other:?}"),
+                }
+            }
+            assert!(Instant::now() < dl, "zaman aşımı: Failed gelmedi");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn fd_count() -> usize {
+        fs::read_dir("/proc/self/fd").expect("proc fd").count()
+    }
+
+    #[test]
+    fn rejects_insecure_runtime_dir() {
+        let dir = TempRuntimeDir::new(0o755);
+        assert!(matches!(
+            CanvasServer::bind(&dir.0, Arc::new(|| {})),
+            Err(ServerError::InvalidRuntimeDir(_))
+        ));
+    }
+
+    #[test]
+    fn end_to_end_pixel_equality_and_content_size() {
+        let dir = TempRuntimeDir::new(0o700);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let server = CanvasServer::bind(
+            &dir.0,
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .unwrap();
+        let surf = sref(1, 1);
+        let sock = server.open(surf).unwrap();
+        assert!(sock.ends_with("c1-1.sock"));
+
+        let expected: Vec<u8> = (0..(32 * 24 * 4)).map(|i| (i * 13 % 256) as u8).collect();
+        let expected_tx = expected.clone();
+
+        let client_thread = thread::spawn(move || {
+            let mut client = CanvasClient::connect(&sock).unwrap();
+            assert_eq!(client.surface(), surf);
+            client
+                .configure(32, 24, PixelFormat::Rgba8, AlphaMode::Opaque, 2)
+                .unwrap();
+            client
+                .content_size(Size {
+                    width: 640,
+                    height: 480,
+                })
+                .unwrap();
+            let mut frame = client
+                .acquire(Some(Duration::from_secs(2)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.stride(), 32 * 4);
+            frame.pixels_mut().copy_from_slice(&expected_tx);
+            frame
+                .present(vec![PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: 32,
+                    height: 24,
+                }])
+                .unwrap();
+            match client
+                .poll_event(Some(Duration::from_secs(2)))
+                .unwrap()
+                .unwrap()
+            {
+                Event::Closed => {}
+                other => panic!("beklenmeyen istemci olayı: {other:?}"),
+            }
+        });
+
+        assert!(matches!(
+            wait_event(&server, Duration::from_secs(2)),
+            CanvasEvent::Connected(s) if s == surf
+        ));
+        let mut got_size = false;
+        let mut got_frame = false;
+        while !(got_size && got_frame) {
+            match wait_event(&server, Duration::from_secs(2)) {
+                CanvasEvent::ContentSize(s, sz) => {
+                    assert_eq!(s, surf);
+                    assert_eq!(
+                        sz,
+                        Size {
+                            width: 640,
+                            height: 480
+                        }
+                    );
+                    got_size = true;
+                }
+                CanvasEvent::Frame(f) => {
+                    assert_eq!(
+                        f.key,
+                        ImageKey {
+                            owner: surf,
+                            part: PartId(0)
+                        }
+                    );
+                    assert_eq!(f.layout.width, 32);
+                    assert_eq!(f.layout.height, 24);
+                    assert_eq!(f.pixels.as_ref(), expected.as_slice());
+                    got_frame = true;
+                }
+                other => panic!("beklenmeyen sunucu olayı: {other:?}"),
+            }
+        }
+        assert!(wakes.load(Ordering::Relaxed) >= 3);
+        server.send(surf, CanvasCmd::Close).unwrap();
+        client_thread.join().unwrap();
+    }
+
+    #[test]
+    fn thousand_fast_frames_keep_fds_and_pending_bounded() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+        let surf = sref(2, 1);
+        let sock = server.open(surf).unwrap();
+
+        let client_thread = thread::spawn(move || {
+            let mut client = CanvasClient::connect(&sock).unwrap();
+            client
+                .configure(64, 64, PixelFormat::Rgba8, AlphaMode::Opaque, 2)
+                .unwrap();
+            let fds_before = fd_count();
+            for i in 0..1000u32 {
+                let mut frame = client
+                    .acquire(Some(Duration::from_secs(5)))
+                    .unwrap()
+                    .unwrap();
+                let b = (i % 251) as u8;
+                frame.pixels_mut()[..4].copy_from_slice(&[b, 1, 2, 255]);
+                frame
+                    .present(vec![PixelRect {
+                        x: i % 64,
+                        y: 0,
+                        width: 1,
+                        height: 1,
+                    }])
+                    .unwrap();
+            }
+            let fds_after = fd_count();
+            assert!(
+                fds_after <= fds_before + 16,
+                "istemci FD sızıntısı: before={fds_before}, after={fds_after}"
+            );
+        });
+
+        let mut last_seq = 0u64;
+        let mut saw_disconnect = false;
+        let mut seen_frames = 0usize;
+        let dl = Instant::now() + Duration::from_secs(15);
+        while !saw_disconnect {
+            if let Some(ev) = server.try_recv() {
+                match ev {
+                    CanvasEvent::Connected(_) => {}
+                    CanvasEvent::Frame(f) => {
+                        assert!(f.seq > last_seq);
+                        last_seq = f.seq;
+                        seen_frames += 1;
+                    }
+                    CanvasEvent::Disconnected(s) if s == surf => saw_disconnect = true,
+                    other => panic!("beklenmeyen olay: {other:?}"),
+                }
+            } else {
+                assert!(Instant::now() < dl, "1000 kare testi zaman aşımı");
+                thread::sleep(Duration::from_micros(200));
+            }
+        }
+        client_thread.join().unwrap();
+        assert!((1..=1000).contains(&seen_frames));
+        // Tek bekleyen kare birleştirme kontrolü: 1000 kare sonrası fazladan bekleyen yok.
+        assert!(server.try_recv().is_none());
+    }
+
+    #[test]
+    fn client_rejects_unsealed_fd() {
+        let dir = TempRuntimeDir::new(0o700);
+        let sock = dir.0.join("fake.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let surf = sref(3, 1);
+
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = wire::recv_frame(&stream).unwrap(); // Hello
+            let welcome = wire::encode_to_producer(&ToProducer::Welcome {
+                version: PROTOCOL_VERSION,
+                surface: surf,
+            })
+            .unwrap();
+            wire::send_frame(&stream, &welcome, &[]).unwrap();
+
+            let _ = wire::recv_frame(&stream).unwrap(); // Configure
+            let unsealed = memfd_create(c"unsealed", MemfdFlags::CLOEXEC).unwrap();
+            ftruncate(&unsealed, 16 * 16 * 4).unwrap();
+            let buffers = wire::encode_to_producer(&ToProducer::Buffers {
+                layout: PixelLayout {
+                    width: 16,
+                    height: 16,
+                    stride: 64,
+                    format: PixelFormat::Rgba8,
+                    alpha: AlphaMode::Opaque,
+                },
+                slots: 1,
+            })
+            .unwrap();
+            wire::send_frame(&stream, &buffers, &[unsealed.as_fd()]).unwrap();
+        });
+
+        let mut client = CanvasClient::connect(&sock).unwrap();
+        let err = client
+            .configure(16, 16, PixelFormat::Rgba8, AlphaMode::Opaque, 1)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ClientError::Shm(shm::ShmError::MissingSeals { .. })
+        ));
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn double_present_old_generation_bad_stride_and_damage_fail() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+
+        // 1) Çift present.
+        let s1 = sref(10, 2);
+        let p1 = server.open(s1).unwrap();
+        let c1 = UnixStream::connect(&p1).unwrap();
+        let hello = wire::encode_client_packet(&ClientPacket::Hello {
+            version: PROTOCOL_VERSION,
+        })
+        .unwrap();
+        wire::send_frame(&c1, &hello, &[]).unwrap();
+        let _ = wire::recv_frame(&c1).unwrap(); // Welcome
+        let cfg = wire::encode_client_packet(&ClientPacket::Configure {
+            layout: PixelLayout {
+                width: 8,
+                height: 8,
+                stride: 32,
+                format: PixelFormat::Rgba8,
+                alpha: AlphaMode::Opaque,
+            },
+            slots: 1,
+        })
+        .unwrap();
+        wire::send_frame(&c1, &cfg, &[]).unwrap();
+        let _ = wire::recv_frame(&c1).unwrap(); // Buffers
+        let rel = wire::recv_frame(&c1).unwrap();
+        let lease = match wire::decode_to_producer(&rel.payload).unwrap() {
+            ToProducer::Release { lease } => lease,
+            other => panic!("beklenen Release, gelen {other:?}"),
+        };
+        let pres = wire::encode_client_packet(&ClientPacket::Present {
+            lease,
+            damage: vec![PixelRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            }],
+        })
+        .unwrap();
+        // Aynı seq ile arka arkaya iki Present.
+        wire::send_frame(&c1, &pres, &[]).unwrap();
+        wire::send_frame(&c1, &pres, &[]).unwrap();
+        let _ = wait_failed(&server, s1, Duration::from_secs(2));
+
+        // 2) Eski generation.
+        let s2 = sref(11, 5);
+        let p2 = server.open(s2).unwrap();
+        let c2 = UnixStream::connect(&p2).unwrap();
+        wire::send_frame(&c2, &hello, &[]).unwrap();
+        let _ = wire::recv_frame(&c2).unwrap();
+        wire::send_frame(&c2, &cfg, &[]).unwrap();
+        let _ = wire::recv_frame(&c2).unwrap();
+        let _ = wire::recv_frame(&c2).unwrap();
+        let stale = wire::encode_client_packet(&ClientPacket::Present {
+            lease: Lease {
+                owner: sref(11, 4),
+                slot: 0,
+                seq: 1,
+            },
+            damage: vec![],
+        })
+        .unwrap();
+        wire::send_frame(&c2, &stale, &[]).unwrap();
+        assert!(wait_failed(&server, s2, Duration::from_secs(2)).contains("generation"));
+
+        // 3) Hatalı stride.
+        let s3 = sref(12, 1);
+        let p3 = server.open(s3).unwrap();
+        let c3 = UnixStream::connect(&p3).unwrap();
+        wire::send_frame(&c3, &hello, &[]).unwrap();
+        let _ = wire::recv_frame(&c3).unwrap();
+        let bad_cfg = wire::encode_client_packet(&ClientPacket::Configure {
+            layout: PixelLayout {
+                width: 8,
+                height: 8,
+                stride: 31,
+                format: PixelFormat::Rgba8,
+                alpha: AlphaMode::Opaque,
+            },
+            slots: 1,
+        })
+        .unwrap();
+        wire::send_frame(&c3, &bad_cfg, &[]).unwrap();
+        assert!(wait_failed(&server, s3, Duration::from_secs(2)).contains("layout"));
+
+        // 4) Tampon dışı damage.
+        let s4 = sref(13, 1);
+        let p4 = server.open(s4).unwrap();
+        let c4 = UnixStream::connect(&p4).unwrap();
+        wire::send_frame(&c4, &hello, &[]).unwrap();
+        let _ = wire::recv_frame(&c4).unwrap();
+        wire::send_frame(&c4, &cfg, &[]).unwrap();
+        let _ = wire::recv_frame(&c4).unwrap();
+        let rel4 = wire::recv_frame(&c4).unwrap();
+        let lease4 = match wire::decode_to_producer(&rel4.payload).unwrap() {
+            ToProducer::Release { lease } => lease,
+            other => panic!("beklenen Release, gelen {other:?}"),
+        };
+        let bad_dmg = wire::encode_client_packet(&ClientPacket::Present {
+            lease: lease4,
+            damage: vec![PixelRect {
+                x: 4,
+                y: 0,
+                width: 5,
+                height: 8,
+            }],
+        })
+        .unwrap();
+        wire::send_frame(&c4, &bad_dmg, &[]).unwrap();
+        assert!(wait_failed(&server, s4, Duration::from_secs(2)).contains("damage"));
+    }
+
+    #[test]
+    fn large_10mb_message_both_directions() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+        let surf = sref(20, 1);
+        let sock = server.open(surf).unwrap();
+
+        let len = 10 * 1024 * 1024;
+        let to_srv: Vec<u8> = (0..len).map(|i| (i * 7 % 253) as u8).collect();
+        let to_cli: Vec<u8> = (0..len).map(|i| (i * 11 % 251) as u8).collect();
+        let to_srv_tx = to_srv.clone();
+        let to_cli_exp = to_cli.clone();
+
+        let client_thread = thread::spawn(move || {
+            let mut client = CanvasClient::connect(&sock).unwrap();
+            client.send_message(&to_srv_tx).unwrap();
+            match client
+                .poll_event(Some(Duration::from_secs(10)))
+                .unwrap()
+                .unwrap()
+            {
+                Event::Message(got) => assert_eq!(got, to_cli_exp),
+                other => panic!("beklenmeyen olay: {other:?}"),
+            }
+        });
+
+        assert!(matches!(
+            wait_event(&server, Duration::from_secs(2)),
+            CanvasEvent::Connected(s) if s == surf
+        ));
+        server.send(surf, CanvasCmd::Message(to_cli)).unwrap();
+        match wait_event(&server, Duration::from_secs(10)) {
+            CanvasEvent::Message(s, got) => {
+                assert_eq!(s, surf);
+                assert_eq!(got, to_srv);
+            }
+            other => panic!("beklenmeyen olay: {other:?}"),
+        }
+        client_thread.join().unwrap();
+    }
+
+    #[test]
+    fn producer_crash_and_corrupted_frame() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+
+        // Ani kopma -> Disconnected.
+        let s1 = sref(30, 1);
+        let p1 = server.open(s1).unwrap();
+        let client = CanvasClient::connect(&p1).unwrap();
+        assert!(matches!(
+            wait_event(&server, Duration::from_secs(2)),
+            CanvasEvent::Connected(s) if s == s1
+        ));
+        drop(client);
+        assert!(matches!(
+            wait_event(&server, Duration::from_secs(2)),
+            CanvasEvent::Disconnected(s) if s == s1
+        ));
+
+        // Bozuk msgpack -> Failed (panik yok).
+        let s2 = sref(31, 1);
+        let p2 = server.open(s2).unwrap();
+        let c2 = UnixStream::connect(&p2).unwrap();
+        wire::send_frame(&c2, &[0xC1, 0xFF, 0xEE], &[]).unwrap();
+        let _ = wait_failed(&server, s2, Duration::from_secs(2));
+
+        // Hatalı Hello sürümü -> Failed.
+        let s3 = sref(32, 1);
+        let p3 = server.open(s3).unwrap();
+        let c3 = UnixStream::connect(&p3).unwrap();
+        let bad_hello = wire::encode_client_packet(&ClientPacket::Hello { version: 99 }).unwrap();
+        wire::send_frame(&c3, &bad_hello, &[]).unwrap();
+        assert!(wait_failed(&server, s3, Duration::from_secs(2)).contains("sürüm"));
+
+        // Beklenmeyen FD -> Failed ve FD kapatılır.
+        let s4 = sref(33, 1);
+        let p4 = server.open(s4).unwrap();
+        let c4 = UnixStream::connect(&p4).unwrap();
+        let good_hello = wire::encode_client_packet(&ClientPacket::Hello {
+            version: PROTOCOL_VERSION,
+        })
+        .unwrap();
+        let extra = memfd_create(c"unexpected", MemfdFlags::CLOEXEC).unwrap();
+        wire::send_frame(&c4, &good_hello, &[extra.as_fd()]).unwrap();
+        assert!(wait_failed(&server, s4, Duration::from_secs(2)).contains("FD"));
+
+        // MAX_FRAME_BYTES üstü çerçeve -> Failed.
+        let s5 = sref(34, 1);
+        let p5 = server.open(s5).unwrap();
+        let mut c5 = UnixStream::connect(&p5).unwrap();
+        use std::io::Write;
+        c5.write_all(&((wire::MAX_FRAME_BYTES + 1) as u32).to_le_bytes())
+            .unwrap();
+        assert!(wait_failed(&server, s5, Duration::from_secs(2)).contains("büyük"));
+    }
+
+    #[test]
+    fn frame_damage_coalesces_when_server_drains_late() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+        let surf = sref(45, 1);
+        let sock = server.open(surf).unwrap();
+
+        let mut client = CanvasClient::connect(&sock).unwrap();
+        client
+            .configure(32, 32, PixelFormat::Rgba8, AlphaMode::Opaque, 2)
+            .unwrap();
+        assert!(matches!(
+            wait_event(&server, Duration::from_secs(2)),
+            CanvasEvent::Connected(s) if s == surf
+        ));
+
+        for rect in [
+            PixelRect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            PixelRect {
+                x: 20,
+                y: 20,
+                width: 5,
+                height: 5,
+            },
+        ] {
+            let mut f = client
+                .acquire(Some(Duration::from_secs(2)))
+                .unwrap()
+                .unwrap();
+            f.pixels_mut()[..4].copy_from_slice(&[rect.x as u8, 0, 0, 255]);
+            f.present(vec![rect]).unwrap();
+        }
+        // İki karenin de işlenip tek bekleyen karede birleşmesini bekle.
+        let dl = Instant::now() + Duration::from_secs(2);
+        let f = client
+            .acquire(Some(Duration::from_secs(2)))
+            .unwrap()
+            .unwrap();
+        drop(f);
+        thread::sleep(Duration::from_millis(20));
+        assert!(Instant::now() < dl);
+
+        let ev = wait_event(&server, Duration::from_secs(2));
+        match ev {
+            CanvasEvent::Frame(frame) => {
+                assert_eq!(&frame.pixels[..4], &[20, 0, 0, 255]);
+                assert_eq!(frame.damage.len(), 2);
+            }
+            other => panic!("beklenmeyen olay: {other:?}"),
+        }
+        assert!(server.try_recv().is_none());
+    }
+
+    #[test]
+    fn viewport_coalescing_and_acquire_queues_events() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+        let surf = sref(40, 1);
+        let sock = server.open(surf).unwrap();
+
+        let mut client = CanvasClient::connect(&sock).unwrap();
+        client
+            .configure(8, 8, PixelFormat::Rgba8, AlphaMode::Opaque, 1)
+            .unwrap();
+        assert!(matches!(
+            wait_event(&server, Duration::from_secs(2)),
+            CanvasEvent::Connected(s) if s == surf
+        ));
+
+        // Sunucu acquire öncesi olaylar ve çok sayıda Viewport göndersin.
+        server
+            .send(
+                surf,
+                CanvasCmd::Resized {
+                    size: Size {
+                        width: 100,
+                        height: 50,
+                    },
+                    scale: 2.0,
+                },
+            )
+            .unwrap();
+        server.send(surf, CanvasCmd::Visible(true)).unwrap();
+        server
+            .send(
+                surf,
+                CanvasCmd::Click {
+                    u: 0.5,
+                    v: 0.5,
+                    button: 1,
+                },
+            )
+            .unwrap();
+        for i in 0..40u32 {
+            server
+                .send(
+                    surf,
+                    CanvasCmd::Viewport(Viewport {
+                        scroll_x: i as f32,
+                        scroll_y: 0.0,
+                        zoom: 1.0,
+                        size: Size {
+                            width: 100,
+                            height: 50,
+                        },
+                    }),
+                )
+                .unwrap();
+        }
+
+        // İlk acquire tüm ara olayları kaybetmeden kuyruklamalı.
+        let frame = client
+            .acquire(Some(Duration::from_secs(2)))
+            .unwrap()
+            .unwrap();
+        frame.present(vec![]).unwrap();
+
+        let mut saw_resized = false;
+        let mut saw_visible = false;
+        let mut saw_click = false;
+        let mut last_vp_x = None;
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            match client.poll_event(Some(Duration::from_millis(100))).unwrap() {
+                Some(Event::Resized { size, scale }) => {
+                    assert_eq!(
+                        size,
+                        Size {
+                            width: 100,
+                            height: 50
+                        }
+                    );
+                    assert_eq!(scale, 2.0);
+                    saw_resized = true;
+                }
+                Some(Event::Visible(true)) => saw_visible = true,
+                Some(Event::Click { button: 1, .. }) => saw_click = true,
+                Some(Event::Viewport(vp)) => last_vp_x = Some(vp.scroll_x),
+                Some(other) => panic!("beklenmeyen olay: {other:?}"),
+                None => {
+                    if saw_resized && saw_visible && saw_click && last_vp_x == Some(39.0) {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_resized && saw_visible && saw_click);
+        assert_eq!(last_vp_x, Some(39.0));
+    }
+
+    #[test]
+    fn slow_producer_does_not_block_other_surface() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+        let slow = sref(50, 1);
+        let fast = sref(51, 1);
+        let slow_sock = server.open(slow).unwrap();
+        let fast_sock = server.open(fast).unwrap();
+
+        // Yavaş üretici bağlanır ama hiç okumaz.
+        let _slow_stream = CanvasClient::connect(&slow_sock).unwrap();
+        let mut fast_client = CanvasClient::connect(&fast_sock).unwrap();
+        fast_client
+            .configure(8, 8, PixelFormat::Rgba8, AlphaMode::Opaque, 1)
+            .unwrap();
+
+        // Sınırlı kuyruğu taşır; send bloklamamalı.
+        let start = Instant::now();
+        let mut overflowed = false;
+        for _ in 0..400 {
+            if matches!(
+                server.send(slow, CanvasCmd::Visible(true)),
+                Err(ServerError::QueueFull(s) | ServerError::UnknownSurface(s)) if s == slow
+            ) {
+                overflowed = true;
+                break;
+            }
+        }
+        assert!(overflowed, "yavaş üretici kuyruğu taşmalı");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // Sağlıklı surface kesintisiz çalışmalı.
+        let mut frame = fast_client
+            .acquire(Some(Duration::from_secs(2)))
+            .unwrap()
+            .unwrap();
+        frame.pixels_mut()[..4].copy_from_slice(&[9, 8, 7, 255]);
+        frame
+            .present(vec![PixelRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            }])
+            .unwrap();
+
+        let mut fast_ok = false;
+        let mut slow_failed = false;
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !(fast_ok && slow_failed) && Instant::now() < dl {
+            if let Some(ev) = server.try_recv() {
+                match ev {
+                    CanvasEvent::Frame(f) if f.key.owner == fast => {
+                        assert_eq!(&f.pixels[..4], &[9, 8, 7, 255]);
+                        fast_ok = true;
+                    }
+                    CanvasEvent::Failed(s, _) if s == slow => slow_failed = true,
+                    _ => {}
+                }
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(fast_ok && slow_failed);
+    }
+
+    #[test]
+    fn reconfigure_invalidates_old_lease() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+        let surf = sref(60, 1);
+        let sock = server.open(surf).unwrap();
+        let c = UnixStream::connect(&sock).unwrap();
+
+        let hello = wire::encode_client_packet(&ClientPacket::Hello {
+            version: PROTOCOL_VERSION,
+        })
+        .unwrap();
+        wire::send_frame(&c, &hello, &[]).unwrap();
+        let _ = wire::recv_frame(&c).unwrap(); // Welcome
+
+        let cfg1 = wire::encode_client_packet(&ClientPacket::Configure {
+            layout: PixelLayout {
+                width: 8,
+                height: 8,
+                stride: 32,
+                format: PixelFormat::Rgba8,
+                alpha: AlphaMode::Opaque,
+            },
+            slots: 1,
+        })
+        .unwrap();
+        wire::send_frame(&c, &cfg1, &[]).unwrap();
+        let _ = wire::recv_frame(&c).unwrap(); // Buffers 1
+        let rel1 = wire::recv_frame(&c).unwrap();
+        let old_lease = match wire::decode_to_producer(&rel1.payload).unwrap() {
+            ToProducer::Release { lease } => lease,
+            other => panic!("beklenen Release, gelen {other:?}"),
+        };
+
+        let cfg2 = wire::encode_client_packet(&ClientPacket::Configure {
+            layout: PixelLayout {
+                width: 16,
+                height: 16,
+                stride: 64,
+                format: PixelFormat::Rgba8,
+                alpha: AlphaMode::Opaque,
+            },
+            slots: 1,
+        })
+        .unwrap();
+        wire::send_frame(&c, &cfg2, &[]).unwrap();
+        let _ = wire::recv_frame(&c).unwrap(); // Buffers 2
+        let _ = wire::recv_frame(&c).unwrap(); // Release 2
+
+        let stale = wire::encode_client_packet(&ClientPacket::Present {
+            lease: old_lease,
+            damage: vec![],
+        })
+        .unwrap();
+        wire::send_frame(&c, &stale, &[]).unwrap();
+        assert!(wait_failed(&server, surf, Duration::from_secs(2)).contains("seq"));
+    }
+}

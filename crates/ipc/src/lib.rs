@@ -3,6 +3,10 @@
 //! (SEQPACKET değil: 16 MiB'lik `Message` tek pakete sığmaz.)
 
 pub mod canvas;
+pub mod client;
 pub mod present;
+pub mod server;
+pub mod shm;
+pub mod wire;
 
 pub const PROTOCOL_VERSION: u32 = 1;
