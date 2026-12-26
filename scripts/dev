@@ -5,6 +5,7 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 podman image exists nvgui-dev || podman build -t nvgui-dev -f "$root/containers/Containerfile.dev" "$root/containers"
 set -- nvgui-dev "$@"
+[ -n "${E2E_OUT:-}" ] && set -- -v "$E2E_OUT:/tmp/e2e" "$@"
 [ -d /dev/dri ] && set -- --device /dev/dri "$@"
 exec podman run --rm --security-opt label=disable \
   -v "$root:/work" -v nvgui-cargo:/root/.cargo/registry -v nvgui-target:/target \
