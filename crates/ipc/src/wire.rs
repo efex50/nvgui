@@ -481,6 +481,12 @@ pub fn encode_to_server(msg: &ToServer) -> Result<Vec<u8>, WireError> {
         ToServer::Present { lease, damage } => {
             ValueRef::Array(vec![v_str("present"), v_lease(*lease), v_damage(damage)?])
         }
+        ToServer::Message(data) => return encode_client_message(data),
+        ToServer::ContentSize(size) => ValueRef::Array(vec![
+            v_str("content_size"),
+            v_u32(size.width),
+            v_u32(size.height),
+        ]),
     };
     encode_value_ref(&val)
 }
