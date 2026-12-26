@@ -159,6 +159,8 @@ pub enum LuaEvent {
         scroll_x: f32,
         scroll_y: f32,
         zoom: f32,
+        /// Kaydırma yok sayılır; görünen bölgenin ortası korunur.
+        keep_center: bool,
     },
     Focus {
         buf: BufId,

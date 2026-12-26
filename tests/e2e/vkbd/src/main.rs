@@ -5,6 +5,7 @@
 //! - `type <metin>`
 //! - `key ctrl+backslash` (ör. `Return`, `Escape`, `ctrl+w`, `shift+alt+x`)
 //! - `click x y [button]` (button: `left`|`right`|`middle` veya evdev kodu)
+//! - `drag x1 y1 x2 y2` (sol tuşla)
 //! - `scroll x y dy`
 //! - `move x y`
 //! - `sleep ms`
@@ -521,6 +522,28 @@ impl Device {
         self.flush()
     }
 
+    fn drag(&self, from: (u32, u32), to: (u32, u32)) -> Result<(), String> {
+        const STEPS: i64 = 12;
+        self.move_to(from.0, from.1)?;
+        thread::sleep(Duration::from_millis(15));
+        self.vptr
+            .button(self.now_ms(), BTN_LEFT, ButtonState::Pressed);
+        self.vptr.frame();
+        self.flush()?;
+        let at = |a: u32, b: u32, i: i64| {
+            (i64::from(a) + (i64::from(b) - i64::from(a)) * i / STEPS) as u32
+        };
+        for i in 1..=STEPS {
+            thread::sleep(Duration::from_millis(12));
+            self.move_to(at(from.0, to.0, i), at(from.1, to.1, i))?;
+        }
+        thread::sleep(Duration::from_millis(15));
+        self.vptr
+            .button(self.now_ms(), BTN_LEFT, ButtonState::Released);
+        self.vptr.frame();
+        self.flush()
+    }
+
     fn scroll(&self, x: u32, y: u32, dy: f64) -> Result<(), String> {
         self.vptr
             .motion_absolute(self.now_ms(), x, y, self.width, self.height);
@@ -579,6 +602,12 @@ impl Device {
                         .map_err(|_| format!("geçersiz fare düğmesi: {raw}"))?,
                 };
                 self.click(x, y, btn)
+            }
+            "drag" => {
+                let mut next = || parse_u32(parts.next(), "drag koordinatı");
+                let from = (next()?, next()?);
+                let to = (next()?, next()?);
+                self.drag(from, to)
             }
             "scroll" => {
                 let x = parse_u32(parts.next(), "scroll x")?;

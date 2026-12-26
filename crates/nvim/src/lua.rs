@@ -42,6 +42,9 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
             scroll_x: get_f32(payload, "scroll_x")?,
             scroll_y: get_f32(payload, "scroll_y")?,
             zoom: get_f32(payload, "zoom")?,
+            keep_center: map_get(payload, "keep_center")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         "focus" => LuaEvent::Focus {
             buf: BufId(get_i64(payload, "buf")?),
@@ -288,6 +291,7 @@ mod tests {
                 scroll_x: 10.0,
                 scroll_y: 20.5,
                 zoom: 1.25,
+                keep_center: false,
             })
         );
         assert_eq!(

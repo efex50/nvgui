@@ -7,6 +7,7 @@ use nvgui_core::{
     frame::PixelLayout,
     geometry::{PixelRect, Size},
     id::SurfaceRef,
+    input::KeyEvent,
 };
 
 /// Bir tampon slotunun geçici sahipliği.
@@ -74,6 +75,8 @@ pub enum ToProducer {
     /// Görünen bölge; yalnızca odaktaki pencere için, son değer geçerli olacak şekilde
     /// birleştirilerek gönderilir. Üretici net çizmek için bunu kullanır.
     Viewport(Viewport),
+    /// Surface içindeyken (passthrough) basılan tuş; `repeat` tekrarları da gelir.
+    Key(KeyEvent),
     /// Surface içinde normalize (0..1) tıklama.
     Click {
         u: f32,

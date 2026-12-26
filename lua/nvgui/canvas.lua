@@ -6,6 +6,9 @@ local M = {}
 
 local PAN_STEP = 40
 local SCROLL_HALF_STEP = 200
+local PAGE_STEP = 600
+--- Belge sınırını aşan değer; GUI içerik sınırına kırpar.
+local FAR = 1e9
 local ZOOM_FACTOR = 1.25
 local MIN_ZOOM = 0.05
 local MAX_ZOOM = 64.0
@@ -90,7 +93,7 @@ local function get_or_init_vp(buf, win)
   return vp
 end
 
-local function set_viewport(buf, win, scroll_x, scroll_y, zoom)
+local function set_viewport(buf, win, scroll_x, scroll_y, zoom, keep_center)
   local map = ensure_buf_viewports(buf)
   local prev = map[win]
   local next_vp = {
@@ -107,6 +110,7 @@ local function set_viewport(buf, win, scroll_x, scroll_y, zoom)
     scroll_x = next_vp.scroll_x,
     scroll_y = next_vp.scroll_y,
     zoom = next_vp.zoom,
+    keep_center = keep_center or nil,
   })
   return true
 end
@@ -142,24 +146,28 @@ local function install_keymaps(obj)
     })
   end
 
-  map("h", function()
-    obj:pan(-PAN_STEP * vim.v.count1, 0)
-  end, "nvgui canvas: sola kaydır")
-  map("l", function()
-    obj:pan(PAN_STEP * vim.v.count1, 0)
-  end, "nvgui canvas: sağa kaydır")
-  map("j", function()
-    obj:pan(0, PAN_STEP * vim.v.count1)
-  end, "nvgui canvas: aşağı kaydır")
-  map("k", function()
-    obj:pan(0, -PAN_STEP * vim.v.count1)
-  end, "nvgui canvas: yukarı kaydır")
-  map("<C-d>", function()
-    obj:pan(0, SCROLL_HALF_STEP * vim.v.count1)
-  end, "nvgui canvas: yarım ekran aşağı")
-  map("<C-u>", function()
-    obj:pan(0, -SCROLL_HALF_STEP * vim.v.count1)
-  end, "nvgui canvas: yarım ekran yukarı")
+  local function pan_map(keys, dx, dy, desc)
+    for _, lhs in ipairs(keys) do
+      map(lhs, function()
+        obj:pan(dx * vim.v.count1, dy * vim.v.count1)
+      end, "nvgui canvas: " .. desc)
+    end
+  end
+  pan_map({ "h", "<Left>" }, -PAN_STEP, 0, "sola kaydır")
+  pan_map({ "l", "<Right>" }, PAN_STEP, 0, "sağa kaydır")
+  pan_map({ "j", "<Down>" }, 0, PAN_STEP, "aşağı kaydır")
+  pan_map({ "k", "<Up>" }, 0, -PAN_STEP, "yukarı kaydır")
+  pan_map({ "<C-d>" }, 0, SCROLL_HALF_STEP, "yarım ekran aşağı")
+  pan_map({ "<C-u>" }, 0, -SCROLL_HALF_STEP, "yarım ekran yukarı")
+  pan_map({ "<C-f>", "<PageDown>" }, 0, PAGE_STEP, "sayfa aşağı")
+  pan_map({ "<C-b>", "<PageUp>" }, 0, -PAGE_STEP, "sayfa yukarı")
+  pan_map({ "gg", "<Home>" }, 0, -FAR, "başa git")
+  pan_map({ "G", "<End>" }, 0, FAR, "sona git")
+  for _, lhs in ipairs({ "i", "<CR>" }) do
+    map(lhs, function()
+      obj:focus()
+    end, "nvgui canvas: tuşları üreticiye gönder")
+  end
   map("+", function()
     local vp = obj:view()
     obj:zoom(vp.zoom * (ZOOM_FACTOR ^ vim.v.count1))
@@ -218,7 +226,8 @@ function Canvas:zoom(factor, win)
     return self
   end
   local vp = get_or_init_vp(self.buf, target_win)
-  set_viewport(self.buf, target_win, vp.scroll_x, vp.scroll_y, clamp_zoom(factor))
+  -- Kaydırmayı GUI hesaplar ve _on_viewport ile geri bildirir.
+  set_viewport(self.buf, target_win, vp.scroll_x, vp.scroll_y, clamp_zoom(factor), true)
   return self
 end
 
@@ -234,6 +243,14 @@ function Canvas:pan(dx, dy, win)
   end
   local vp = get_or_init_vp(self.buf, target_win)
   set_viewport(self.buf, target_win, vp.scroll_x + ddx, vp.scroll_y + ddy, vp.zoom)
+  return self
+end
+
+--- Tuş olaylarını üreticiye yönlendirir; kaçış dizisiyle çıkılır.
+function Canvas:focus()
+  if vim.api.nvim_buf_is_valid(self.buf) then
+    sync.notify("focus", { buf = self.buf })
+  end
   return self
 end
 
@@ -333,6 +350,10 @@ function M._on_message(buf, data)
 end
 
 --- GUI tarafından kırpılmış viewport değeri geri bildirildiğinde çağrılır.
+function M._view(buf, win)
+  return vim.deepcopy(get_or_init_vp(buf, win))
+end
+
 function M._on_viewport(win, scroll_x, scroll_y, zoom)
   local id = sync.to_int(win)
   if not id or not is_finite(scroll_x) or not is_finite(scroll_y) or not is_finite(zoom) or zoom <= 0 then

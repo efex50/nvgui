@@ -9,6 +9,8 @@
 //! - `{type = "jump", path, line, col}`
 //! - `{type = "status", pages, ms}`
 //! - `{type = "scroll", y}`
+//! - `{type = "pan", dx, dy}`: göreli kaydırma
+//! - `{type = "zoom", factor}`: göreli yakınlaştırma; 0 sıfırlar
 //!
 //! Tüm satır ve sütun değerleri 0 tabanlıdır; `col` bayt cinsindendir.
 
@@ -80,6 +82,13 @@ pub enum OutboundMsg {
     },
     Scroll {
         y: f32,
+    },
+    Pan {
+        dx: f32,
+        dy: f32,
+    },
+    Zoom {
+        factor: f32,
     },
 }
 
@@ -171,6 +180,15 @@ pub fn encode_outbound(msg: &OutboundMsg) -> Result<Vec<u8>, ProtocolError> {
                 (Value::from("y"), Value::F64(f64::from(clean_y))),
             ])
         }
+        OutboundMsg::Pan { dx, dy } => Value::Map(vec![
+            (Value::from("type"), Value::from("pan")),
+            (Value::from("dx"), Value::F64(f64::from(*dx))),
+            (Value::from("dy"), Value::F64(f64::from(*dy))),
+        ]),
+        OutboundMsg::Zoom { factor } => Value::Map(vec![
+            (Value::from("type"), Value::from("zoom")),
+            (Value::from("factor"), Value::F64(f64::from(*factor))),
+        ]),
     };
 
     let mut out = Vec::new();

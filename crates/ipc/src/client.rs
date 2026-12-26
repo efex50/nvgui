@@ -8,6 +8,7 @@ use crate::PROTOCOL_VERSION;
 use crate::canvas::{self, Lease, ToProducer, ToServer, Viewport};
 use crate::shm::{self, MAX_SLOTS, ShmError, ShmRegion};
 use crate::wire::{self, FrameReader, WireError};
+use nvgui_core::input::KeyEvent;
 use nvgui_core::{
     frame::{AlphaMode, PixelFormat, PixelLayout},
     geometry::{PixelRect, Size},
@@ -60,6 +61,7 @@ pub enum Event {
     Message(Vec<u8>),
     Viewport(Viewport),
     Click { u: f32, v: f32, button: u32 },
+    Key(KeyEvent),
     Closed,
 }
 
@@ -361,6 +363,7 @@ impl CanvasClient {
             ToProducer::Message(data) => Some(Event::Message(data)),
             ToProducer::Viewport(vp) => Some(Event::Viewport(vp)),
             ToProducer::Click { u, v, button } => Some(Event::Click { u, v, button }),
+            ToProducer::Key(key) => Some(Event::Key(key)),
             ToProducer::Closed => {
                 self.mark_closed();
                 Some(Event::Closed)

@@ -10,6 +10,7 @@ use crate::PROTOCOL_VERSION;
 use crate::canvas::{self, Lease, ToProducer, ToServer, Viewport};
 use crate::shm::{self, MAX_SLOTS, ShmRegion};
 use crate::wire::{self, WireError};
+use nvgui_core::input::KeyEvent;
 use nvgui_core::{
     frame::{CpuFrame, PixelLayout},
     geometry::{PixelRect, Size},
@@ -75,6 +76,7 @@ pub enum CanvasCmd {
         v: f32,
         button: u32,
     },
+    Key(KeyEvent),
     Close,
 }
 
@@ -115,6 +117,7 @@ enum Outgoing {
         v: f32,
         button: u32,
     },
+    Key(KeyEvent),
     Closed,
 }
 
@@ -615,6 +618,13 @@ impl CanvasServer {
                     return Err(ServerError::QueueFull(surface));
                 }
             }
+            CanvasCmd::Key(key) => {
+                if shared.enqueue(Outgoing::Key(key)).is_err() {
+                    shared.fail("üretici çıkış kuyruğu taştı".into());
+                    self.remove_surface(surface);
+                    return Err(ServerError::QueueFull(surface));
+                }
+            }
             CanvasCmd::Close => {
                 shared.closed_by_server.store(true, Ordering::Release);
                 shared.events.mark_surface_closed(surface);
@@ -801,6 +811,10 @@ fn send_outgoing(stream: &UnixStream, msg: Outgoing) -> Result<(), WireError> {
         }
         Outgoing::Viewport(vp) => {
             let bytes = wire::encode_to_producer(&ToProducer::Viewport(vp))?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Key(key) => {
+            let bytes = wire::encode_to_producer(&ToProducer::Key(key))?;
             wire::send_frame(stream, &bytes, &[])
         }
         Outgoing::Click { u, v, button } => {

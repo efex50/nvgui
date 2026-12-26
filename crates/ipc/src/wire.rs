@@ -6,6 +6,7 @@
 //! veya fazla FD'ler derhal kapatılır.
 
 use crate::canvas::{self, Lease, ToProducer, ToServer, Viewport};
+use nvgui_core::input::{KeyEvent, Modifiers};
 use nvgui_core::{
     frame::{AlphaMode, PixelFormat, PixelLayout},
     geometry::{PixelRect, Size},
@@ -515,6 +516,22 @@ pub fn encode_to_producer(msg: &ToProducer) -> Result<Vec<u8>, WireError> {
             ValueRef::F32(*v),
             v_u32(*button),
         ]),
+        ToProducer::Key(key) => {
+            let m = key.modifiers;
+            let flags = u32::from(key.pressed)
+                | u32::from(key.repeat) << 1
+                | u32::from(m.shift) << 2
+                | u32::from(m.ctrl) << 3
+                | u32::from(m.alt) << 4
+                | u32::from(m.logo) << 5;
+            ValueRef::Array(vec![
+                v_str("key"),
+                v_u32(key.evdev),
+                v_str(&key.keysym),
+                key.text.as_deref().map_or(ValueRef::Nil, v_str),
+                v_u32(flags),
+            ])
+        }
         ToProducer::Closed => ValueRef::Array(vec![v_str("closed")]),
     };
     encode_value_ref(&val)
@@ -825,6 +842,30 @@ pub fn decode_to_producer(bytes: &[u8]) -> Result<ToProducer, WireError> {
                 button: expect_u32(&arr[3])?,
             })
         }
+        "key" => {
+            if arr.len() != 5 {
+                return Err(WireError::Decode("key 5 öğe olmalı".into()));
+            }
+            let text = match &arr[3] {
+                ValueRef::Nil => None,
+                other => Some(expect_str(other)?.to_owned()),
+            };
+            let flags = expect_u32(&arr[4])?;
+            let on = |bit: u32| flags & (1 << bit) != 0;
+            Ok(ToProducer::Key(KeyEvent {
+                evdev: expect_u32(&arr[1])?,
+                keysym: expect_str(&arr[2])?.to_owned(),
+                text,
+                modifiers: Modifiers {
+                    shift: on(2),
+                    ctrl: on(3),
+                    alt: on(4),
+                    logo: on(5),
+                },
+                pressed: on(0),
+                repeat: on(1),
+            }))
+        }
         "closed" => {
             if arr.len() != 1 {
                 return Err(WireError::Decode("closed 1 öğe olmalı".into()));
@@ -981,6 +1022,17 @@ mod tests {
             ToProducer::Visible(false),
             ToProducer::Message(vec![1, 2, 3, 4]),
             ToProducer::Viewport(vp),
+            ToProducer::Key(KeyEvent {
+                evdev: 108,
+                keysym: "Down".to_owned(),
+                text: None,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+                pressed: true,
+                repeat: true,
+            }),
             ToProducer::Click {
                 u: 0.25,
                 v: 0.75,

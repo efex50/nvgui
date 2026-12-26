@@ -288,6 +288,13 @@ local function apply_scroll(session, msg)
   return true
 end
 
+local function apply_view(session, fn)
+  local win = find_win_for_buf(session.canvas.buf, session.canvas.win)
+  if win then
+    fn(session.canvas, win)
+  end
+end
+
 local function on_message(session, data)
   if session.closed or type(data) ~= "string" then
     return
@@ -303,6 +310,19 @@ local function on_message(session, data)
     apply_jump(session, msg)
   elseif kind == "scroll" then
     apply_scroll(session, msg)
+  elseif kind == "pan" then
+    apply_view(session, function(cv, win)
+      cv:pan(tonumber(msg.dx) or 0, tonumber(msg.dy) or 0, win)
+    end)
+  elseif kind == "zoom" then
+    apply_view(session, function(cv, win)
+      local factor = tonumber(msg.factor) or 0
+      if factor > 0 then
+        cv:zoom(cv:view(win).zoom * factor, win)
+      else
+        cv:reset(win)
+      end
+    end)
   elseif kind == "status" then
     session.status = {
       pages = tonumber(msg.pages) or 0,

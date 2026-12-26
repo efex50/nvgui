@@ -10,4 +10,7 @@ Kendi ayarlarınla:   bin/nvgui dosya
 :Nvgui triangle    RGBA üçgen
 :Nvgui run foot    Wayland uygulaması; i ile içine gir, Esc Esc (ya da Ctrl+\) ile çık
 
+Önizlemede gez: önce Ctrl+w l ile pencereye geç ya da fareyle sürükle.
+  Yön tuşları / h j k l, PageUp/PageDown, gg, G, + - 0
+
 Sorun olursa günlük:   NVGUI_LOG=debug bin/nvgui dosya 2> nvgui.log

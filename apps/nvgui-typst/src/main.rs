@@ -11,6 +11,7 @@ use nvgui_ipc::shm::MAX_DIM;
 use nvgui_typst::compiler::{
     ClickAction, CompiledDoc, CompilerHandle, compile_once, resolve_click, resolve_cursor,
 };
+use nvgui_typst::keys::view_action;
 use nvgui_typst::protocol::{InboundMsg, OutboundMsg, decode_inbound, encode_outbound};
 use nvgui_typst::render::{DocLayout, PageCache, write_ppm};
 use nvgui_typst::world::PreviewWorld;
@@ -360,6 +361,11 @@ fn run_live(args: &Args) -> Result<(), String> {
                         }
                         ClickAction::ExternalIgnored => {}
                     }
+                }
+            }
+            Some(Event::Key(key)) => {
+                if let Some(msg) = view_action(&key, size) {
+                    let _ = send_msg(&mut client, &msg);
                 }
             }
             Some(Event::Message(raw)) => match decode_inbound(&raw) {

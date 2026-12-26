@@ -22,6 +22,8 @@ target/release/nvgui --clean belge.typ
 - [AGENTS.md](AGENTS.md) — kod yazan ajanlar için kurallar
 - `../docs/` — bu tasarımın dayandığı beş özgün plan. Çelişkide `ARCHITECTURE.md` geçerlidir.
 
+Önizleme ve canvas'larda gezinme (pencere odaktayken): yön tuşları veya `h j k l`, `PageUp/PageDown`, `gg`/`G`, `+`/`-`/`0`. Fareyle sürükleme ve tekerlek de kaydırır. `i` ile tuşlar doğrudan üreticiye gider, `Esc Esc` ile çıkılır. Typst sayfasına tıklamak kaynak satıra götürür.
+
 Ayarlar (`init.lua`):
 
 ```lua

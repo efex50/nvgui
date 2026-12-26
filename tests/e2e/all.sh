@@ -15,6 +15,7 @@ modes.sh
 unicode.sh
 triangle.sh
 typst.sh
+pan.sh
 keymap.sh
 "
 

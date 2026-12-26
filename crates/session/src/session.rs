@@ -166,6 +166,8 @@ pub struct Session {
     table: SurfaceTable,
     pending_mappings: Vec<PendingMapping>,
     router: InputRouter,
+    /// Sürüklenen canvas'ın Neovim penceresi.
+    canvas_drag_win: Option<WinId>,
     parts: HashMap<SurfaceId, Vec<(PartId, Rect)>>,
     image_sizes: HashMap<ImageKey, Size>,
     canvas_meta: HashMap<SurfaceRef, CanvasMeta>,
@@ -280,6 +282,7 @@ impl Session {
             table: SurfaceTable::new(),
             pending_mappings: Vec::new(),
             router: InputRouter::new(),
+            canvas_drag_win: None,
             parts: HashMap::new(),
             image_sizes: HashMap::new(),
             canvas_meta: HashMap::new(),
@@ -680,7 +683,14 @@ impl Session {
                 scroll_x,
                 scroll_y,
                 zoom,
-            } => self.handle_lua_viewport(win, scroll_x, scroll_y, zoom),
+                keep_center,
+            } => {
+                let scroll = Point {
+                    x: scroll_x,
+                    y: scroll_y,
+                };
+                self.handle_lua_viewport(win, ViewportState::new(scroll, zoom), keep_center);
+            }
             LuaEvent::Focus { buf } => self.handle_lua_focus(buf),
             LuaEvent::Config(config) => self.apply_input_config(&config),
         }
@@ -1306,7 +1316,7 @@ impl Session {
         }
     }
 
-    fn handle_lua_viewport(&mut self, win: WinId, scroll_x: f32, scroll_y: f32, zoom: f32) {
+    fn handle_lua_viewport(&mut self, win: WinId, mut vp: ViewportState, keep_center: bool) {
         let buf = self.table.buf_for_win(win).or_else(|| {
             self.pending_mappings.iter().rev().find_map(|m| match m {
                 PendingMapping::WinBuf { win: w, buf } if *w == win => Some(*buf),
@@ -1322,15 +1332,47 @@ impl Session {
         if !self.canvas_meta.contains_key(&sref) {
             return;
         }
-        let vp = ViewportState::new(
-            Point {
-                x: scroll_x,
-                y: scroll_y,
-            },
-            zoom,
-        );
+        if keep_center {
+            vp.scroll = self.centered_scroll(sref, win, vp.zoom);
+        }
         self.apply_viewport(win, buf, sref, vp, false);
+        if keep_center {
+            let now = self.logical_viewport(sref, win);
+            self.notify_lua_viewport(win, now.scroll.x, now.scroll.y, now.zoom);
+        }
         self.mark_scene_dirty_or_rebuild();
+    }
+
+    /// Yeni zoom'da görünen bölgenin ortasını yerinde tutan kaydırma.
+    fn centered_scroll(&mut self, sref: SurfaceRef, win: WinId, zoom: f32) -> Point {
+        let old = self.logical_viewport(sref, win);
+        let Some(size) = self.window_pixel_size_any(win) else {
+            return old.scroll;
+        };
+        let half = Point {
+            x: size.width as f32 / 2.0,
+            y: size.height as f32 / 2.0,
+        };
+        let ratio = zoom / old.zoom;
+        let is_sizing = self.table.sizing_window(sref.id) == Some(win);
+        if let Some(meta) = self.canvas_meta.get_mut(&sref)
+            && let Some(content) = &mut meta.content_size
+        {
+            if is_sizing {
+                // Üretici gerçek boyutu bildirene kadar tahmin; yoksa eski sınıra kırpılır.
+                content.width = (content.width as f32 * ratio).round() as u32;
+                content.height = (content.height as f32 * ratio).round() as u32;
+            }
+            Point {
+                x: (old.scroll.x + half.x) * ratio - half.x,
+                y: (old.scroll.y + half.y) * ratio - half.y,
+            }
+        } else {
+            Point {
+                x: old.scroll.x + half.x / old.zoom - half.x / zoom,
+                y: old.scroll.y + half.y / old.zoom - half.y / zoom,
+            }
+        }
     }
 
     fn apply_viewport(
@@ -1354,6 +1396,11 @@ impl Session {
             };
 
         let clamped = match (clamp_content, win_size) {
+            // Üreticinin bildirdiği boyut zoom'u zaten içerir; sınır ekran pikselinde hesaplanır.
+            (Some(content), Some(wsize)) if has_content_size => ViewportState {
+                zoom: raw_vp.normalized().zoom,
+                ..ViewportState::new(raw_vp.scroll, 1.0).clamped_to(content, wsize)
+            },
             (Some(content), Some(wsize)) => raw_vp.clamped_to(content, wsize),
             _ => raw_vp.normalized(),
         };
@@ -1410,7 +1457,7 @@ impl Session {
         let Some(sref) = self.table.surface_for_buf(buf) else {
             return;
         };
-        if !self.wayland_meta.contains_key(&sref) {
+        if !self.wayland_meta.contains_key(&sref) && !self.canvas_meta.contains_key(&sref) {
             return;
         }
         let key = ImageKey {
@@ -1485,6 +1532,9 @@ impl Session {
             if visible != prev_visible {
                 self.update_visibility_state(sref, buf, visible, buf_size);
             }
+            if !visible {
+                self.leave_hidden_surface(sref);
+            }
         }
 
         let wayland_refs: Vec<SurfaceRef> = self.wayland_meta.keys().copied().collect();
@@ -1541,16 +1591,22 @@ impl Session {
                 self.update_visibility_state(sref, buf, visible, buf_size);
             }
 
-            if !visible
-                && self.router.mode() == InputMode::Passthrough
-                && self
-                    .router
-                    .keyboard_focus()
-                    .is_some_and(|k| k.owner.id == sref.id)
-            {
-                let routes = self.router.set_mode(InputMode::Neovim);
-                self.apply_routes(routes);
+            if !visible {
+                self.leave_hidden_surface(sref);
             }
+        }
+    }
+
+    /// Görünmeyen surface klavyeyi tutmaya devam etmesin.
+    fn leave_hidden_surface(&mut self, sref: SurfaceRef) {
+        if self.router.mode() == InputMode::Passthrough
+            && self
+                .router
+                .keyboard_focus()
+                .is_some_and(|k| k.owner.id == sref.id)
+        {
+            let routes = self.router.set_mode(InputMode::Neovim);
+            self.apply_routes(routes);
         }
     }
 
@@ -1765,8 +1821,12 @@ impl Session {
                 Route::NvimMouse { grid, local, event } => {
                     self.send_nvim_mouse(grid, local, event);
                 }
-                Route::SurfaceKey { target: _, key } => {
-                    if let Some(wl) = &self.wayland {
+                Route::SurfaceKey { target, key } => {
+                    if self.canvas_meta.contains_key(&target.owner) {
+                        if let Some(srv) = &self.canvas_server {
+                            let _ = srv.send(target.owner, CanvasCmd::Key(key));
+                        }
+                    } else if let Some(wl) = &self.wayland {
                         wl.send(WaylandCmd::Key(key));
                     }
                 }
@@ -1783,12 +1843,22 @@ impl Session {
                         });
                     }
                 }
+                Route::CanvasPress { target } => self.handle_canvas_press(target),
+                Route::CanvasDrag { target, delta } => self.handle_canvas_drag(target, delta),
+                Route::CanvasDragEnd { target } => {
+                    if let Some(win) = self.canvas_drag_win.take() {
+                        let vp = self.logical_viewport(target.owner, win);
+                        self.notify_lua_viewport(win, vp.scroll.x, vp.scroll.y, vp.zoom);
+                    }
+                }
                 Route::CanvasClick {
                     target,
                     local,
                     button,
                 } => self.handle_canvas_click(target, local, button),
                 Route::KeyboardFocus(focus) => {
+                    // Compositor canvas'ları tanımaz; onların tuşları soketten gider.
+                    let focus = focus.filter(|k| self.wayland_meta.contains_key(&k.owner));
                     if let Some(wl) = &self.wayland {
                         wl.send(WaylandCmd::KeyboardFocus(focus));
                     }
@@ -1866,20 +1936,52 @@ impl Session {
         }
     }
 
-    fn handle_canvas_click(&mut self, target: ImageKey, local: Point, button: u32) {
-        if button == BTN_LEFT
-            && let Some(hit) = self.grid_hit_at(self.last_pointer_pos)
+    fn handle_canvas_press(&mut self, target: ImageKey) {
+        self.canvas_drag_win = None;
+        if let Some(hit) = self.grid_hit_at(self.last_pointer_pos)
             && let InputTarget::Grid(grid) = hit.target
             && let Some(placement) = self.published_grids.placements.get(&grid)
             && let Some(win) = placement.win
         {
+            if self.table.buf_for_win(win) == self.table.buf_for_surface(target.owner.id) {
+                self.canvas_drag_win = Some(win);
+            }
             self.table.focus_window(win);
             if let Some(nvim) = &self.nvim {
                 let _ = nvim.notify("nvim_set_current_win", vec![Value::from(win.0)]);
             }
             self.sync_surfaces();
         }
+    }
 
+    fn handle_canvas_drag(&mut self, target: ImageKey, delta: Point) {
+        let Some(win) = self.canvas_drag_win else {
+            return;
+        };
+        let sref = target.owner;
+        let Some(meta) = self.canvas_meta.get(&sref) else {
+            return;
+        };
+        let buf = meta.buf;
+        let vp = self.logical_viewport(sref, win);
+        // Üretici kendi ölçeklediği içerikte kaydırma zaten ekran pikselidir.
+        let scale = if meta.content_size.is_some() {
+            1.0
+        } else {
+            vp.zoom
+        };
+        let moved = ViewportState::new(
+            Point {
+                x: vp.scroll.x - delta.x / scale,
+                y: vp.scroll.y - delta.y / scale,
+            },
+            vp.zoom,
+        );
+        self.apply_viewport(win, buf, sref, moved, false);
+        self.mark_scene_dirty_or_rebuild();
+    }
+
+    fn handle_canvas_click(&mut self, target: ImageKey, local: Point, button: u32) {
         if let Some(size) = self.image_sizes.get(&target).copied()
             && size.width > 0
             && size.height > 0

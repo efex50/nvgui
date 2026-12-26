@@ -188,7 +188,7 @@ fn run(spin: bool) -> Result<(), ClientError> {
                 }
             }
             Some(Event::Closed) => return Ok(()),
-            Some(Event::Message(_) | Event::Viewport(_) | Event::Click { .. }) => {}
+            Some(Event::Message(_) | Event::Viewport(_) | Event::Click { .. } | Event::Key(_)) => {}
             None => {
                 if spin && visible {
                     dirty = true;

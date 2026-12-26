@@ -100,6 +100,7 @@ Aynı anda iki görünüm sunulmaz: ölçümde float konumları kaybolduğu içi
 
 ## 7. Girdi
 
+- Passthrough modunda tuşlar Wayland uygulamasına compositor'dan, canvas üreticisine `ToProducer::Key` ile gider. Canvas'ta sol tuş bırakılınca tıklama, sürüklenince kaydırmadır.
 - Kaçış varsayılan `Esc Esc` ve `Ctrl+\`; `setup({ escape = {...}, escape_timeout = 300 })` ile değişir. Uygulamaya iletilmez, bırakma olayı da süzülür. Dizinin ilk tuşu en fazla `escape_timeout` ms tutulur; dizi tamamlanmazsa sırası bozulmadan uygulamaya gider.
 - Mod veya odak değişince ve bağlantı kopunca eski hedefin basılı tuşları bırakılır.
 - Düğme basılıyken fare, basıldığı hedefe kilitlidir.

@@ -36,6 +36,17 @@ pub enum Route {
         local: Point,
         button: u32,
     },
+    /// Canvas'a sol tuş basıldı; tıklama mı sürükleme mi olduğu bırakınca belli olur.
+    CanvasPress {
+        target: ImageKey,
+    },
+    CanvasDrag {
+        target: ImageKey,
+        delta: Point,
+    },
+    CanvasDragEnd {
+        target: ImageKey,
+    },
     KeyboardFocus(Option<ImageKey>),
     ModeChanged(InputMode),
 }
@@ -59,6 +70,19 @@ struct PointerGrab {
     target: InputTarget,
     last_local: Point,
     buttons: Vec<u32>,
+}
+
+/// Bu kadar piksel oynamadan basılı tuş tıklama sayılır.
+const DRAG_THRESHOLD: f32 = 4.0;
+
+/// Canvas üzerinde sol tuşla başlayan tıklama/sürükleme.
+#[derive(Debug, Clone, Copy)]
+struct CanvasGesture {
+    target: ImageKey,
+    local: Point,
+    start: Point,
+    last: Point,
+    dragging: bool,
 }
 
 fn same_key(a_evdev: u32, a_keysym: &str, b: &KeyEvent) -> bool {
@@ -104,6 +128,9 @@ pub struct InputRouter {
     pressed_keys: Vec<PressedKey>,
     swallowed_escapes: Vec<(u32, String)>,
     pointer_grab: Option<PointerGrab>,
+    gesture: Option<CanvasGesture>,
+    /// Son bilinen pencere konumu; düğme olayları konum taşımaz.
+    pointer: Point,
     last_hover: Option<InputTarget>,
 }
 
@@ -127,6 +154,8 @@ impl InputRouter {
             pressed_keys: Vec::new(),
             swallowed_escapes: Vec::new(),
             pointer_grab: None,
+            gesture: None,
+            pointer: Point::default(),
             last_hover: None,
         }
     }
@@ -198,6 +227,9 @@ impl InputRouter {
             }
         }
 
+        if self.gesture.is_some_and(|g| g.target.owner.id == surface) {
+            self.gesture = None;
+        }
         if matches!(self.last_hover, Some(InputTarget::Image(k)) if k.owner.id == surface) {
             self.last_hover = None;
         }
@@ -223,7 +255,7 @@ impl InputRouter {
     }
 
     pub fn is_pointer_grabbed(&self) -> bool {
-        self.pointer_grab.is_some()
+        self.pointer_grab.is_some() || self.gesture.is_some()
     }
 
     /// Mod değiştirir; eski hedefteki basılı tuşlar için release üretir.
@@ -316,6 +348,9 @@ impl InputRouter {
         let mut routes = self.flush_held();
         self.release_all_keys(&mut routes);
         self.swallowed_escapes.clear();
+        if let Some(g) = self.gesture.take().filter(|g| g.dragging) {
+            routes.push(Route::CanvasDragEnd { target: g.target });
+        }
         if let Some(grab) = self.pointer_grab.take() {
             for button in grab.buttons {
                 routes.push(pointer_route(
@@ -444,8 +479,23 @@ impl InputRouter {
     fn handle_key(&mut self, key: &KeyEvent, now: Instant) -> Vec<Route> {
         if key.pressed {
             if key.repeat {
-                if self.is_swallowed_escape(key) || self.mode == InputMode::Passthrough {
+                if self.is_swallowed_escape(key) {
                     return Vec::new();
+                }
+                if self.mode == InputMode::Passthrough {
+                    // Wayland istemcisi tekrarı kendi üretir; canvas üreticisinin tekrarı yok.
+                    return match self.keyboard_focus {
+                        Some(target)
+                            if self.surface_kind(target.owner.id) == SurfaceKind::Canvas
+                                && !self.is_held_down(key) =>
+                        {
+                            vec![Route::SurfaceKey {
+                                target,
+                                key: key.clone(),
+                            }]
+                        }
+                        _ => Vec::new(),
+                    };
                 }
                 if self.pressed_keys.iter().any(|p| {
                     same_key(p.evdev, &p.keysym, key) && matches!(p.target, KeyTarget::Surface(_))
@@ -493,6 +543,50 @@ impl InputRouter {
 
     fn handle_pointer(&mut self, event: PointerEvent, hit: Option<Hit>) -> Vec<Route> {
         let mut routes = Vec::new();
+        if let PointerEvent::Motion { position } = event {
+            self.pointer = position;
+        }
+        if let Some(mut g) = self.gesture {
+            match event {
+                PointerEvent::Motion { position } => {
+                    let from_start = Point {
+                        x: position.x - g.start.x,
+                        y: position.y - g.start.y,
+                    };
+                    g.dragging |= from_start.x.hypot(from_start.y) >= DRAG_THRESHOLD;
+                    if g.dragging {
+                        routes.push(Route::CanvasDrag {
+                            target: g.target,
+                            delta: Point {
+                                x: position.x - g.last.x,
+                                y: position.y - g.last.y,
+                            },
+                        });
+                        g.last = position;
+                    }
+                    self.gesture = Some(g);
+                    return routes;
+                }
+                PointerEvent::Button {
+                    button: BTN_LEFT,
+                    pressed: false,
+                } => {
+                    self.gesture = None;
+                    routes.push(if g.dragging {
+                        Route::CanvasDragEnd { target: g.target }
+                    } else {
+                        Route::CanvasClick {
+                            target: g.target,
+                            local: g.local,
+                            button: BTN_LEFT,
+                        }
+                    });
+                    return routes;
+                }
+                PointerEvent::Button { .. } | PointerEvent::Leave => return routes,
+                PointerEvent::Scroll { .. } => {}
+            }
+        }
         match event {
             PointerEvent::Button {
                 button,
@@ -535,18 +629,27 @@ impl InputRouter {
                                     event,
                                 });
                             }
-                            SurfaceKind::Canvas => {
-                                if self.click_to_focus && button == BTN_LEFT {
+                            SurfaceKind::Canvas if button == BTN_LEFT => {
+                                // İçine girilmiş canvas'a tıklamak kullanıcıyı dışarı atmaz.
+                                if self.click_to_focus && self.keyboard_focus != Some(key) {
                                     routes.extend(
                                         self.transition_focus_and_mode(InputMode::Neovim, None),
                                     );
                                 }
-                                routes.push(Route::CanvasClick {
+                                self.gesture = Some(CanvasGesture {
                                     target: key,
                                     local: hit.local,
-                                    button,
+                                    start: self.pointer,
+                                    last: self.pointer,
+                                    dragging: false,
                                 });
+                                routes.push(Route::CanvasPress { target: key });
                             }
+                            SurfaceKind::Canvas => routes.push(Route::CanvasClick {
+                                target: key,
+                                local: hit.local,
+                                button,
+                            }),
                         }
                     }
                     InputTarget::Grid(grid) => {
@@ -861,7 +964,7 @@ mod tests {
         );
 
         // Canvas tıklaması passthrough'a geçmez, CanvasClick üretir.
-        let click = router.handle(
+        let press = router.handle(
             &left_click(true),
             Some(Hit {
                 target: InputTarget::Image(canvas),
@@ -869,8 +972,9 @@ mod tests {
             }),
         );
         assert_eq!(router.mode(), InputMode::Neovim);
+        assert_eq!(press, vec![Route::CanvasPress { target: canvas }]);
         assert_eq!(
-            click,
+            router.handle(&left_click(false), None),
             vec![Route::CanvasClick {
                 target: canvas,
                 local: Point { x: 40.0, y: 50.0 },
@@ -1091,5 +1195,80 @@ mod tests {
             vec![("Escape".to_owned(), true), ("Escape".to_owned(), false)]
         );
         assert_eq!(router.escape_deadline(), None);
+    }
+
+    fn motion(x: f32, y: f32) -> PlatformEvent {
+        PlatformEvent::Pointer(PointerEvent::Motion {
+            position: Point { x, y },
+        })
+    }
+
+    #[test]
+    fn canvas_press_becomes_click_or_drag() {
+        let mut router = InputRouter::new();
+        let canvas = img_key(4);
+        router.set_surface_kind(canvas.owner.id, SurfaceKind::Canvas);
+        let hit = Some(Hit {
+            target: InputTarget::Image(canvas),
+            local: Point { x: 10.0, y: 20.0 },
+        });
+
+        router.handle(&motion(100.0, 100.0), hit);
+        assert_eq!(
+            router.handle(&left_click(true), hit),
+            vec![Route::CanvasPress { target: canvas }]
+        );
+        // Eşik altı titreme tıklamayı bozmaz.
+        assert!(router.handle(&motion(101.0, 101.0), hit).is_empty());
+        assert_eq!(
+            router.handle(&left_click(false), hit),
+            vec![Route::CanvasClick {
+                target: canvas,
+                local: Point { x: 10.0, y: 20.0 },
+                button: BTN_LEFT,
+            }]
+        );
+
+        router.handle(&motion(100.0, 100.0), hit);
+        router.handle(&left_click(true), hit);
+        let drag = |x, y| Route::CanvasDrag {
+            target: canvas,
+            delta: Point { x, y },
+        };
+        assert_eq!(
+            router.handle(&motion(100.0, 90.0), hit),
+            vec![drag(0.0, -10.0)]
+        );
+        // Pencerenin dışına çıkınca da sürer.
+        assert_eq!(
+            router.handle(&motion(97.0, 50.0), None),
+            vec![drag(-3.0, -40.0)]
+        );
+        assert_eq!(
+            router.handle(&left_click(false), None),
+            vec![Route::CanvasDragEnd { target: canvas }]
+        );
+    }
+
+    #[test]
+    fn focused_canvas_receives_keys_and_repeats() {
+        let (mut router, canvas) = passthrough_router();
+        router.set_surface_kind(canvas.owner.id, SurfaceKind::Canvas);
+        let none = Modifiers::default();
+        for repeat in [false, true] {
+            let down = key_event(108, "Down", none, true, repeat);
+            assert_eq!(
+                router.handle(&PlatformEvent::Key(down.clone()), None),
+                vec![Route::SurfaceKey {
+                    target: canvas,
+                    key: down
+                }]
+            );
+        }
+        let now = Instant::now();
+        press(&mut router, esc(true), now);
+        press(&mut router, esc(false), now);
+        press(&mut router, esc(true), now);
+        assert_eq!(router.mode(), InputMode::Neovim);
     }
 }
