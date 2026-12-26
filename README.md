@@ -60,3 +60,7 @@ Gerçek pencere kabul testleri (ekransız Sway, podman içinde):
 ```sh
 scripts/dev cargo build --workspace && scripts/dev tests/e2e/all.sh
 ```
+
+## Lisans
+
+[GPL-3.0-or-later](LICENSE). Pakette gelen PDFium kendi lisansıyla dağıtılır (`share/licenses/pdfium`).

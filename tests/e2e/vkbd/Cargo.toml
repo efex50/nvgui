@@ -3,6 +3,7 @@ name = "vkbd"
 description = "E2E testler icin gercek XKB keymap kullanan sanal klavye ve fare araci"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true
 publish = false
 
