@@ -1,6 +1,7 @@
 -- nvgui Lua köprüsü: yalnızca kontrol düzlemi. Piksel, FD veya soket yolu taşımaz.
 local canvas = require("nvgui.canvas")
 local commands = require("nvgui.commands")
+local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
 local sync = require("nvgui.sync")
 local wayland = require("nvgui.wayland")
@@ -46,6 +47,10 @@ local config = {
   click_to_focus = true,
   keymaps = true,
   handlers = normalize_handlers(nil),
+  image = {
+    auto_open = true,
+    telescope = true,
+  },
 }
 
 local function keymaps_enabled(kind)
@@ -132,6 +137,18 @@ function M.setup(opts)
   if opts.handlers ~= nil then
     config.handlers = normalize_handlers(opts.handlers)
   end
+  if opts.image ~= nil then
+    if type(opts.image) ~= "table" then
+      error("nvgui: image ayarları tablo olmalı", 2)
+    end
+    if opts.image.auto_open ~= nil then
+      config.image.auto_open = opts.image.auto_open == true
+    end
+    if opts.image.telescope ~= nil then
+      config.image.telescope = opts.image.telescope == true
+    end
+    image.setup(config.image)
+  end
   wire()
   sync.notify("config", gui_config())
   return M
@@ -147,7 +164,9 @@ end
 
 function M._attach(chan, caps)
   wire()
-  return sync._attach(chan, caps)
+  local response = sync._attach(chan, caps)
+  vim.schedule(image._on_attach)
+  return response
 end
 
 function M._detach(chan)

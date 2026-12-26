@@ -19,4 +19,10 @@ timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/t
 echo "==> tests/lua/test_rpc.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_rpc.lua"
 
+echo "==> tests/lua/test_typst.lua"
+timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_typst.lua"
+
+echo "==> tests/lua/test_image.lua"
+timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_image.lua"
+
 echo "==> Tüm Lua testleri geçti"

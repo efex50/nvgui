@@ -1,0 +1,603 @@
+-- Resim görüntüleyici Lua eklentisi (`:Nvgui image [dosya]` ve `image.attach`).
+local canvas = require("nvgui.canvas")
+local sync = require("nvgui.sync")
+
+local M = {}
+
+local NS = vim.api.nvim_create_namespace("nvgui_image")
+local AUTO_OPEN_GROUP = "nvgui_image_auto_open"
+local MAX_WINBAR_ERR = 200
+local MAX_VIRT_ERR = 500
+
+local SUPPORTED_EXTS = {
+  png = true,
+  jpg = true,
+  jpeg = true,
+  webp = true,
+  gif = true,
+  bmp = true,
+  svg = true,
+}
+
+-- SVG metin olarak açılır; yalnızca `:Nvgui image` veya açık `attach` ile önizlenir.
+local AUTO_OPEN_EXCLUDED = {
+  svg = true,
+}
+
+local config = {
+  auto_open = true,
+  telescope = true,
+  cmd = "nvgui-image",
+}
+
+local sessions = {}
+local auto_open_ready = false
+
+local function notify_err(msg)
+  vim.notify("nvgui image: " .. msg, vim.log.levels.ERROR)
+end
+
+local function is_finite(x)
+  return type(x) == "number" and x == x and x ~= math.huge and x ~= -math.huge
+end
+
+local function normalize_path(path)
+  if type(path) ~= "string" or path == "" then
+    return nil
+  end
+  return vim.fn.fnamemodify(path, ":p")
+end
+
+local function ext_of(path)
+  if type(path) ~= "string" or path == "" then
+    return ""
+  end
+  return vim.fn.fnamemodify(path, ":e"):lower()
+end
+
+local function is_auto_open_path(path)
+  local ext = ext_of(path)
+  return SUPPORTED_EXTS[ext] == true and not AUTO_OPEN_EXCLUDED[ext]
+end
+
+local function sanitize_text(raw, max_len)
+  local text = tostring(raw or ""):gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  if text == "" then
+    text = "bilinmeyen hata"
+  end
+  if max_len and #text > max_len then
+    text = text:sub(1, max_len - 3) .. "..."
+  end
+  return text
+end
+
+local function escape_winbar(text)
+  return tostring(text or ""):gsub("%%", "%%%%")
+end
+
+local function bin_exists(cmd)
+  if type(cmd) ~= "string" or cmd == "" then
+    return false
+  end
+  if vim.fn.executable(cmd) == 1 then
+    return true
+  end
+  -- Kurulu düzen (`<prefix>/share/nvgui/lua/nvgui` -> `<prefix>/bin/<cmd>`).
+  if not cmd:find("/", 1, true) then
+    local src = debug.getinfo(1, "S").source
+    if type(src) == "string" and vim.startswith(src, "@") then
+      local this_dir = vim.fn.fnamemodify(src:sub(2), ":p:h")
+      if this_dir:match("/share/nvgui/lua/nvgui$") then
+        local prefix = vim.fn.fnamemodify(this_dir, ":h:h:h:h")
+        if vim.fn.executable(prefix .. "/bin/" .. cmd) == 1 then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function format_winbar(session)
+  local parts = {}
+  local name = vim.fn.fnamemodify(session.path or "", ":t")
+  if name == "" then
+    name = "image"
+  end
+  parts[#parts + 1] = escape_winbar(name)
+
+  if session.error then
+    local short = sanitize_text(session.error, MAX_WINBAR_ERR)
+    parts[#parts + 1] = "[Hata: " .. escape_winbar(short) .. "]"
+    return table.concat(parts, "  ")
+  end
+
+  local meta = session.meta
+  if meta and meta.width and meta.height then
+    parts[#parts + 1] = string.format("%dx%d", meta.width, meta.height)
+  end
+
+  local view = session.view
+  local scale = view and (view.scale or view.zoom) or nil
+  if scale and scale > 0 then
+    parts[#parts + 1] = string.format("%d%%%%", math.floor(scale * 100 + 0.5))
+  end
+
+  if meta and meta.frames and meta.frames > 1 then
+    parts[#parts + 1] = string.format("%d kare", meta.frames)
+  end
+
+  return table.concat(parts, "  ")
+end
+
+local function is_showing_canvas(session)
+  return session.win
+    and vim.api.nvim_win_is_valid(session.win)
+    and session.canvas
+    and vim.api.nvim_buf_is_valid(session.canvas.buf)
+    and vim.api.nvim_win_get_buf(session.win) == session.canvas.buf
+end
+
+local function apply_winbar(session)
+  if not is_showing_canvas(session) then
+    return
+  end
+  if not session.winbar_active then
+    local ok, prev = pcall(function()
+      return vim.wo[session.win].winbar
+    end)
+    session.orig_winbar = ok and prev or ""
+    session.winbar_active = true
+  end
+  pcall(function()
+    vim.wo[session.win].winbar = format_winbar(session)
+  end)
+end
+
+local function restore_winbar(session)
+  if not session.winbar_active then
+    return
+  end
+  session.winbar_active = false
+  if session.win and vim.api.nvim_win_is_valid(session.win) then
+    pcall(function()
+      vim.wo[session.win].winbar = session.orig_winbar or ""
+    end)
+  end
+end
+
+local function clear_error(session)
+  session.error = nil
+  if session.canvas and vim.api.nvim_buf_is_valid(session.canvas.buf) then
+    pcall(vim.api.nvim_buf_clear_namespace, session.canvas.buf, NS, 0, -1)
+  end
+end
+
+local function set_error(session, raw_msg)
+  local clean = sanitize_text(raw_msg, MAX_VIRT_ERR)
+  session.error = clean
+  if session.canvas and vim.api.nvim_buf_is_valid(session.canvas.buf) then
+    local buf = session.canvas.buf
+    pcall(vim.api.nvim_buf_clear_namespace, buf, NS, 0, -1)
+    pcall(vim.api.nvim_buf_set_extmark, buf, NS, 0, 0, {
+      virt_text = { { "Hata: " .. clean, "ErrorMsg" } },
+      virt_text_pos = "eol",
+    })
+  end
+  apply_winbar(session)
+end
+
+local function send_msg(session, tbl)
+  if session.closed or not session.canvas or not vim.api.nvim_buf_is_valid(session.canvas.buf) then
+    return false
+  end
+  local ok, encoded = pcall(vim.mpack.encode, tbl)
+  if not ok then
+    return false
+  end
+  return session.canvas:send(encoded)
+end
+
+local function send_open(session, abs_path)
+  session.last_id = session.last_id + 1
+  session.path = abs_path
+  session.meta = nil
+  session.view = nil
+  apply_winbar(session)
+  -- Yeni resim sığdırılmış açılır.
+  session.canvas:reset(session.win)
+  return send_msg(session, {
+    type = "open",
+    path = abs_path,
+    id = session.last_id,
+  })
+end
+
+-- `0` ve `=` canvas'ın kendi sığdırma tuşlarıdır; burada yalnızca `1` (%100) eklenir.
+-- Ölçeğin tek sahibi canvas viewport'udur, bu yüzden üreticiye ayrıca mesaj gitmez.
+local function install_image_keymaps(session, opts)
+  local buf = session.canvas.buf
+  local has_canvas_map = opts and opts.keymaps
+  if has_canvas_map == nil then
+    local map = vim.api.nvim_buf_call(buf, function()
+      return vim.fn.maparg("=", "n", false, true)
+    end)
+    has_canvas_map = map.buffer == 1
+  end
+  if not has_canvas_map then
+    return
+  end
+  vim.keymap.set("n", "1", function()
+    local view = session.view
+    if view and view.zoom and view.scale then
+      session.canvas:zoom(view.zoom / view.scale)
+    end
+  end, {
+    buffer = buf,
+    silent = true,
+    nowait = true,
+    desc = "nvgui image: gerçek boyut (%100)",
+  })
+end
+
+local function on_message(session, data)
+  if session.closed or type(data) ~= "string" then
+    return
+  end
+  local ok, msg = pcall(vim.mpack.decode, data)
+  if not ok or type(msg) ~= "table" then
+    return
+  end
+
+  local kind = msg.type
+  if kind == "loaded" then
+    local id = sync.to_int(msg.id)
+    if not id or id ~= session.last_id then
+      return
+    end
+    if type(msg.path) == "string" and msg.path ~= "" then
+      session.path = msg.path
+    end
+    local w = is_finite(msg.width) and msg.width > 0 and math.floor(msg.width) or nil
+    local h = is_finite(msg.height) and msg.height > 0 and math.floor(msg.height) or nil
+    local frames = is_finite(msg.frames) and msg.frames > 0 and math.floor(msg.frames) or nil
+    local ms = is_finite(msg.ms) and msg.ms >= 0 and msg.ms or nil
+    session.meta = {
+      width = w,
+      height = h,
+      format = type(msg.format) == "string" and msg.format or nil,
+      frames = frames,
+      ms = ms,
+    }
+    clear_error(session)
+    apply_winbar(session)
+  elseif kind == "error" then
+    local id = sync.to_int(msg.id)
+    if not id or id ~= session.last_id then
+      return
+    end
+    if type(msg.path) == "string" and msg.path ~= "" then
+      session.path = msg.path
+    end
+    session.meta = nil
+    set_error(session, msg.message)
+  elseif kind == "view" then
+    local zoom = is_finite(msg.zoom) and msg.zoom > 0 and msg.zoom or nil
+    local scale = is_finite(msg.scale) and msg.scale > 0 and msg.scale or nil
+    local fit = nil
+    if type(msg.fit) == "boolean" or (is_finite(msg.fit) and msg.fit > 0) then
+      fit = msg.fit
+    end
+    session.view = {
+      zoom = zoom,
+      fit = fit,
+      scale = scale,
+    }
+    apply_winbar(session)
+  end
+end
+
+local function cleanup_session(session, close_canvas, defer_close, keep_error)
+  if session.closed then
+    return
+  end
+  session.closed = true
+  if sessions[session.win] == session then
+    sessions[session.win] = nil
+  end
+
+  if session.augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
+    session.augroup = nil
+  end
+
+  if not keep_error then
+    clear_error(session)
+    restore_winbar(session)
+  end
+
+  if close_canvas and session.canvas and vim.api.nvim_buf_is_valid(session.canvas.buf) then
+    local cv = session.canvas
+    local function do_close()
+      if vim.api.nvim_buf_is_valid(cv.buf) then
+        return cv:close()
+      end
+      return true
+    end
+    if defer_close then
+      vim.schedule(do_close)
+    elseif not do_close() then
+      vim.schedule(do_close)
+    end
+  end
+end
+
+local function auto_open(buf)
+  if not sync.is_attached() or not config.auto_open or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  if vim.bo[buf].buftype ~= "" then
+    return
+  end
+  local abs_path = normalize_path(vim.api.nvim_buf_get_name(buf))
+  if not abs_path or not is_auto_open_path(abs_path) or not M.available() then
+    return
+  end
+  local cur_win = vim.api.nvim_get_current_win()
+  local win = vim.api.nvim_win_get_buf(cur_win) == buf and cur_win or vim.fn.bufwinid(buf)
+  if win <= 0 then
+    return
+  end
+
+  -- Ham dosya buffer'ını koru: `:w` / `:w!` diskteki resmi asla ezmesin.
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].readonly = true
+  vim.bo[buf].modified = false
+  vim.bo[buf].buflisted = false
+
+  if M.attach(win, abs_path) then
+    vim.schedule(function()
+      if vim.api.nvim_buf_is_valid(buf) and vim.fn.bufwinid(buf) == -1 then
+        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+      end
+    end)
+  end
+end
+
+local function setup_auto_open()
+  if auto_open_ready then
+    return
+  end
+  auto_open_ready = true
+
+  vim.api.nvim_create_autocmd("BufReadPost", {
+    group = vim.api.nvim_create_augroup(AUTO_OPEN_GROUP, { clear = true }),
+    callback = function(ev)
+      auto_open(ev.buf)
+    end,
+  })
+end
+
+--- GUI bağlandığında, ondan önce okunmuş görünür resimleri açar (`nvgui resim.png`).
+function M._on_attach()
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_is_valid(win) then
+      auto_open(vim.api.nvim_win_get_buf(win))
+    end
+  end
+end
+
+function M.setup(opts)
+  if opts ~= nil and type(opts) ~= "table" then
+    error("nvgui image: setup() tablo argümanı bekler", 2)
+  end
+  opts = opts or {}
+  if opts.auto_open ~= nil then
+    config.auto_open = opts.auto_open == true
+  end
+  if opts.telescope ~= nil then
+    config.telescope = opts.telescope == true
+  end
+  if opts.cmd ~= nil and type(opts.cmd) == "string" and opts.cmd ~= "" then
+    config.cmd = opts.cmd
+  end
+  setup_auto_open()
+  return M
+end
+
+function M.get_config()
+  return vim.deepcopy(config)
+end
+
+function M.supported(path)
+  return SUPPORTED_EXTS[ext_of(path)] == true
+end
+
+function M.available()
+  if not sync.is_attached() then
+    return false
+  end
+  return bin_exists(config.cmd)
+end
+
+function M.attach(win, path, opts)
+  opts = opts or {}
+  if not sync.is_attached() then
+    notify_err("GUI bağlı değil")
+    return nil
+  end
+  if type(win) ~= "number" or not vim.api.nvim_win_is_valid(win) then
+    notify_err("geçersiz pencere: " .. tostring(win))
+    return nil
+  end
+  local abs_path = normalize_path(path)
+  if not abs_path then
+    notify_err("geçerli bir dosya yolu gerekli")
+    return nil
+  end
+
+  local existing = sessions[win]
+  if existing and not existing.closed and existing.canvas and vim.api.nvim_buf_is_valid(existing.canvas.buf) then
+    if vim.api.nvim_win_get_buf(win) ~= existing.canvas.buf then
+      pcall(vim.api.nvim_win_set_buf, win, existing.canvas.buf)
+      sync.sync_wins()
+    end
+    send_open(existing, abs_path)
+    return existing.handle
+  end
+
+  local cmd = (type(opts.cmd) == "string" and opts.cmd ~= "") and opts.cmd or config.cmd
+  local name = vim.fn.fnamemodify(abs_path, ":t")
+  local cwd = opts.cwd or vim.fn.fnamemodify(abs_path, ":h")
+
+  local cv_or_err
+  local ok = pcall(function()
+    vim.api.nvim_win_call(win, function()
+      cv_or_err = canvas.new({
+        argv = { cmd },
+        name = name,
+        placement = "current",
+        cwd = cwd,
+      })
+    end)
+  end)
+  if not ok or not cv_or_err then
+    notify_err(tostring(cv_or_err or "canvas oluşturulamadı"))
+    return nil
+  end
+
+  local cv = cv_or_err
+  local session = {
+    win = win,
+    canvas = cv,
+    path = abs_path,
+    last_id = 0,
+    meta = nil,
+    view = nil,
+    error = nil,
+    orig_winbar = "",
+    winbar_active = false,
+    closed = false,
+    augroup = nil,
+    handle = nil,
+  }
+
+  local handle = {
+    buf = cv.buf,
+  }
+  function handle:set(next_path)
+    if session.closed then
+      return false
+    end
+    local next_abs = normalize_path(next_path)
+    if not next_abs then
+      return false
+    end
+    if session.win and vim.api.nvim_win_is_valid(session.win) then
+      if vim.api.nvim_win_get_buf(session.win) ~= cv.buf then
+        pcall(vim.api.nvim_win_set_buf, session.win, cv.buf)
+        sync.sync_wins()
+      end
+    end
+    return send_open(session, next_abs)
+  end
+  function handle:close()
+    cleanup_session(session, true, false, false)
+  end
+  session.handle = handle
+  sessions[win] = session
+
+  install_image_keymaps(session, opts)
+
+  cv:on("message", function(data)
+    on_message(session, data)
+  end)
+  cv:on("state", function(state, info)
+    if session.closed then
+      return
+    end
+    if type(state) == "string" and state:lower() == "failed" then
+      local detail = info and (info.error or info.message) or "üretici başlatılamadı"
+      set_error(session, detail)
+    end
+  end)
+  cv:on("exit", function(state, info)
+    if session.closed then
+      return
+    end
+    local failed = type(state) == "string" and state:lower() == "failed"
+    local bad_code = info and type(info.code) == "number" and info.code ~= 0
+    if failed or bad_code then
+      local detail = (info and (info.error or info.message)) or state
+      set_error(session, detail)
+      cleanup_session(session, false, false, true)
+    else
+      cleanup_session(session, false, false, false)
+    end
+  end)
+
+  local augroup = vim.api.nvim_create_augroup("nvgui_image_win_" .. win, { clear = true })
+  session.augroup = augroup
+
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = augroup,
+    callback = function(ev)
+      if tonumber(ev.match) == session.win then
+        cleanup_session(session, true, false, false)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = augroup,
+    buffer = cv.buf,
+    callback = function()
+      cleanup_session(session, false, false, false)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWinEnter", {
+    group = augroup,
+    callback = function()
+      if session.closed then
+        return
+      end
+      if is_showing_canvas(session) then
+        apply_winbar(session)
+      else
+        restore_winbar(session)
+      end
+    end,
+  })
+
+  send_open(session, abs_path)
+  return handle
+end
+
+function M.open(path, opts)
+  local target = path
+  if target == nil or target == "" then
+    target = vim.api.nvim_buf_get_name(vim.api.nvim_get_current_buf())
+  end
+  local abs_path = normalize_path(target)
+  if not abs_path then
+    notify_err("kullanım: :Nvgui image <dosya>")
+    return nil
+  end
+  if not M.supported(abs_path) then
+    local ext = ext_of(abs_path)
+    notify_err("desteklenmeyen resim uzantısı: " .. (ext ~= "" and ext or "(uzantı yok)"))
+    return nil
+  end
+  if not sync.is_attached() then
+    notify_err("GUI bağlı değil")
+    return nil
+  end
+  return M.attach(vim.api.nvim_get_current_win(), abs_path, opts)
+end
+
+setup_auto_open()
+
+return M

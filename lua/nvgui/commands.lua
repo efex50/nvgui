@@ -1,5 +1,6 @@
 -- `:Nvgui` kullanıcı komutu ve sekme tamamlama.
 local canvas = require("nvgui.canvas")
+local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
 local sync = require("nvgui.sync")
 local typst = require("nvgui.typst")
@@ -7,7 +8,7 @@ local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "list", "close" }
+local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "list", "close" }
 
 local get_config_fn = function()
   return { handlers = {} }
@@ -108,7 +109,7 @@ end
 
 function M.execute(fargs)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|list|close> ...")
+    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|list|close> ...")
     return
   end
 
@@ -151,6 +152,20 @@ function M.execute(fargs)
       return
     end
     return typst.open()
+  elseif sub == "image" then
+    if not ensure_attached() then
+      return
+    end
+    local path = nil
+    if #fargs >= 2 then
+      local raw = #fargs == 2 and fargs[2] or table.concat(fargs, " ", 2)
+      if raw == "%" or vim.startswith(raw, "~") or vim.startswith(raw, "%:") then
+        path = vim.fn.expand(raw)
+      else
+        path = raw
+      end
+    end
+    return image.open(path)
   elseif sub == "list" then
     local items = lifecycle.list()
     if #items == 0 then
@@ -213,7 +228,7 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
   end
 
   local sub = tokens[2]
-  if sub == "open" then
+  if sub == "open" or sub == "image" then
     return safe_getcompletion(arg_lead, "file")
   elseif sub == "run" or sub == "canvas" then
     if arg_index == 3 then
@@ -247,7 +262,7 @@ function M.setup(get_config)
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, typst, list, close)",
+    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, list, close)",
   })
 end
 
