@@ -2,11 +2,12 @@
 local canvas = require("nvgui.canvas")
 local lifecycle = require("nvgui.lifecycle")
 local sync = require("nvgui.sync")
+local typst = require("nvgui.typst")
 local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "list", "close" }
+local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "list", "close" }
 
 local get_config_fn = function()
   return { handlers = {} }
@@ -107,7 +108,7 @@ end
 
 function M.execute(fargs)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|list|close> ...")
+    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|list|close> ...")
     return
   end
 
@@ -145,6 +146,11 @@ function M.execute(fargs)
       return
     end
     return canvas.new({ argv = { "nvgui-canvas-triangle" }, name = "triangle" })
+  elseif sub == "typst" then
+    if not ensure_attached() then
+      return
+    end
+    return typst.open()
   elseif sub == "list" then
     local items = lifecycle.list()
     if #items == 0 then
@@ -241,7 +247,7 @@ function M.setup(get_config)
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, list, close)",
+    desc = "nvgui komutları (open, run, canvas, triangle, typst, list, close)",
   })
 end
 
