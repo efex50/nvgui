@@ -1,0 +1,908 @@
+//! Girdi yönlendirici: mod, klavye odağı, basılı tuş/düğme takibi ve pointer kilidi.
+
+use crate::geometry::Point;
+use crate::hit::Hit;
+use crate::id::{GridId, ImageKey, SurfaceId};
+use crate::input::{InputMode, InputTarget, KeyEvent, Modifiers, PlatformEvent, PointerEvent};
+use crate::surface::SurfaceKind;
+use std::collections::HashMap;
+
+/// Linux evdev `BTN_LEFT`.
+pub const BTN_LEFT: u32 = 0x110;
+
+/// Passthrough modundan Neovim moduna dönen kaçış tuşu (varsayılan `Ctrl+\`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscapeKey {
+    pub keysym: String,
+    pub modifiers: Modifiers,
+}
+
+impl Default for EscapeKey {
+    fn default() -> Self {
+        Self {
+            keysym: "backslash".to_owned(),
+            modifiers: Modifiers {
+                ctrl: true,
+                shift: false,
+                alt: false,
+                logo: false,
+            },
+        }
+    }
+}
+
+impl EscapeKey {
+    pub fn matches(&self, key: &KeyEvent) -> bool {
+        key.keysym == self.keysym && key.modifiers == self.modifiers
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Route {
+    NvimInput(KeyEvent),
+    NvimMouse {
+        grid: GridId,
+        local: Point,
+        event: PointerEvent,
+    },
+    SurfaceKey {
+        target: ImageKey,
+        key: KeyEvent,
+    },
+    SurfacePointer {
+        target: ImageKey,
+        local: Point,
+        event: PointerEvent,
+    },
+    CanvasClick {
+        target: ImageKey,
+        local: Point,
+        button: u32,
+    },
+    KeyboardFocus(Option<ImageKey>),
+    ModeChanged(InputMode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyTarget {
+    Neovim,
+    Surface(ImageKey),
+}
+
+#[derive(Debug, Clone)]
+struct PressedKey {
+    evdev: u32,
+    keysym: String,
+    key: KeyEvent,
+    target: KeyTarget,
+}
+
+#[derive(Debug, Clone)]
+struct PointerGrab {
+    target: InputTarget,
+    last_local: Point,
+    buttons: Vec<u32>,
+}
+
+fn same_key(a_evdev: u32, a_keysym: &str, b: &KeyEvent) -> bool {
+    if a_evdev != 0 || b.evdev != 0 {
+        a_evdev == b.evdev
+    } else {
+        a_keysym == b.keysym
+    }
+}
+
+fn release_route(pressed: PressedKey) -> Route {
+    let mut key = pressed.key;
+    key.pressed = false;
+    key.repeat = false;
+    match pressed.target {
+        KeyTarget::Neovim => Route::NvimInput(key),
+        KeyTarget::Surface(target) => Route::SurfaceKey { target, key },
+    }
+}
+
+fn pointer_route(target: InputTarget, local: Point, event: PointerEvent) -> Route {
+    match target {
+        InputTarget::Grid(grid) => Route::NvimMouse { grid, local, event },
+        InputTarget::Image(target) => Route::SurfacePointer {
+            target,
+            local,
+            event,
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InputRouter {
+    mode: InputMode,
+    keyboard_focus: Option<ImageKey>,
+    escape: EscapeKey,
+    click_to_focus: bool,
+    surface_kinds: HashMap<SurfaceId, SurfaceKind>,
+    pressed_keys: Vec<PressedKey>,
+    swallowed_escapes: Vec<(u32, String)>,
+    pointer_grab: Option<PointerGrab>,
+    last_hover: Option<InputTarget>,
+}
+
+impl Default for InputRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InputRouter {
+    pub fn new() -> Self {
+        Self {
+            mode: InputMode::Neovim,
+            keyboard_focus: None,
+            escape: EscapeKey::default(),
+            click_to_focus: true,
+            surface_kinds: HashMap::new(),
+            pressed_keys: Vec::new(),
+            swallowed_escapes: Vec::new(),
+            pointer_grab: None,
+            last_hover: None,
+        }
+    }
+
+    pub fn with_escape_key(mut self, escape: EscapeKey) -> Self {
+        self.escape = escape;
+        self
+    }
+
+    pub fn set_escape_key(&mut self, escape: EscapeKey) {
+        self.escape = escape;
+    }
+
+    pub fn escape_key(&self) -> &EscapeKey {
+        &self.escape
+    }
+
+    pub fn set_click_to_focus(&mut self, enabled: bool) {
+        self.click_to_focus = enabled;
+    }
+
+    pub fn click_to_focus(&self) -> bool {
+        self.click_to_focus
+    }
+
+    pub fn set_surface_kind(&mut self, surface: SurfaceId, kind: SurfaceKind) {
+        self.surface_kinds.insert(surface, kind);
+    }
+
+    /// Surface kapandığında veya yeniden başladığında odağı ve basılı tuş/düğmeleri temizler.
+    pub fn remove_surface(&mut self, surface: SurfaceId) -> Vec<Route> {
+        let mut routes = Vec::new();
+        self.surface_kinds.remove(&surface);
+
+        let mut remaining = Vec::with_capacity(self.pressed_keys.len());
+        for pressed in self.pressed_keys.drain(..) {
+            if matches!(pressed.target, KeyTarget::Surface(k) if k.owner.id == surface) {
+                routes.push(release_route(pressed));
+            } else {
+                remaining.push(pressed);
+            }
+        }
+        self.pressed_keys = remaining;
+
+        if let Some(grab) = self.pointer_grab.as_ref()
+            && matches!(grab.target, InputTarget::Image(k) if k.owner.id == surface)
+            && let Some(grab) = self.pointer_grab.take()
+        {
+            for button in grab.buttons {
+                routes.push(pointer_route(
+                    grab.target,
+                    grab.last_local,
+                    PointerEvent::Button {
+                        button,
+                        pressed: false,
+                    },
+                ));
+            }
+        }
+
+        if matches!(self.last_hover, Some(InputTarget::Image(k)) if k.owner.id == surface) {
+            self.last_hover = None;
+        }
+
+        if self.keyboard_focus.is_some_and(|k| k.owner.id == surface) {
+            self.keyboard_focus = None;
+            routes.push(Route::KeyboardFocus(None));
+            if self.mode == InputMode::Passthrough {
+                self.mode = InputMode::Neovim;
+                routes.push(Route::ModeChanged(InputMode::Neovim));
+            }
+        }
+        routes
+    }
+
+    pub fn mode(&self) -> InputMode {
+        self.mode
+    }
+
+    pub fn keyboard_focus(&self) -> Option<ImageKey> {
+        self.keyboard_focus
+    }
+
+    pub fn is_pointer_grabbed(&self) -> bool {
+        self.pointer_grab.is_some()
+    }
+
+    /// Mod değiştirir; eski hedefteki basılı tuşlar için release üretir.
+    pub fn set_mode(&mut self, mode: InputMode) -> Vec<Route> {
+        let target_focus = if mode == InputMode::Neovim {
+            None
+        } else {
+            self.keyboard_focus
+        };
+        self.transition_focus_and_mode(mode, target_focus)
+    }
+
+    /// Klavye odağını değiştirir; eski hedefteki basılı tuşlar için release üretir.
+    pub fn set_keyboard_focus(&mut self, focus: Option<ImageKey>) -> Vec<Route> {
+        self.transition_focus_and_mode(self.mode, focus)
+    }
+
+    pub fn handle(&mut self, event: &PlatformEvent, hit: Option<Hit>) -> Vec<Route> {
+        match event {
+            PlatformEvent::Key(key) => self.handle_key(key),
+            PlatformEvent::Pointer(pointer) => self.handle_pointer(*pointer, hit),
+            PlatformEvent::Focus(false) => self.handle_focus_lost(),
+            PlatformEvent::Focus(true) => Vec::new(),
+            PlatformEvent::ImeCommit(text) => {
+                if self.mode == InputMode::Neovim {
+                    vec![Route::NvimInput(KeyEvent {
+                        evdev: 0,
+                        keysym: String::new(),
+                        text: Some(text.clone()),
+                        modifiers: Modifiers::default(),
+                        pressed: true,
+                        repeat: false,
+                    })]
+                } else {
+                    Vec::new()
+                }
+            }
+            PlatformEvent::Resize { .. } | PlatformEvent::CloseRequested => Vec::new(),
+        }
+    }
+
+    fn surface_kind(&self, surface: SurfaceId) -> SurfaceKind {
+        self.surface_kinds
+            .get(&surface)
+            .copied()
+            .unwrap_or(SurfaceKind::Wayland)
+    }
+
+    fn release_all_keys(&mut self, routes: &mut Vec<Route>) {
+        for pressed in self.pressed_keys.drain(..) {
+            routes.push(release_route(pressed));
+        }
+    }
+
+    fn transition_focus_and_mode(
+        &mut self,
+        new_mode: InputMode,
+        new_focus: Option<ImageKey>,
+    ) -> Vec<Route> {
+        if self.mode == new_mode && self.keyboard_focus == new_focus {
+            return Vec::new();
+        }
+        let mut routes = Vec::new();
+        self.release_all_keys(&mut routes);
+        if self.keyboard_focus != new_focus {
+            self.keyboard_focus = new_focus;
+            routes.push(Route::KeyboardFocus(new_focus));
+        }
+        if self.mode != new_mode {
+            self.mode = new_mode;
+            routes.push(Route::ModeChanged(new_mode));
+        }
+        routes
+    }
+
+    fn handle_focus_lost(&mut self) -> Vec<Route> {
+        let mut routes = Vec::new();
+        self.release_all_keys(&mut routes);
+        self.swallowed_escapes.clear();
+        if let Some(grab) = self.pointer_grab.take() {
+            for button in grab.buttons {
+                routes.push(pointer_route(
+                    grab.target,
+                    grab.last_local,
+                    PointerEvent::Button {
+                        button,
+                        pressed: false,
+                    },
+                ));
+            }
+        }
+        self.last_hover = None;
+        routes
+    }
+
+    fn is_swallowed_escape(&self, key: &KeyEvent) -> bool {
+        self.swallowed_escapes
+            .iter()
+            .any(|(evdev, keysym)| same_key(*evdev, keysym, key))
+    }
+
+    fn handle_key(&mut self, key: &KeyEvent) -> Vec<Route> {
+        if key.pressed {
+            if key.repeat {
+                if self.is_swallowed_escape(key) || self.mode == InputMode::Passthrough {
+                    return Vec::new();
+                }
+                if self.pressed_keys.iter().any(|p| {
+                    same_key(p.evdev, &p.keysym, key) && matches!(p.target, KeyTarget::Surface(_))
+                }) {
+                    return Vec::new();
+                }
+                return vec![Route::NvimInput(key.clone())];
+            }
+
+            if self.mode == InputMode::Passthrough {
+                if self.escape.matches(key) {
+                    self.swallowed_escapes
+                        .retain(|(evdev, keysym)| !same_key(*evdev, keysym, key));
+                    self.swallowed_escapes.push((key.evdev, key.keysym.clone()));
+                    return self.transition_focus_and_mode(InputMode::Neovim, None);
+                }
+                let Some(target) = self.keyboard_focus else {
+                    return Vec::new();
+                };
+                self.record_pressed(key, KeyTarget::Surface(target));
+                return vec![Route::SurfaceKey {
+                    target,
+                    key: key.clone(),
+                }];
+            }
+
+            self.record_pressed(key, KeyTarget::Neovim);
+            return vec![Route::NvimInput(key.clone())];
+        }
+
+        // Tuş bırakma: önce yutulan kaçış tuşunu kontrol et, sonra basıldığı hedefe ilet.
+        if let Some(pos) = self
+            .swallowed_escapes
+            .iter()
+            .position(|(evdev, keysym)| same_key(*evdev, keysym, key))
+        {
+            self.swallowed_escapes.swap_remove(pos);
+            return Vec::new();
+        }
+
+        if let Some(pos) = self
+            .pressed_keys
+            .iter()
+            .position(|p| same_key(p.evdev, &p.keysym, key))
+        {
+            let pressed = self.pressed_keys.swap_remove(pos);
+            return vec![match pressed.target {
+                KeyTarget::Neovim => Route::NvimInput(key.clone()),
+                KeyTarget::Surface(target) => Route::SurfaceKey {
+                    target,
+                    key: key.clone(),
+                },
+            }];
+        }
+
+        Vec::new()
+    }
+
+    fn record_pressed(&mut self, key: &KeyEvent, target: KeyTarget) {
+        self.pressed_keys
+            .retain(|p| !same_key(p.evdev, &p.keysym, key));
+        self.pressed_keys.push(PressedKey {
+            evdev: key.evdev,
+            keysym: key.keysym.clone(),
+            key: key.clone(),
+            target,
+        });
+    }
+
+    fn handle_pointer(&mut self, event: PointerEvent, hit: Option<Hit>) -> Vec<Route> {
+        let mut routes = Vec::new();
+        match event {
+            PointerEvent::Button {
+                button,
+                pressed: true,
+            } => {
+                if let Some(grab) = &mut self.pointer_grab {
+                    if let Some(h) = hit
+                        && h.target == grab.target
+                    {
+                        grab.last_local = h.local;
+                    }
+                    if !grab.buttons.contains(&button) {
+                        grab.buttons.push(button);
+                    }
+                    routes.push(pointer_route(grab.target, grab.last_local, event));
+                    return routes;
+                }
+
+                let Some(hit) = hit else {
+                    return routes;
+                };
+                match hit.target {
+                    InputTarget::Image(key) => {
+                        match self.surface_kind(key.owner.id) {
+                            SurfaceKind::Wayland => {
+                                if self.click_to_focus && button == BTN_LEFT {
+                                    routes.extend(self.transition_focus_and_mode(
+                                        InputMode::Passthrough,
+                                        Some(key),
+                                    ));
+                                }
+                                self.pointer_grab = Some(PointerGrab {
+                                    target: hit.target,
+                                    last_local: hit.local,
+                                    buttons: vec![button],
+                                });
+                                routes.push(Route::SurfacePointer {
+                                    target: key,
+                                    local: hit.local,
+                                    event,
+                                });
+                            }
+                            SurfaceKind::Canvas => {
+                                if self.click_to_focus && button == BTN_LEFT {
+                                    routes.extend(
+                                        self.transition_focus_and_mode(InputMode::Neovim, None),
+                                    );
+                                }
+                                routes.push(Route::CanvasClick {
+                                    target: key,
+                                    local: hit.local,
+                                    button,
+                                });
+                            }
+                        }
+                    }
+                    InputTarget::Grid(grid) => {
+                        if self.click_to_focus && button == BTN_LEFT {
+                            routes.extend(self.transition_focus_and_mode(InputMode::Neovim, None));
+                        }
+                        self.pointer_grab = Some(PointerGrab {
+                            target: hit.target,
+                            last_local: hit.local,
+                            buttons: vec![button],
+                        });
+                        routes.push(Route::NvimMouse {
+                            grid,
+                            local: hit.local,
+                            event,
+                        });
+                    }
+                }
+            }
+            PointerEvent::Button {
+                button,
+                pressed: false,
+            } => {
+                if let Some(grab) = &mut self.pointer_grab {
+                    if let Some(h) = hit
+                        && h.target == grab.target
+                    {
+                        grab.last_local = h.local;
+                    }
+                    grab.buttons.retain(|b| *b != button);
+                    let target = grab.target;
+                    let local = grab.last_local;
+                    if grab.buttons.is_empty() {
+                        self.pointer_grab = None;
+                    }
+                    routes.push(pointer_route(target, local, event));
+                }
+            }
+            PointerEvent::Motion { .. } | PointerEvent::Scroll { .. } => {
+                if let Some(grab) = &mut self.pointer_grab {
+                    if let Some(h) = hit
+                        && h.target == grab.target
+                    {
+                        grab.last_local = h.local;
+                    }
+                    routes.push(pointer_route(grab.target, grab.last_local, event));
+                } else if let Some(h) = hit {
+                    self.last_hover = Some(h.target);
+                    match h.target {
+                        InputTarget::Grid(grid) => routes.push(Route::NvimMouse {
+                            grid,
+                            local: h.local,
+                            event,
+                        }),
+                        InputTarget::Image(key) => {
+                            if self.surface_kind(key.owner.id) == SurfaceKind::Wayland {
+                                routes.push(Route::SurfacePointer {
+                                    target: key,
+                                    local: h.local,
+                                    event,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            PointerEvent::Leave => {
+                if self.pointer_grab.is_some() {
+                    return routes;
+                }
+                let target = hit.map(|h| h.target).or(self.last_hover.take());
+                if let Some(target) = target {
+                    let local = hit.map(|h| h.local).unwrap_or_default();
+                    match target {
+                        InputTarget::Grid(grid) => {
+                            routes.push(Route::NvimMouse { grid, local, event })
+                        }
+                        InputTarget::Image(key) => {
+                            if self.surface_kind(key.owner.id) == SurfaceKind::Wayland {
+                                routes.push(Route::SurfacePointer {
+                                    target: key,
+                                    local,
+                                    event,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        routes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::{PartId, SurfaceRef};
+
+    fn img_key(id: u64) -> ImageKey {
+        ImageKey {
+            owner: SurfaceRef {
+                id: SurfaceId(id),
+                generation: 1,
+            },
+            part: PartId(0),
+        }
+    }
+
+    fn key_event(
+        evdev: u32,
+        keysym: &str,
+        modifiers: Modifiers,
+        pressed: bool,
+        repeat: bool,
+    ) -> KeyEvent {
+        KeyEvent {
+            evdev,
+            keysym: keysym.to_owned(),
+            text: None,
+            modifiers,
+            pressed,
+            repeat,
+        }
+    }
+
+    fn left_click(pressed: bool) -> PlatformEvent {
+        PlatformEvent::Pointer(PointerEvent::Button {
+            button: BTN_LEFT,
+            pressed,
+        })
+    }
+
+    #[test]
+    fn click_to_focus_switches_between_wayland_and_grid_and_releases_keys() {
+        let mut router = InputRouter::new();
+        let surf = img_key(1);
+        let grid = GridId(2);
+        let surf_hit = Some(Hit {
+            target: InputTarget::Image(surf),
+            local: Point { x: 10.0, y: 20.0 },
+        });
+        let grid_hit = Some(Hit {
+            target: InputTarget::Grid(grid),
+            local: Point { x: 1.5, y: 2.5 },
+        });
+
+        let a_down = key_event(30, "a", Modifiers::default(), true, false);
+        assert_eq!(
+            router.handle(&PlatformEvent::Key(a_down.clone()), None),
+            vec![Route::NvimInput(a_down.clone())]
+        );
+
+        // Wayland surface'e sol tık: Neovim'deki basılı tuşu bırak, passthrough'a geç.
+        let routes = router.handle(&left_click(true), surf_hit);
+        assert_eq!(router.mode(), InputMode::Passthrough);
+        assert_eq!(router.keyboard_focus(), Some(surf));
+        let mut a_up = a_down;
+        a_up.pressed = false;
+        assert_eq!(routes[0], Route::NvimInput(a_up));
+        assert_eq!(routes[1], Route::KeyboardFocus(Some(surf)));
+        assert_eq!(routes[2], Route::ModeChanged(InputMode::Passthrough));
+        assert!(matches!(routes[3], Route::SurfacePointer { target, .. } if target == surf));
+
+        // Bırakma grid üzerinde olsa bile basıldığı surface'e gider.
+        let up_routes = router.handle(&left_click(false), grid_hit);
+        assert_eq!(
+            up_routes,
+            vec![Route::SurfacePointer {
+                target: surf,
+                local: Point { x: 10.0, y: 20.0 },
+                event: PointerEvent::Button {
+                    button: BTN_LEFT,
+                    pressed: false,
+                },
+            }]
+        );
+        assert!(!router.is_pointer_grabbed());
+
+        // Passthrough'ta surface'te tuş bas, repeat gitmesin.
+        let b_down = key_event(48, "b", Modifiers::default(), true, false);
+        let b_rep = key_event(48, "b", Modifiers::default(), true, true);
+        assert_eq!(
+            router.handle(&PlatformEvent::Key(b_down.clone()), None),
+            vec![Route::SurfaceKey {
+                target: surf,
+                key: b_down.clone(),
+            }]
+        );
+        assert!(router.handle(&PlatformEvent::Key(b_rep), None).is_empty());
+
+        // Metin grid'ine tık: basılı 'b' surface'te bırakılır, Neovim moduna dönülür.
+        let mut b_up = b_down;
+        b_up.pressed = false;
+        let back = router.handle(&left_click(true), grid_hit);
+        assert_eq!(router.mode(), InputMode::Neovim);
+        assert_eq!(router.keyboard_focus(), None);
+        assert_eq!(
+            back[0],
+            Route::SurfaceKey {
+                target: surf,
+                key: b_up
+            }
+        );
+        assert_eq!(back[1], Route::KeyboardFocus(None));
+        assert_eq!(back[2], Route::ModeChanged(InputMode::Neovim));
+        assert!(matches!(
+            back[3],
+            Route::NvimMouse {
+                grid: GridId(2),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn escape_key_swallows_press_repeat_and_release_even_after_ctrl_released() {
+        let mut router = InputRouter::new();
+        let surf = img_key(2);
+        router.handle(
+            &left_click(true),
+            Some(Hit {
+                target: InputTarget::Image(surf),
+                local: Point::default(),
+            }),
+        );
+        router.handle(&left_click(false), None);
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let esc_down = key_event(43, "backslash", ctrl, true, false);
+        let esc_rep = key_event(43, "backslash", ctrl, true, true);
+        let esc_up_no_ctrl = key_event(43, "backslash", Modifiers::default(), false, false);
+
+        // Neovim moduna geçilir, escape basması iletilmez.
+        assert_eq!(
+            router.handle(&PlatformEvent::Key(esc_down.clone()), None),
+            vec![
+                Route::KeyboardFocus(None),
+                Route::ModeChanged(InputMode::Neovim),
+            ]
+        );
+        assert!(router.handle(&PlatformEvent::Key(esc_rep), None).is_empty());
+        assert!(
+            router
+                .handle(&PlatformEvent::Key(esc_up_no_ctrl), None)
+                .is_empty()
+        );
+
+        // Neovim modundayken aynı tuş Neovim'e iletilir.
+        assert_eq!(
+            router.handle(&PlatformEvent::Key(esc_down.clone()), None),
+            vec![Route::NvimInput(esc_down)]
+        );
+    }
+
+    #[test]
+    fn custom_escape_host_focus_loss_and_canvas_click() {
+        let custom = EscapeKey {
+            keysym: "F12".to_owned(),
+            modifiers: Modifiers::default(),
+        };
+        let mut router = InputRouter::new().with_escape_key(custom);
+        let wayland = img_key(1);
+        let canvas = img_key(2);
+        router.set_surface_kind(canvas.owner.id, SurfaceKind::Canvas);
+
+        // Passthrough'a gir ve bir tuş ile bir düğme basılı bırak.
+        router.handle(
+            &left_click(true),
+            Some(Hit {
+                target: InputTarget::Image(wayland),
+                local: Point { x: 5.0, y: 6.0 },
+            }),
+        );
+        let c_down = key_event(46, "c", Modifiers::default(), true, false);
+        router.handle(&PlatformEvent::Key(c_down.clone()), None);
+
+        // Host odağı kaybolunca hem tuş hem düğme bırakılır.
+        let lost = router.handle(&PlatformEvent::Focus(false), None);
+        let mut c_up = c_down;
+        c_up.pressed = false;
+        assert_eq!(
+            lost,
+            vec![
+                Route::SurfaceKey {
+                    target: wayland,
+                    key: c_up,
+                },
+                Route::SurfacePointer {
+                    target: wayland,
+                    local: Point { x: 5.0, y: 6.0 },
+                    event: PointerEvent::Button {
+                        button: BTN_LEFT,
+                        pressed: false,
+                    },
+                },
+            ]
+        );
+        assert!(!router.is_pointer_grabbed());
+
+        // Özel kaçış tuşu F12 passthrough'tan çıkar.
+        let f12 = key_event(88, "F12", Modifiers::default(), true, false);
+        assert_eq!(
+            router.handle(&PlatformEvent::Key(f12), None),
+            vec![
+                Route::KeyboardFocus(None),
+                Route::ModeChanged(InputMode::Neovim),
+            ]
+        );
+
+        // Canvas tıklaması passthrough'a geçmez, CanvasClick üretir.
+        let click = router.handle(
+            &left_click(true),
+            Some(Hit {
+                target: InputTarget::Image(canvas),
+                local: Point { x: 40.0, y: 50.0 },
+            }),
+        );
+        assert_eq!(router.mode(), InputMode::Neovim);
+        assert_eq!(
+            click,
+            vec![Route::CanvasClick {
+                target: canvas,
+                local: Point { x: 40.0, y: 50.0 },
+                button: BTN_LEFT,
+            }]
+        );
+    }
+
+    #[test]
+    fn click_to_focus_disabled_keeps_mode_and_key_release_follows_press_target() {
+        let mut router = InputRouter::new();
+        router.set_click_to_focus(false);
+        let surf = img_key(5);
+        let routes = router.handle(
+            &left_click(true),
+            Some(Hit {
+                target: InputTarget::Image(surf),
+                local: Point { x: 3.0, y: 4.0 },
+            }),
+        );
+        assert_eq!(router.mode(), InputMode::Neovim);
+        assert!(matches!(routes[0], Route::SurfacePointer { .. }));
+
+        // Manuel mod/odak geçişi.
+        router.set_keyboard_focus(Some(surf));
+        router.set_mode(InputMode::Passthrough);
+        let k_down = key_event(31, "s", Modifiers::default(), true, false);
+        let k_up = key_event(31, "s", Modifiers::default(), false, false);
+        router.handle(&PlatformEvent::Key(k_down), None);
+        // Farklı bir hit verilse bile bırakma basıldığı surface'e gider.
+        let rel = router.handle(
+            &PlatformEvent::Key(k_up.clone()),
+            Some(Hit {
+                target: InputTarget::Grid(GridId(2)),
+                local: Point::default(),
+            }),
+        );
+        assert_eq!(
+            rel,
+            vec![Route::SurfaceKey {
+                target: surf,
+                key: k_up,
+            }]
+        );
+    }
+
+    #[test]
+    fn remove_surface_releases_keys_buttons_and_exits_passthrough() {
+        let mut router = InputRouter::new();
+        let surf = img_key(9);
+        router.handle(
+            &left_click(true),
+            Some(Hit {
+                target: InputTarget::Image(surf),
+                local: Point { x: 2.0, y: 3.0 },
+            }),
+        );
+        let d_down = key_event(32, "d", Modifiers::default(), true, false);
+        router.handle(&PlatformEvent::Key(d_down.clone()), None);
+
+        let routes = router.remove_surface(surf.owner.id);
+        let mut d_up = d_down;
+        d_up.pressed = false;
+        assert_eq!(
+            routes,
+            vec![
+                Route::SurfaceKey {
+                    target: surf,
+                    key: d_up,
+                },
+                Route::SurfacePointer {
+                    target: surf,
+                    local: Point { x: 2.0, y: 3.0 },
+                    event: PointerEvent::Button {
+                        button: BTN_LEFT,
+                        pressed: false,
+                    },
+                },
+                Route::KeyboardFocus(None),
+                Route::ModeChanged(InputMode::Neovim),
+            ]
+        );
+        assert_eq!(router.mode(), InputMode::Neovim);
+        assert_eq!(router.keyboard_focus(), None);
+        assert!(!router.is_pointer_grabbed());
+    }
+
+    #[test]
+    fn ime_commit_and_pointer_leave() {
+        let mut router = InputRouter::new();
+        let surf = img_key(3);
+        assert_eq!(
+            router.handle(&PlatformEvent::ImeCommit("çğı".to_owned()), None),
+            vec![Route::NvimInput(KeyEvent {
+                evdev: 0,
+                keysym: String::new(),
+                text: Some("çğı".to_owned()),
+                modifiers: Modifiers::default(),
+                pressed: true,
+                repeat: false,
+            })]
+        );
+
+        let motion = PlatformEvent::Pointer(PointerEvent::Motion {
+            position: Point { x: 4.0, y: 5.0 },
+        });
+        router.handle(
+            &motion,
+            Some(Hit {
+                target: InputTarget::Image(surf),
+                local: Point { x: 4.0, y: 5.0 },
+            }),
+        );
+        assert_eq!(
+            router.handle(&PlatformEvent::Pointer(PointerEvent::Leave), None),
+            vec![Route::SurfacePointer {
+                target: surf,
+                local: Point::default(),
+                event: PointerEvent::Leave,
+            }]
+        );
+    }
+}
