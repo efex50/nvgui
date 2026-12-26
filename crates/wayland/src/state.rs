@@ -18,8 +18,9 @@ use nvgui_core::{
 };
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_output,
-    delegate_seat, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_kde_decoration,
+    delegate_output, delegate_seat, delegate_viewporter, delegate_xdg_decoration,
+    delegate_xdg_shell,
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
@@ -31,6 +32,7 @@ use smithay::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
             shell::server::xdg_toplevel,
         },
+        wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeMode,
         wayland_server::{
             Client, DataInit, Dispatch, DisplayHandle, Resource, WEnum,
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
@@ -61,6 +63,7 @@ use smithay::{
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
             },
         },
+        shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState},
         shell::xdg::{
             PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface,
             XdgPopupSurfaceData, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
@@ -268,6 +271,7 @@ pub(crate) struct State {
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
     _xdg_decoration_state: XdgDecorationState,
+    kde_decoration_state: KdeDecorationState,
     shm_state: ShmState,
     _output_manager_state: OutputManagerState,
     output: Output,
@@ -348,6 +352,7 @@ impl State {
             compositor_state,
             xdg_shell_state,
             _xdg_decoration_state: xdg_decoration_state,
+            kde_decoration_state: KdeDecorationState::new::<Self>(dh, KdeMode::Server),
             shm_state,
             _output_manager_state: output_manager_state,
             output,
@@ -1686,6 +1691,13 @@ impl DataDeviceHandler for State {
     }
 }
 
+/// GTK3 yalnızca bu eski protokolü tanır; olmazsa split içinde kendi başlık çubuğunu çizer.
+impl KdeDecorationHandler for State {
+    fn kde_decoration_state(&self) -> &KdeDecorationState {
+        &self.kde_decoration_state
+    }
+}
+
 impl XdgDecorationHandler for State {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
         enforce_server_side_decoration(&toplevel);
@@ -1794,6 +1806,7 @@ impl TabletSeatHandler for State {}
 delegate_compositor!(State);
 delegate_xdg_shell!(State);
 delegate_xdg_decoration!(State);
+delegate_kde_decoration!(State);
 delegate_global_dispatch!(State: [WlShm: ()] => ShmState);
 delegate_dispatch!(State: [WlShm: ()] => ShmState);
 delegate_dispatch!(State: [WlBuffer: ShmBufferUserData] => ShmState);

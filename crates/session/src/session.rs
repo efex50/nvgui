@@ -1,7 +1,7 @@
 //! Oturum durum makinesi: Neovim RPC, gömülü Wayland compositor, canvas sunucusu,
 //! sahne kurucu, girdi yönlendirici ve wgpu renderer'ı tek çatı altında birleştirir.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ use nvgui_core::router::{BTN_LEFT, InputRouter, Route};
 use nvgui_core::scene::{Draw, Scene};
 use nvgui_core::surface::{SurfaceKind, SurfaceState};
 use nvgui_core::table::SurfaceTable;
-use nvgui_core::ui::{InputConfig, LuaEvent, UiOp};
+use nvgui_core::ui::{Cell, InputConfig, LuaEvent, UiOp};
 use nvgui_core::viewport::ViewportState;
 use nvgui_gpu::{
     GpuError, Offscreen, Options as GpuOptions, Renderer, WgpuRenderer, WindowSurface,
@@ -179,6 +179,10 @@ pub struct Session {
     pending_requests: HashMap<RequestId, PendingRequest>,
     nvim_chan: Option<u64>,
     ui_attached: bool,
+    /// Bağlı terminal UI'ları; boş değilse grafik UI ayrıktır.
+    foreign_uis: HashSet<u64>,
+    /// Kareyi gösteren biri var mı; yoksa uygulamalara çizim ritmi verilmez.
+    output_visible: bool,
     attached_grid_size: (u32, u32),
 
     last_pointer_pos: Point,
@@ -294,6 +298,8 @@ impl Session {
             pending_requests: HashMap::new(),
             nvim_chan: None,
             ui_attached: false,
+            foreign_uis: HashSet::new(),
+            output_visible: true,
             attached_grid_size: (0, 0),
             last_pointer_pos: Point::default(),
             last_mouse_cell: None,
@@ -316,6 +322,11 @@ impl Session {
 
     pub fn set_frame_interval(&mut self, interval: Duration) {
         self.frame_interval = interval.clamp(Duration::from_millis(4), Duration::from_millis(100));
+    }
+
+    /// Başsız oturumda pencere bağlanınca/ayrılınca çağrılır.
+    pub fn set_output_visible(&mut self, visible: bool) {
+        self.output_visible = visible;
     }
 
     pub fn set_keymap(&mut self, keymap: String) {
@@ -439,6 +450,11 @@ impl Session {
         target.read_rgba(&self.renderer)
     }
 
+    /// Kareyi texture biçiminde, sıkışık olarak `out`'a okur.
+    pub fn read_offscreen_into(&self, target: &Offscreen, out: &mut [u8]) -> Result<(), GpuError> {
+        target.read_into(&self.renderer, out)
+    }
+
     pub fn render_window(&mut self) -> Result<bool, GpuError> {
         let Some(ws) = &self.window_surface else {
             return Ok(false);
@@ -495,6 +511,7 @@ impl Session {
             (Value::from("rgb"), Value::from(true)),
             (Value::from("ext_linegrid"), Value::from(true)),
             (Value::from("ext_multigrid"), Value::from(true)),
+            (Value::from("owner"), Value::from(!self.is_remote_server)),
             (
                 Value::from("protocol_version"),
                 Value::from(PROTOCOL_VERSION),
@@ -590,7 +607,11 @@ impl Session {
                         tracing::error!(error = ?err, "require('nvgui')._attach başarısız; düz UI ile devam ediliyor");
                     }
                 }
-                self.send_ui_attach();
+                if self.foreign_uis.is_empty() {
+                    self.send_ui_attach();
+                } else {
+                    self.yield_to_foreign_ui();
+                }
             }
             PendingRequest::UiAttach => match res {
                 Ok(_) => {
@@ -621,9 +642,7 @@ impl Session {
                 .filter_map(Value::as_u64)
                 .filter(|c| Some(*c) != self.nvim_chan)
                 .collect();
-            if !foreign.is_empty() {
-                tracing::info!(?foreign, "bağlı diğer UI kanalları (takeover M4'te)");
-            }
+            self.foreign_uis = foreign.into_iter().collect();
         }
         if let Some(config) = map_get(map, "config")
             .and_then(Value::as_map)
@@ -673,10 +692,23 @@ impl Session {
             }
             LuaEvent::BufWiped(buf) => self.handle_buf_wiped(buf),
             LuaEvent::UiEnter { chan } => {
-                tracing::info!(chan, "ui_enter (takeover M4'te)");
+                if Some(chan) != self.nvim_chan {
+                    self.foreign_uis.insert(chan);
+                    self.yield_to_foreign_ui();
+                }
             }
             LuaEvent::UiLeave { chan } => {
-                tracing::info!(chan, "ui_leave (takeover M4'te)");
+                if self.foreign_uis.remove(&chan) && self.foreign_uis.is_empty() {
+                    self.reclaim_ui();
+                }
+            }
+            LuaEvent::Replaced => {
+                tracing::info!("başka bir nvgui bağlandı, bu pencere kapanıyor");
+                if let Some(nvim) = &self.nvim {
+                    let _ = nvim.notify("nvim_ui_detach", Vec::new());
+                }
+                self.ui_attached = false;
+                self.should_exit = true;
             }
             LuaEvent::SpawnWayland { buf, argv, cwd } => {
                 self.spawn_wayland_surface(buf, argv, cwd);
@@ -720,7 +752,78 @@ impl Session {
             .set_escapes(escapes, Duration::from_millis(config.escape_timeout_ms));
     }
 
+    /// Bir terminal UI'ı bağlandı. Multigrid bilmeyen UI ile birlikte durulamadığı için
+    /// grafik UI ayrılır; RPC bağlantısı ve uygulamalar yaşar.
+    fn yield_to_foreign_ui(&mut self) {
+        tracing::info!(uis = ?self.foreign_uis, "oturumu terminal devraldı");
+        let routes = self.router.set_mode(InputMode::Neovim);
+        self.apply_routes(routes);
+        if self.ui_attached {
+            self.ui_attached = false;
+            if let Some(nvim) = &self.nvim {
+                let _ = nvim.notify("nvim_ui_detach", Vec::new());
+            }
+        }
+        self.show_foreign_ui_notice();
+    }
+
+    fn reclaim_ui(&mut self) {
+        tracing::info!("terminal ayrıldı, grafik arayüz geri bağlanıyor");
+        // Yeni bağlanan UI'a nvim bütün grid'leri baştan yollar; ayrıyken kapananlar kalmasın.
+        self.pending_grids = Grids::default();
+        self.grids_dirty_since_flush = false;
+        self.in_redraw_batch = false;
+        self.last_mouse_cell = None;
+        self.nvim_drag_button = None;
+        self.send_ui_attach();
+    }
+
+    fn show_foreign_ui_notice(&mut self) {
+        let (cols, rows) = compute_grid_size(self.output_size, self.renderer.cell_size());
+        let grid = GridId(1);
+        let mut grids = Grids {
+            colors: self.pending_grids.colors,
+            title: self.nvim_title.clone(),
+            ..Grids::default()
+        };
+        grids.apply(&UiOp::GridResize {
+            grid,
+            width: cols,
+            height: rows,
+        });
+        let lines = [
+            "Oturum şu an bir terminalde açık.",
+            "Buraya dönmek için terminalde :detach yazın. Uygulamalar çalışmaya devam ediyor.",
+        ];
+        let top = rows.saturating_sub(lines.len() as u32) / 2;
+        for (i, line) in lines.iter().enumerate() {
+            let len = (line.chars().count() as u32).min(cols);
+            grids.apply(&UiOp::GridLine {
+                grid,
+                row: top + i as u32,
+                col: (cols - len) / 2,
+                cells: line
+                    .chars()
+                    .take(len as usize)
+                    .map(|c| Cell {
+                        text: c.to_string(),
+                        hl: 0,
+                        repeat: 1,
+                    })
+                    .collect(),
+            });
+        }
+        grids.cursor.busy = true;
+        self.published_grids = grids;
+        self.sync_surfaces();
+        self.rebuild_scene();
+        self.redraw_needed = true;
+    }
+
     fn handle_redraw(&mut self, ops: Vec<UiOp>) {
+        if !self.foreign_uis.is_empty() {
+            return;
+        }
         for op in ops {
             match op {
                 UiOp::Flush => self.handle_flush(),
@@ -1663,6 +1766,9 @@ impl Session {
             }
             _ => {}
         }
+        if !self.foreign_uis.is_empty() {
+            return;
+        }
 
         let hit = match &event {
             PlatformEvent::Pointer(PointerEvent::Leave) => None,
@@ -1687,6 +1793,10 @@ impl Session {
                 .set_font(font_options(&self.font_family, self.font_size, scale));
         }
 
+        if !self.foreign_uis.is_empty() {
+            self.show_foreign_ui_notice();
+            return;
+        }
         self.maybe_resize_nvim_grid();
         if !self.in_redraw_batch {
             self.sync_surfaces();
@@ -2051,9 +2161,11 @@ impl Session {
     }
 
     fn has_visible_wayland_callbacks(&self) -> bool {
-        self.wayland
-            .as_ref()
-            .is_some_and(WaylandHandle::has_pending_callbacks)
+        self.output_visible
+            && self
+                .wayland
+                .as_ref()
+                .is_some_and(WaylandHandle::has_pending_callbacks)
     }
 
     fn window_pixel_size(&self, win: WinId) -> Option<Size> {

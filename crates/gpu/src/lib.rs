@@ -20,6 +20,7 @@ mod tests;
 pub use device::{Options, SurfaceFrame, WindowSurface};
 pub use offscreen::Offscreen;
 pub use renderer::WgpuRenderer;
+pub use wgpu::TextureFormat;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GpuError {

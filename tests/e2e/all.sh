@@ -19,6 +19,8 @@ pan.sh
 keymap.sh
 popup.sh
 workspace.sh
+session.sh
+tty.sh
 "
 
 # Argüman verilirse yalnızca o senaryolar: all.sh popup workspace
@@ -40,7 +42,7 @@ for s in $SCENARIOS; do
   else
     extra_env=""
   fi
-  if timeout 30 env $extra_env OUT="$scen_out" "$E2E_DIR/run.sh" "$E2E_DIR/$s"; then
+  if timeout 90 env $extra_env OUT="$scen_out" "$E2E_DIR/run.sh" "$E2E_DIR/$s"; then
     dur="$(($(date +%s) - start_ts))"
     PASS=$((PASS + 1))
     SUMMARY="${SUMMARY}GEÇTİ  ${name} (${dur}s)\n"

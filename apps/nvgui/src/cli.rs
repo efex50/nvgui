@@ -13,6 +13,11 @@ Seçenekler:
   --font <aile>       Font ailesi (varsayılan: monospace)
   --font-size <pt>    Mantıksal font boyutu (varsayılan: 14)
   --clean             Gömülü Neovim'i --clean ile başlat
+  --session <ad>      Kalıcı oturum: pencere kapansa da uygulamalar yaşar.
+                      Oturum yoksa başlatılır, varsa ona bağlanılır.
+  --tty               --session ile: oturumu bu terminalde aç (nvim --remote-ui)
+  --headless          --session ile: oturum sunucusunu ön planda çalıştır
+  --list-sessions     Çalışan oturumları listele
   --help, -h          Bu yardım metnini göster
 ";
 
@@ -24,8 +29,30 @@ pub struct CliArgs {
     pub lua_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMode {
+    Window,
+    Tty,
+    Headless,
+    List,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionArgs {
+    pub mode: SessionMode,
+    pub name: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub nvim_prog: String,
+    pub clean: bool,
+    pub files: Vec<String>,
+    pub lua_dir: Option<PathBuf>,
+}
+
+#[derive(Debug)]
 pub enum ParseOutcome {
     Run(CliArgs),
+    Session(SessionArgs),
     Help,
 }
 
@@ -37,6 +64,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
     let mut clean = false;
     let mut files = Vec::new();
     let mut positional_only = false;
+    let mut session: Option<String> = None;
+    let mut mode = SessionMode::Window;
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -50,6 +79,23 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         }
         if arg == "--help" || arg == "-h" {
             return Ok(ParseOutcome::Help);
+        }
+        if let Some(m) = match arg.as_str() {
+            "--tty" => Some(SessionMode::Tty),
+            "--headless" => Some(SessionMode::Headless),
+            "--list-sessions" => Some(SessionMode::List),
+            _ => None,
+        } {
+            if mode != SessionMode::Window {
+                anyhow::bail!("--tty, --headless ve --list-sessions birlikte kullanılamaz");
+            }
+            mode = m;
+            continue;
+        }
+        if let Some(val) = take_value(&arg, "--session", &mut args)? {
+            validate_session_name(&val)?;
+            session = Some(val);
+            continue;
         }
         if arg == "--clean" {
             clean = true;
@@ -92,6 +138,27 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         files.push(arg);
     }
 
+    if session.is_some() || mode != SessionMode::Window {
+        if server.is_some() {
+            anyhow::bail!("--server ile --session birlikte kullanılamaz");
+        }
+        let name = match session {
+            Some(name) => name,
+            None if mode == SessionMode::List => String::new(),
+            None => anyhow::bail!("--tty ve --headless için --session <ad> gerekli"),
+        };
+        return Ok(ParseOutcome::Session(SessionArgs {
+            mode,
+            name,
+            font_family,
+            font_size,
+            nvim_prog,
+            clean,
+            files,
+            lua_dir: find_lua_dir(),
+        }));
+    }
+
     let endpoint = match server {
         Some(sock) => {
             if clean || !files.is_empty() {
@@ -119,6 +186,20 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         font_size,
         lua_dir: find_lua_dir(),
     }))
+}
+
+/// Ad dosya yoluna ve uzak komut satırına girdiği için dar bir kümeyle sınırlıdır.
+pub fn validate_session_name(name: &str) -> anyhow::Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 32
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok {
+        anyhow::bail!("geçersiz oturum adı '{name}': en çok 32 harf, rakam, - ve _");
+    }
+    Ok(())
 }
 
 fn take_value(

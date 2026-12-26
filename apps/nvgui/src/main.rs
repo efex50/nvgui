@@ -1,25 +1,23 @@
 //! `nvgui`: yerel Wayland/winit penceresinde `Session`'ı çalıştıran giriş noktası.
 
 mod cli;
-mod keymap;
-mod keys;
+mod headless;
+mod launch;
 
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nvgui_core::geometry::{Point, Size};
-use nvgui_core::input::{PlatformEvent, PointerEvent};
+use nvgui_core::input::PlatformEvent;
+use nvgui_host::{HostEvent, HostInput, apply_cursor, keymap};
 use nvgui_session::{Engine, Session, SessionConfig, SessionEvent};
-use tracing::level_filters::LevelFilter;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{Ime, StartCause, WindowEvent};
+use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use crate::cli::{CliArgs, ParseOutcome};
-use crate::keys::InputTranslator;
 
 const DEFAULT_WIDTH: f64 = 1280.0;
 const DEFAULT_HEIGHT: f64 = 720.0;
@@ -35,14 +33,10 @@ enum UserEvent {
 struct App {
     args: Option<CliArgs>,
     keymap: Option<String>,
-    layout_group: u32,
-    group_detector: keymap::LayoutGroupDetector,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     session: Option<Session>,
-    input: InputTranslator,
-    window_size: Size,
-    scale_factor: f64,
+    input: HostInput,
     dirty: bool,
     occluded: bool,
     init_error: Option<anyhow::Error>,
@@ -55,22 +49,14 @@ impl App {
         layout_group: u32,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
-        let mut group_detector = keymap::LayoutGroupDetector::default();
-        if let Some(km) = &keymap {
-            group_detector.set_keymap(km);
-        }
-        group_detector.set_group(layout_group);
+        let input = HostInput::new(keymap.as_deref(), layout_group);
         Self {
             args: Some(args),
             keymap,
-            layout_group,
-            group_detector,
             proxy,
             window: None,
             session: None,
-            input: InputTranslator::default(),
-            window_size: Size::default(),
-            scale_factor: 1.0,
+            input,
             dirty: false,
             occluded: false,
             init_error: None,
@@ -102,16 +88,12 @@ impl App {
         if let (Some(window), Some(session)) = (&self.window, &mut self.session)
             && let Some(cursor) = session.take_cursor_update()
         {
-            window.set_cursor_visible(cursor.is_some());
-            if let Some(name) = cursor {
-                let icon: winit::window::CursorIcon = name.parse().unwrap_or_default();
-                window.set_cursor(icon);
-            }
+            apply_cursor(window, cursor);
         }
     }
 
     fn can_draw(&self) -> bool {
-        !self.occluded && self.window_size.width > 0 && self.window_size.height > 0
+        !self.occluded && self.input.size().width > 0 && self.input.size().height > 0
     }
 
     fn request_redraw_if_needed(&self) {
@@ -164,12 +146,9 @@ impl ApplicationHandler<UserEvent> for App {
         };
         window.set_ime_allowed(true);
 
-        let phys = window.inner_size();
-        let size = Size {
-            width: phys.width,
-            height: phys.height,
-        };
-        let scale = window.scale_factor();
+        self.input.read_geometry(&window);
+        let size = self.input.size();
+        let scale = self.input.scale();
         let proxy = self.proxy.clone();
         let waker = Arc::new(move || {
             let _ = proxy.send_event(UserEvent::Wake);
@@ -198,12 +177,10 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
-        if self.layout_group != 0 {
-            session.set_layout_group(self.layout_group);
+        if self.input.group() != 0 {
+            session.set_layout_group(self.input.group());
         }
 
-        self.window_size = size;
-        self.scale_factor = scale;
         session.pump();
         self.dirty = true;
         self.window = Some(window);
@@ -242,8 +219,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.request_redraw_if_needed();
             }
             UserEvent::Keymap(km) => {
-                self.group_detector.set_keymap(&km);
-                self.layout_group = self.group_detector.current_group();
+                self.input.set_keymap(&km);
                 if let Some(session) = &mut self.session {
                     tracing::info!("host XKB keymap güncellendi");
                     session.set_keymap(km);
@@ -252,14 +228,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::LayoutGroup(group) => {
-                self.group_detector.set_group(group);
-                self.layout_group = self.group_detector.current_group();
+                self.input.set_group(group);
                 if let Some(session) = &mut self.session {
                     tracing::info!(
-                        group = self.layout_group,
+                        group = self.input.group(),
                         "host klavye düzen grubu güncellendi"
                     );
-                    session.set_layout_group(self.layout_group);
+                    session.set_layout_group(self.input.group());
                 }
             }
         }
@@ -271,105 +246,26 @@ impl ApplicationHandler<UserEvent> for App {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        match event {
-            WindowEvent::CloseRequested => {
-                self.dispatch_platform(PlatformEvent::CloseRequested);
-            }
-            WindowEvent::Occluded(occluded) => {
-                self.occluded = occluded;
-                if !occluded {
-                    self.request_redraw_if_needed();
-                }
-            }
-            WindowEvent::Resized(phys) => {
-                self.window_size = Size {
-                    width: phys.width,
-                    height: phys.height,
-                };
-                let scale = self.scale_factor;
-                self.dispatch_platform(PlatformEvent::Resize {
-                    size: self.window_size,
-                    scale,
-                });
-                self.update_frame_interval();
-                self.request_redraw_if_needed();
-            }
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.scale_factor = scale_factor;
-                if let Some(window) = &self.window {
-                    let phys = window.inner_size();
-                    self.window_size = Size {
-                        width: phys.width,
-                        height: phys.height,
-                    };
-                }
-                self.dispatch_platform(PlatformEvent::Resize {
-                    size: self.window_size,
-                    scale: scale_factor,
-                });
-                self.update_frame_interval();
-                self.request_redraw_if_needed();
-            }
-            WindowEvent::Focused(focused) => {
-                if !focused {
-                    self.input.focus_lost();
-                }
-                self.dispatch_platform(PlatformEvent::Focus(focused));
-            }
-            WindowEvent::ModifiersChanged(mods) => {
-                self.input.set_modifiers(mods.state());
-            }
-            WindowEvent::KeyboardInput {
-                event,
-                is_synthetic: false,
-                ..
-            } => {
-                let key = self.input.translate_key(&event);
-                if key.pressed
-                    && !key.repeat
-                    && !key.modifiers.ctrl
-                    && !key.modifiers.alt
-                    && !key.modifiers.logo
-                    && !self.input.is_altgr_down()
-                    && let winit::keyboard::Key::Character(s) = &event.logical_key
-                    && s.chars().count() == 1
-                    && let Some(ch) = s.chars().next()
-                    && !ch.is_control()
-                    && let Some(group) =
-                        self.group_detector
-                            .observe_key(key.evdev, ch, key.modifiers.shift)
-                {
-                    self.layout_group = group;
-                    tracing::info!(group, "host klavye düzen grubu güncellendi");
-                    if let Some(session) = &mut self.session {
-                        session.set_layout_group(group);
+        if let Some(window) = self.window.clone() {
+            for ev in self.input.translate(&event, &window) {
+                match ev {
+                    HostEvent::Platform(ev) => self.dispatch_platform(ev),
+                    HostEvent::LayoutGroup(group) => {
+                        if let Some(session) = &mut self.session {
+                            session.set_layout_group(group);
+                        }
                     }
                 }
-                self.dispatch_platform(PlatformEvent::Key(key));
             }
-            WindowEvent::Ime(Ime::Commit(text)) if !text.is_empty() => {
-                self.dispatch_platform(PlatformEvent::ImeCommit(text));
+        }
+        match event {
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                self.request_redraw_if_needed();
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.dispatch_platform(PlatformEvent::Pointer(PointerEvent::Motion {
-                    position: Point {
-                        x: position.x as f32,
-                        y: position.y as f32,
-                    },
-                }));
-            }
-            WindowEvent::CursorLeft { .. } => {
-                self.dispatch_platform(PlatformEvent::Pointer(PointerEvent::Leave));
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                if let Some(ev) = keys::translate_mouse_button(button, state) {
-                    self.dispatch_platform(PlatformEvent::Pointer(ev));
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                if let Some(ev) = keys::translate_scroll(delta) {
-                    self.dispatch_platform(PlatformEvent::Pointer(ev));
-                }
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.update_frame_interval();
+                self.request_redraw_if_needed();
             }
             WindowEvent::RedrawRequested => {
                 if let Some(session) = &mut self.session
@@ -431,41 +327,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-fn init_tracing() {
-    let level = match std::env::var("NVGUI_LOG") {
-        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
-            "" | "info" => LevelFilter::INFO,
-            "trace" => LevelFilter::TRACE,
-            "debug" => LevelFilter::DEBUG,
-            "warn" | "warning" => LevelFilter::WARN,
-            "error" => LevelFilter::ERROR,
-            "off" => LevelFilter::OFF,
-            other => {
-                // `crate=level` gibi bileşik yönergelerde ilk seviyeyi yakala.
-                if other.contains("trace") {
-                    LevelFilter::TRACE
-                } else if other.contains("debug") {
-                    LevelFilter::DEBUG
-                } else if other.contains("warn") {
-                    LevelFilter::WARN
-                } else if other.contains("error") {
-                    LevelFilter::ERROR
-                } else {
-                    LevelFilter::INFO
-                }
-            }
-        },
-        Err(_) => LevelFilter::WARN,
-    };
-
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_max_level(level)
-        .init();
-}
-
 fn main() -> ExitCode {
-    init_tracing();
+    nvgui_host::init_tracing();
 
     let args = match cli::parse_args(std::env::args().skip(1)) {
         Ok(ParseOutcome::Help) => {
@@ -473,6 +336,15 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(ParseOutcome::Run(args)) => args,
+        Ok(ParseOutcome::Session(args)) => {
+            return match launch::run(args) {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("nvgui: {err:#}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Err(err) => {
             eprintln!("nvgui: {err}");
             return ExitCode::FAILURE;

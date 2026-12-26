@@ -14,10 +14,12 @@ nvgui-ipc = { path = "crates/ipc" }
 nvgui-nvim = { path = "crates/nvim" }
 nvgui-gpu = { path = "crates/gpu" }
 nvgui-wayland = { path = "crates/wayland" }
+nvgui-host = { path = "crates/host" }
 nvgui-session = { path = "crates/session" }
 
 anyhow = "1"
 thiserror = "2"
+softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 crossbeam-channel = "0.5"

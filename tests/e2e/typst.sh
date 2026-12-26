@@ -76,9 +76,15 @@ vkbd type ++++
 sleep 0.3
 # Zoom ekranın ortasını korur; netliği metin üzerinde ölçmek için başa dön.
 vkbd type gg
-sleep 0.6
-shot typst_zoom
-EDGE2="$(python3 "$E2E_DIR/ppm_check.py" edge_energy "$OUT/typst_zoom.ppm" 680 40 1240 600)"
+# Yük altında üretici geç çizebilir; tuş kaybolduysa süre dolunca yine kalır.
+i=0
+while [ "$i" -lt 20 ]; do
+  sleep 0.25
+  shot typst_zoom
+  EDGE2="$(python3 "$E2E_DIR/ppm_check.py" edge_energy "$OUT/typst_zoom.ppm" 680 40 1240 600)"
+  python3 -c "import sys; sys.exit(0 if float('$EDGE2') > 1.0 else 1)" && break
+  i=$((i + 1))
+done
 Z_DIFF="$(python3 "$E2E_DIR/ppm_check.py" diff_frac "$OUT/typst_unsaved.ppm" "$OUT/typst_zoom.ppm" 640 0 1280 760 12)"
 echo "typst zoom edge1=$EDGE1 edge2=$EDGE2 diff=$Z_DIFF"
 python3 -c "import sys; sys.exit(0 if float('$Z_DIFF') > 0.05 and float('$EDGE2') > 1.0 else 1)" || {

@@ -2,7 +2,7 @@
 
 Her kilometre taşı kabul ölçütü geçmeden sonraki başlamaz. Tablo satırları ayrı ajanlara verilebilir; dosyalar çakışmaz. `Cargo.toml`, `Cargo.lock`, `lib.rs` ve `crates/core` tipleri yalnızca entegratörde değişir.
 
-**Durum (2026-12-26):** M0–M3 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. Sıradaki M4. E1 (resim görüntüleyici) ve E2 (müzik ve video) en sonda.
+**Durum (2026-12-26):** M0–M4 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. Sıradaki M5. E1 (resim görüntüleyici) ve E2 (müzik ve video) en sonda.
 
 ## M0 — Wayland fizibilitesi (geçiş kapısı)
 
@@ -55,9 +55,9 @@ En riskli parça önce, Neovim olmadan.
 | Paket | Dosyalar |
 |---|---|
 | Offscreen ve readback | `crates/gpu/src/offscreen.rs` |
-| Headless döngü, presenter soketi | `apps/nvgui/src/headless.rs`, `crates/session/src/present.rs` |
+| Headless döngü, presenter soketi, oturum dizini | `apps/nvgui/src/{headless,launch}.rs`, `crates/ipc/src/present.rs` |
 | Presenter | `apps/nvgui-present/src/` |
-| Takeover | `crates/session/src/tty.rs`, `lua/nvgui/ui.lua` |
+| Takeover | `crates/session/src/session.rs`, `lua/nvgui/sync.lua` |
 
 **Kabul:** Pencere kapanıp açılınca aynı PDF sayfası durur. TTY bağlanıp ayrılınca 100 döngüde grafik görünüm eksiksiz döner.
 

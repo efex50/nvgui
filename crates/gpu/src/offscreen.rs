@@ -70,6 +70,25 @@ impl Offscreen {
 
     /// Texture içeriğini sıkışık RGBA8 (`width * height * 4` bayt) olarak okur.
     pub fn read_rgba(&self, renderer: &WgpuRenderer) -> Result<Vec<u8>, GpuError> {
+        let len = (self.size.width as usize)
+            .checked_mul(self.size.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(GpuError::TooLarge(self.size))?;
+        let mut out = vec![0; len];
+        self.read_into(renderer, &mut out)?;
+        if matches!(
+            self.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for px in out.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Texture'ı kendi biçiminde, satır dolgusu olmadan `out`'a okur.
+    pub fn read_into(&self, renderer: &WgpuRenderer, out: &mut [u8]) -> Result<(), GpuError> {
         if renderer.is_device_lost() {
             return Err(GpuError::DeviceLost);
         }
@@ -141,28 +160,20 @@ impl Offscreen {
         }
 
         let mapped = slice.get_mapped_range().map_err(|_| GpuError::DeviceLost)?;
-        let out_len = (unpadded_bpr as usize)
-            .checked_mul(height as usize)
-            .ok_or(GpuError::TooLarge(self.size))?;
-        let mut out = Vec::with_capacity(out_len);
-        let is_bgra = matches!(
-            self.format,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-        );
-
-        for row in 0..height as usize {
-            let start = row * padded_bpr as usize;
-            let src = &mapped[start..start + unpadded_bpr as usize];
-            if is_bgra {
-                for px in src.chunks_exact(4) {
-                    out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-                }
-            } else {
-                out.extend_from_slice(src);
-            }
+        let row = unpadded_bpr as usize;
+        if out.len() != row * height as usize {
+            return Err(GpuError::InvalidLayout(
+                "readback hedefinin boyutu yanlış".to_owned(),
+            ));
+        }
+        for (dst, src) in out
+            .chunks_exact_mut(row)
+            .zip(mapped.chunks_exact(padded_bpr as usize))
+        {
+            dst.copy_from_slice(&src[..row]);
         }
         drop(mapped);
         staging.unmap();
-        Ok(out)
+        Ok(())
     }
 }

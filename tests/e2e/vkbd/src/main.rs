@@ -8,6 +8,7 @@
 //! - `drag x1 y1 x2 y2` (sol tuşla)
 //! - `scroll x y dy`
 //! - `move x y`
+//! - `keydown evdev` / `keyup evdev`
 //! - `sleep ms`
 
 use std::collections::HashMap;
@@ -626,6 +627,16 @@ impl Device {
             "keymap" => {
                 let layout = parts.next().ok_or("keymap layout eksik")?;
                 self.set_keymap_layout(layout)
+            }
+            "keydown" | "keyup" => {
+                let evdev = parse_u32(parts.next(), "evdev")?;
+                let state = if cmd == "keydown" {
+                    KEY_PRESSED
+                } else {
+                    KEY_RELEASED
+                };
+                self.vkbd.key(self.now_ms(), evdev, state);
+                self.flush()
             }
             "raw" => {
                 let evdev = parse_u32(parts.next(), "raw evdev")?;

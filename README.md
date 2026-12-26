@@ -2,7 +2,7 @@
 
 Neovim'i çalışma alanı yöneticisi olarak kullanan GUI. Wayland uygulamaları (PDF, video, tarayıcı) ve piksel canvas'ları Neovim split'lerinin içinde, buffer olarak yaşar. Rust, wgpu ve Smithay ile yazılır.
 
-**Durum:** M0–M3 kabul testlerini geçti. Kalıcı oturum ve uzaktan kullanım (M4–M5) henüz yok.
+**Durum:** M0–M4 kabul testlerini geçti. Uzaktan kullanım (M5) henüz yok.
 
 ## Deneme
 
@@ -23,6 +23,8 @@ target/release/nvgui --clean belge.typ
 - `../docs/` — bu tasarımın dayandığı beş özgün plan. Çelişkide `ARCHITECTURE.md` geçerlidir.
 
 Önizleme ve canvas'larda gezinme (pencere odaktayken): yön tuşları veya `h j k l`, `PageUp/PageDown`, `gg`/`G`, `+`/`-`/`0`. Fareyle sürükleme ve tekerlek de kaydırır. `i` ile tuşlar doğrudan üreticiye gider, `Esc Esc` ile çıkılır. Typst sayfasına tıklamak kaynak satıra götürür.
+
+Kalıcı oturum: `nvgui --session is` pencereyi kapatsan da yaşar, aynı komut geri döner. `--tty` aynı oturumu terminalde açar, `:detach` grafik görünümü geri getirir. `--list-sessions` listeler, `:qa` bitirir. Dosyaları `~/.local/state/nvgui/sessions/` altındadır.
 
 Ayarlar (`init.lua`):
 

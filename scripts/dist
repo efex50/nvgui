@@ -6,9 +6,9 @@ podman build -q -t nvgui-dist -f containers/Containerfile.dist containers
 podman run --rm --security-opt label=disable -v "$root:/work" \
   -v nvgui-cargo-dist:/usr/local/cargo/registry -v nvgui-target-dist:/target -e CARGO_TARGET_DIR=/target \
   nvgui-dist sh -euc '
-    cargo build --locked --release -p nvgui -p nvgui-canvas-triangle -p nvgui-typst --features nvgui-typst/vendored-tls
+    cargo build --locked --release -p nvgui -p nvgui-present -p nvgui-canvas-triangle -p nvgui-typst --features nvgui-typst/vendored-tls
     d=/work/target/dist; rm -rf $d; mkdir -p $d/nvgui/bin $d/nvgui/share/nvgui
-    for b in nvgui nvgui-typst nvgui-canvas-triangle; do strip -o $d/nvgui/bin/$b /target/release/$b; done
+    for b in nvgui nvgui-present nvgui-typst nvgui-canvas-triangle; do strip -o $d/nvgui/bin/$b /target/release/$b; done
     cp -r lua plugin $d/nvgui/share/nvgui/; cp packaging/* $d/nvgui/
     echo "en yüksek glibc: $(objdump -T $d/nvgui/bin/* | grep -o "GLIBC_2[.0-9]*" | sort -Vu | tail -1)"
     ! ldd $d/nvgui/bin/* | grep -E "libssl|libcrypto|not found"'

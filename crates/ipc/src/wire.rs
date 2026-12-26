@@ -369,19 +369,19 @@ fn drain_fds(cmsg: &mut RecvAncillaryBuffer<'_>) -> Vec<OwnedFd> {
 // Msgpack kodlama ve çözümleme
 // ---------------------------------------------------------------------------
 
-fn v_str(s: &str) -> ValueRef<'_> {
+pub(crate) fn v_str(s: &str) -> ValueRef<'_> {
     ValueRef::String(Utf8StringRef::from(s))
 }
 
-fn v_u32(v: u32) -> ValueRef<'static> {
+pub(crate) fn v_u32(v: u32) -> ValueRef<'static> {
     ValueRef::Integer(Integer::from(u64::from(v)))
 }
 
-fn v_u64(v: u64) -> ValueRef<'static> {
+pub(crate) fn v_u64(v: u64) -> ValueRef<'static> {
     ValueRef::Integer(Integer::from(v))
 }
 
-fn encode_value_ref(val: &ValueRef<'_>) -> Result<Vec<u8>, WireError> {
+pub(crate) fn encode_value_ref(val: &ValueRef<'_>) -> Result<Vec<u8>, WireError> {
     let mut buf = Vec::new();
     rmpv::encode::write_value_ref(&mut buf, val).map_err(|e| WireError::Encode(e.to_string()))?;
     if buf.len() > MAX_FRAME_BYTES {
@@ -414,11 +414,11 @@ fn v_surface(s: SurfaceRef) -> ValueRef<'static> {
     ValueRef::Array(vec![v_u64(s.id.0), v_u64(s.generation)])
 }
 
-fn v_size(s: Size) -> ValueRef<'static> {
+pub(crate) fn v_size(s: Size) -> ValueRef<'static> {
     ValueRef::Array(vec![v_u32(s.width), v_u32(s.height)])
 }
 
-fn v_layout(l: &PixelLayout) -> ValueRef<'static> {
+pub(crate) fn v_layout(l: &PixelLayout) -> ValueRef<'static> {
     ValueRef::Array(vec![
         v_u32(l.width),
         v_u32(l.height),
@@ -432,7 +432,7 @@ fn v_lease(l: Lease) -> ValueRef<'static> {
     ValueRef::Array(vec![v_surface(l.owner), v_u32(l.slot), v_u64(l.seq)])
 }
 
-fn v_damage(damage: &[PixelRect]) -> Result<ValueRef<'static>, WireError> {
+pub(crate) fn v_damage(damage: &[PixelRect]) -> Result<ValueRef<'static>, WireError> {
     if damage.len() > MAX_DAMAGE_RECTS {
         return Err(WireError::Encode(format!(
             "çok fazla damage dikdörtgeni: {}",
@@ -451,6 +451,47 @@ fn v_damage(damage: &[PixelRect]) -> Result<ValueRef<'static>, WireError> {
         })
         .collect();
     Ok(ValueRef::Array(items))
+}
+
+/// Tuş olayının dört alanı: evdev, keysym, metin, bayraklar.
+pub(crate) fn v_key(key: &KeyEvent) -> [ValueRef<'_>; 4] {
+    let m = key.modifiers;
+    let flags = u32::from(key.pressed)
+        | u32::from(key.repeat) << 1
+        | u32::from(m.shift) << 2
+        | u32::from(m.ctrl) << 3
+        | u32::from(m.alt) << 4
+        | u32::from(m.logo) << 5;
+    [
+        v_u32(key.evdev),
+        v_str(&key.keysym),
+        key.text.as_deref().map_or(ValueRef::Nil, v_str),
+        v_u32(flags),
+    ]
+}
+
+pub(crate) fn decode_key(arr: &[ValueRef<'_>]) -> Result<KeyEvent, WireError> {
+    let [evdev, keysym, text, flags] = arr else {
+        return Err(WireError::Decode("tuş 4 alan olmalı".into()));
+    };
+    let flags = expect_u32(flags)?;
+    let on = |bit: u32| flags & (1 << bit) != 0;
+    Ok(KeyEvent {
+        evdev: expect_u32(evdev)?,
+        keysym: expect_str(keysym)?.to_owned(),
+        text: match text {
+            ValueRef::Nil => None,
+            other => Some(expect_str(other)?.to_owned()),
+        },
+        modifiers: Modifiers {
+            shift: on(2),
+            ctrl: on(3),
+            alt: on(4),
+            logo: on(5),
+        },
+        pressed: on(0),
+        repeat: on(1),
+    })
 }
 
 pub fn encode_to_server(msg: &ToServer) -> Result<Vec<u8>, WireError> {
@@ -517,27 +558,16 @@ pub fn encode_to_producer(msg: &ToProducer) -> Result<Vec<u8>, WireError> {
             v_u32(*button),
         ]),
         ToProducer::Key(key) => {
-            let m = key.modifiers;
-            let flags = u32::from(key.pressed)
-                | u32::from(key.repeat) << 1
-                | u32::from(m.shift) << 2
-                | u32::from(m.ctrl) << 3
-                | u32::from(m.alt) << 4
-                | u32::from(m.logo) << 5;
-            ValueRef::Array(vec![
-                v_str("key"),
-                v_u32(key.evdev),
-                v_str(&key.keysym),
-                key.text.as_deref().map_or(ValueRef::Nil, v_str),
-                v_u32(flags),
-            ])
+            let mut items = vec![v_str("key")];
+            items.extend(v_key(key));
+            ValueRef::Array(items)
         }
         ToProducer::Closed => ValueRef::Array(vec![v_str("closed")]),
     };
     encode_value_ref(&val)
 }
 
-fn read_root(bytes: &[u8]) -> Result<ValueRef<'_>, WireError> {
+pub(crate) fn read_root(bytes: &[u8]) -> Result<ValueRef<'_>, WireError> {
     if bytes.is_empty() {
         return Err(WireError::EmptyFrame);
     }
@@ -558,7 +588,7 @@ fn read_root(bytes: &[u8]) -> Result<ValueRef<'_>, WireError> {
     Ok(val)
 }
 
-fn expect_array<'a>(
+pub(crate) fn expect_array<'a>(
     val: &'a ValueRef<'a>,
     expected_len: usize,
 ) -> Result<&'a [ValueRef<'a>], WireError> {
@@ -574,7 +604,7 @@ fn expect_array<'a>(
     Ok(arr)
 }
 
-fn expect_str<'a>(val: &'a ValueRef<'a>) -> Result<&'a str, WireError> {
+pub(crate) fn expect_str<'a>(val: &'a ValueRef<'a>) -> Result<&'a str, WireError> {
     match val {
         ValueRef::String(s) => s
             .as_str()
@@ -583,30 +613,30 @@ fn expect_str<'a>(val: &'a ValueRef<'a>) -> Result<&'a str, WireError> {
     }
 }
 
-fn expect_u64(val: &ValueRef<'_>) -> Result<u64, WireError> {
+pub(crate) fn expect_u64(val: &ValueRef<'_>) -> Result<u64, WireError> {
     val.as_u64()
         .ok_or_else(|| WireError::Decode("u64 bekleniyordu".into()))
 }
 
-fn expect_u32(val: &ValueRef<'_>) -> Result<u32, WireError> {
+pub(crate) fn expect_u32(val: &ValueRef<'_>) -> Result<u32, WireError> {
     u32::try_from(expect_u64(val)?).map_err(|_| WireError::Decode("u32 taşması".into()))
 }
 
-fn expect_bool(val: &ValueRef<'_>) -> Result<bool, WireError> {
+pub(crate) fn expect_bool(val: &ValueRef<'_>) -> Result<bool, WireError> {
     match val {
         ValueRef::Boolean(b) => Ok(*b),
         _ => Err(WireError::Decode("bool bekleniyordu".into())),
     }
 }
 
-fn expect_f32(val: &ValueRef<'_>) -> Result<f32, WireError> {
+pub(crate) fn expect_f32(val: &ValueRef<'_>) -> Result<f32, WireError> {
     match val {
         ValueRef::F32(v) => Ok(*v),
         _ => Err(WireError::Decode("f32 bekleniyordu".into())),
     }
 }
 
-fn expect_f64(val: &ValueRef<'_>) -> Result<f64, WireError> {
+pub(crate) fn expect_f64(val: &ValueRef<'_>) -> Result<f64, WireError> {
     match val {
         ValueRef::F64(v) => Ok(*v),
         ValueRef::F32(v) => Ok(f64::from(*v)),
@@ -656,7 +686,7 @@ fn decode_surface(val: &ValueRef<'_>) -> Result<SurfaceRef, WireError> {
     })
 }
 
-fn decode_size(val: &ValueRef<'_>) -> Result<Size, WireError> {
+pub(crate) fn decode_size(val: &ValueRef<'_>) -> Result<Size, WireError> {
     let a = expect_array(val, 2)?;
     Ok(Size {
         width: expect_u32(&a[0])?,
@@ -664,7 +694,7 @@ fn decode_size(val: &ValueRef<'_>) -> Result<Size, WireError> {
     })
 }
 
-fn decode_layout(val: &ValueRef<'_>) -> Result<PixelLayout, WireError> {
+pub(crate) fn decode_layout(val: &ValueRef<'_>) -> Result<PixelLayout, WireError> {
     let a = expect_array(val, 5)?;
     Ok(PixelLayout {
         width: expect_u32(&a[0])?,
@@ -684,7 +714,7 @@ fn decode_lease(val: &ValueRef<'_>) -> Result<Lease, WireError> {
     })
 }
 
-fn decode_damage(val: &ValueRef<'_>) -> Result<Vec<PixelRect>, WireError> {
+pub(crate) fn decode_damage(val: &ValueRef<'_>) -> Result<Vec<PixelRect>, WireError> {
     let arr = val
         .as_array()
         .ok_or_else(|| WireError::Decode("damage dizisi bekleniyordu".into()))?;
@@ -846,25 +876,7 @@ pub fn decode_to_producer(bytes: &[u8]) -> Result<ToProducer, WireError> {
             if arr.len() != 5 {
                 return Err(WireError::Decode("key 5 öğe olmalı".into()));
             }
-            let text = match &arr[3] {
-                ValueRef::Nil => None,
-                other => Some(expect_str(other)?.to_owned()),
-            };
-            let flags = expect_u32(&arr[4])?;
-            let on = |bit: u32| flags & (1 << bit) != 0;
-            Ok(ToProducer::Key(KeyEvent {
-                evdev: expect_u32(&arr[1])?,
-                keysym: expect_str(&arr[2])?.to_owned(),
-                text,
-                modifiers: Modifiers {
-                    shift: on(2),
-                    ctrl: on(3),
-                    alt: on(4),
-                    logo: on(5),
-                },
-                pressed: on(0),
-                repeat: on(1),
-            }))
+            Ok(ToProducer::Key(decode_key(&arr[1..])?))
         }
         "closed" => {
             if arr.len() != 1 {

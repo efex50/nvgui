@@ -139,6 +139,8 @@ pub enum LuaEvent {
     UiLeave {
         chan: u64,
     },
+    /// Aynı nvim'e başka bir nvgui bağlandı; bu GUI yerini ona bırakır.
+    Replaced,
     SpawnWayland {
         buf: BufId,
         argv: Vec<String>,

@@ -13,4 +13,9 @@ Kendi ayarlarınla:   bin/nvgui dosya
 Önizlemede gez: önce Ctrl+w l ile pencereye geç ya da fareyle sürükle.
   Yön tuşları / h j k l, PageUp/PageDown, gg, G, + - 0
 
+Kalıcı oturum (pencereyi kapatsan da uygulamalar yaşar):
+  bin/nvgui --session is          aç ya da geri dön
+  bin/nvgui --session is --tty    aynı oturum terminalde; :detach ile grafik görünüm döner
+  bin/nvgui --list-sessions       açık oturumlar; oturumu :qa bitirir
+
 Sorun olursa günlük:   NVGUI_LOG=debug bin/nvgui dosya 2> nvgui.log

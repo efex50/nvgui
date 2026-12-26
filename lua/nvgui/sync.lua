@@ -296,6 +296,17 @@ function M._attach(chan, caps)
     error("nvgui: geçersiz kanal kimliği: " .. tostring(chan), 2)
   end
 
+  -- Kalıcı oturumun sahibi kendi nvim'ini bırakmaz; ikinci GUI düz UI olarak bağlanır.
+  if state.chan and state.chan ~= valid then
+    local ok, info = pcall(vim.api.nvim_get_chan_info, state.chan)
+    if ok and next(info) ~= nil then
+      if state.caps and state.caps.owner then
+        error("nvgui: bu Neovim kalıcı bir oturuma ait; `nvgui --session` ile bağlanın", 2)
+      end
+      M.notify("replaced")
+    end
+  end
+
   M.setup_autocmds()
 
   if state.chan == valid then

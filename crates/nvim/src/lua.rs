@@ -23,6 +23,7 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
         "ui_leave" => LuaEvent::UiLeave {
             chan: get_u64(payload, "chan")?,
         },
+        "replaced" => LuaEvent::Replaced,
         "spawn_wayland" => LuaEvent::SpawnWayland {
             buf: BufId(get_i64(payload, "buf")?),
             argv: get_argv(payload, "argv")?,

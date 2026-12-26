@@ -11,5 +11,9 @@ workspace = true
 
 [dependencies]
 nvgui-core.workspace = true
+nvgui-host.workspace = true
 nvgui-ipc.workspace = true
+softbuffer.workspace = true
+tracing.workspace = true
+winit.workspace = true
 anyhow.workspace = true

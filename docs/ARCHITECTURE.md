@@ -58,8 +58,9 @@ Bilerek ertelenenler: DMA-BUF, ses ve video akışı, VFS (SFTP/HTTP), `ext_tabl
 | `nvgui-gpu` | wgpu, atlas, texture, readback | core |
 | `nvgui-wayland` | Smithay, seat, istemci süreçleri | core |
 | `nvgui-session` | Hepsini birleştiren motor | yukarıdakilerin tümü |
-| `apps/nvgui` | Yerel pencere, `--headless`, `--connect` | core, session |
-| `apps/nvgui-present` | Kareyi pencerede gösteren ince istemci | core, ipc |
+| `nvgui-host` | winit girdisi, masaüstü keymap'i, günlük | core |
+| `apps/nvgui` | Yerel pencere, `--session`, `--headless`, `--connect` | core, host, ipc, session |
+| `apps/nvgui-present` | Kareyi pencerede gösteren ince istemci (winit + softbuffer) | core, host, ipc |
 
 `nvgui-present` GPU ve Smithay çekmez. Alt sistem crate'leri birbirini görmez.
 
@@ -81,7 +82,7 @@ Bilerek ertelenenler: DMA-BUF, ses ve video akışı, VFS (SFTP/HTTP), `ext_tabl
 
 - `wl_buffer.release`: içerik sahipli belleğe kopyalanır kopyalanmaz.
 - Canvas `Release`: `write_texture` kopyaladıktan ya da kare atlandıktan sonra.
-- Presenter slotu: dış compositor'dan `wl_buffer.release` geldikten sonra.
+- Presenter slotu: presenter kareyi kendi belleğine kopyaladıktan sonra.
 - Frame callback: yerelde present'e, uzakta presenter'ın `FrameDone`'ına bağlı. Görünmeyen surface'e gönderilmez. Yeni piksel getirmeyen commit'in callback'i de yanıtlanır.
 
 **Eşleme** `GridId → WinId → BufId → SurfaceRef`. İlk adım `win_pos`/`win_float_pos`'tan, ikincisi Lua'dan gelir ve ikisi birlikte `flush`'ta yayımlanır. Bağlanırken tam snapshot alınır. Win→buf bilinmiyorsa eski surface çizilmez.
@@ -95,6 +96,10 @@ Bilerek ertelenenler: DMA-BUF, ses ve video akışı, VFS (SFTP/HTTP), `ext_tabl
 1. Lua `UIEnter`'ı bildirir. Kanal bizim değilse grafik UI `nvim_ui_detach` çağırır; RPC bağlantısı ve uygulamalar yaşar.
 2. TTY proxy buffer'da uygulamanın adını ve durumunu metin olarak görür.
 3. Son yabancı UI ayrılınca grafik UI yeniden attach olur, snapshot alır ve tam kare çizer.
+
+Terminal bağlıyken grafik pencere bunu yazıyla söyler ve girdi almaz. Kalıcı oturumun nvim'ine ikinci bir `nvgui --server` bağlanamaz; `--session` kullanılır.
+
+**Kalıcı oturum:** `~/.local/state/nvgui/sessions/<ad>/` (0700; `$XDG_RUNTIME_DIR` çıkışta silindiği için kullanılmaz) içinde `lock`, `present.sock`, `nvim.sock`, `log`. Son bağlanan pencere kazanır, eskisi `Refused` alır; böylece donmuş bir bağlantı oturumu kilitlemez. Presenter kareyi kopyalar kopyalamaz slotu, gösterince `FrameDone` yollar; aynı anda tek kare yoldadır. Hasar, önceki kareyle satır karşılaştırmasından çıkar. Pencere yokken çizim ve frame callback yoktur.
 
 Aynı anda iki görünüm sunulmaz: ölçümde float konumları kaybolduğu için güvenilir yapılamıyor.
 

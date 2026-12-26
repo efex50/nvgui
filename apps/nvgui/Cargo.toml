@@ -11,11 +11,10 @@ workspace = true
 
 [dependencies]
 nvgui-core.workspace = true
+nvgui-host.workspace = true
+nvgui-ipc.workspace = true
 nvgui-session.workspace = true
 anyhow.workspace = true
-calloop.workspace = true
+rustix.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 winit.workspace = true
-wayland-client = "0.31"
-xkbcommon = "0.8"
