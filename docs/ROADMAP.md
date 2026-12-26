@@ -2,7 +2,7 @@
 
 Her kilometre taşı kabul ölçütü geçmeden sonraki başlamaz. Tablo satırları ayrı ajanlara verilebilir; dosyalar çakışmaz. `Cargo.toml`, `Cargo.lock`, `lib.rs` ve `crates/core` tipleri yalnızca entegratörde değişir.
 
-**Durum (2026-12-26):** M0, M1, M2 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. Sırada E1 (resim görüntüleyici) ve M3 var; E2 (müzik ve video) en sonda.
+**Durum (2026-12-26):** M0, M1, M2 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. Sıradaki M3. E1 (resim görüntüleyici) ve E2 (müzik ve video) en sonda.
 
 ## M0 — Wayland fizibilitesi (geçiş kapısı)
 
@@ -40,22 +40,6 @@ En riskli parça önce, Neovim olmadan.
 
 **Kabul:** RGBA üçgen split'te doğru renk ve köşe konumlarıyla görünür (piksel testi). Typst önizlemesi kaydedilmemiş değişikliği gösterir, uzun belgede yalnızca görünen sayfaları çizer, yakınlaşınca netleşir, tıklayınca kaynak satıra gider. Aynı canvas iki split'te bağımsız pan/zoom yapar. Hatalı stride, mühürsüz FD, eski generation ve çöken üretici oturumu düşürmez. Hızlı üretici belleği büyütmez.
 
-## E1 — Resim görüntüleyici
-
-M2'nin canvas'ını kullanır, M3'e bağlı değildir. Typst önizlemesiyle aynı biçimde kurulur: Lua eklentisi ve ayrı üretici süreç.
-
-| Paket | Dosyalar |
-|---|---|
-| Üretici: çözme, EXIF yönü, saydamlık, ölçekleme, GIF/WebP canlandırma | `apps/nvgui-image/` |
-| Lua API, `:Nvgui image`, resim dosyasını açınca görüntüleme (ayarla) | `lua/nvgui/image.lua` |
-| Telescope önizleyicisi | `lua/telescope/_extensions/nvgui.lua` |
-
-- Lua API pencereyi dışarıdan alır (`image.attach(win, path)`); Telescope, oil.nvim ve benzerleri aynı işlevi kullanır. Telescope zorunlu bağımlılık olmaz.
-- Önizleyici seçim başına süreç açmaz: tek üretici ve tek surface kalır, yalnızca dosya yolu değişir. Geciken eski sonuç yenisinin üstüne yazılmaz.
-- Çözme sınırlıdır: çok büyük veya bozuk dosya hata metni gösterir, oturumu düşürmez.
-
-**Kabul:** PNG, JPEG, WebP, GIF ve SVG split'te doğru renk ve yönle görünür. Pan, zoom ve sığdırma çalışır; yakınlaşınca piksel ayrıntısı gelir. Telescope listesinde hızla gezerken önizleme son seçilen dosyayı gösterir, süreç ve bellek artmaz, Telescope kapanınca surface kalmaz. nvgui dışındaki Neovim'de Telescope'un kendi önizlemesi çalışmaya devam eder.
-
 ## M3 — Uygulamalar split içinde
 
 | Paket | Dosyalar |
@@ -89,6 +73,22 @@ M2'nin canvas'ını kullanır, M3'e bağlı değildir. Typst önizlemesiyle ayn�
 ## Sonrası
 
 DMA-BUF → video ve ses akışı → VFS → `ext_*` arayüz → SDK → DRM/KMS. Sıra M5 ölçümlerine göre değişebilir. Bunlardan DMA-BUF, E2'den önce gelir.
+
+## E1 — Resim görüntüleyici
+
+M2'nin canvas'ını kullanır, M3'e bağlı değildir. Typst önizlemesiyle aynı biçimde kurulur: Lua eklentisi ve ayrı üretici süreç.
+
+| Paket | Dosyalar |
+|---|---|
+| Üretici: çözme, EXIF yönü, saydamlık, ölçekleme, GIF/WebP canlandırma | `apps/nvgui-image/` |
+| Lua API, `:Nvgui image`, resim dosyasını açınca görüntüleme (ayarla) | `lua/nvgui/image.lua` |
+| Telescope önizleyicisi | `lua/telescope/_extensions/nvgui.lua` |
+
+- Lua API pencereyi dışarıdan alır (`image.attach(win, path)`); Telescope, oil.nvim ve benzerleri aynı işlevi kullanır. Telescope zorunlu bağımlılık olmaz.
+- Önizleyici seçim başına süreç açmaz: tek üretici ve tek surface kalır, yalnızca dosya yolu değişir. Geciken eski sonuç yenisinin üstüne yazılmaz.
+- Çözme sınırlıdır: çok büyük veya bozuk dosya hata metni gösterir, oturumu düşürmez.
+
+**Kabul:** PNG, JPEG, WebP, GIF ve SVG split'te doğru renk ve yönle görünür. Pan, zoom ve sığdırma çalışır; yakınlaşınca piksel ayrıntısı gelir. Telescope listesinde hızla gezerken önizleme son seçilen dosyayı gösterir, süreç ve bellek artmaz, Telescope kapanınca surface kalmaz. nvgui dışındaki Neovim'de Telescope'un kendi önizlemesi çalışmaya devam eder.
 
 ## E2 — Müzik çalar ve video oynatıcı
 
