@@ -1,0 +1,335 @@
+-- nvgui canvas nesnesi, pencere başına viewport ve varsayılan proxy tuşları.
+local lifecycle = require("nvgui.lifecycle")
+local sync = require("nvgui.sync")
+
+local M = {}
+
+local PAN_STEP = 40
+local SCROLL_HALF_STEP = 200
+local ZOOM_FACTOR = 1.25
+local MIN_ZOOM = 0.05
+local MAX_ZOOM = 64.0
+
+local VALID_EVENTS = {
+  message = true,
+  state = true,
+  exit = true,
+}
+
+local viewports = {}
+local keymaps_enabled_fn = function()
+  return true
+end
+
+local function is_finite(x)
+  return type(x) == "number" and x == x and x ~= math.huge and x ~= -math.huge
+end
+
+local function clamp_zoom(z)
+  if z < MIN_ZOOM then
+    return MIN_ZOOM
+  end
+  if z > MAX_ZOOM then
+    return MAX_ZOOM
+  end
+  return z
+end
+
+local function copy_list(list)
+  local out = {}
+  for i = 1, #list do
+    out[i] = list[i]
+  end
+  return out
+end
+
+local function default_viewport()
+  return { scroll_x = 0.0, scroll_y = 0.0, zoom = 1.0 }
+end
+
+local function ensure_buf_viewports(buf)
+  local map = viewports[buf]
+  if not map then
+    map = {}
+    viewports[buf] = map
+  end
+  return map
+end
+
+local function resolve_win(buf, explicit_win)
+  if explicit_win ~= nil then
+    local w = sync.to_int(explicit_win)
+    if not w or w <= 0 then
+      error("nvgui: geçersiz pencere kimliği: " .. tostring(explicit_win), 2)
+    end
+    return w
+  end
+
+  local cur = vim.api.nvim_get_current_win()
+  if vim.api.nvim_win_is_valid(cur) and vim.api.nvim_win_get_buf(cur) == buf then
+    return cur
+  end
+
+  local wins = vim.api.nvim_list_wins()
+  for i = 1, #wins do
+    local w = wins[i]
+    if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) == buf then
+      return w
+    end
+  end
+  return nil
+end
+
+local function get_or_init_vp(buf, win)
+  local map = ensure_buf_viewports(buf)
+  local vp = map[win]
+  if not vp then
+    vp = default_viewport()
+    map[win] = vp
+  end
+  return vp
+end
+
+local function set_viewport(buf, win, scroll_x, scroll_y, zoom)
+  local map = ensure_buf_viewports(buf)
+  local prev = map[win]
+  local next_vp = {
+    scroll_x = scroll_x,
+    scroll_y = scroll_y,
+    zoom = zoom,
+  }
+  if prev and prev.scroll_x == next_vp.scroll_x and prev.scroll_y == next_vp.scroll_y and prev.zoom == next_vp.zoom then
+    return false
+  end
+  map[win] = next_vp
+  sync.notify("viewport", {
+    win = win,
+    scroll_x = next_vp.scroll_x,
+    scroll_y = next_vp.scroll_y,
+    zoom = next_vp.zoom,
+  })
+  return true
+end
+
+local function install_keymaps(obj)
+  if not keymaps_enabled_fn() then
+    return
+  end
+  local buf = obj.buf
+  local function map(lhs, fn, desc)
+    vim.keymap.set("n", lhs, fn, {
+      buffer = buf,
+      silent = true,
+      nowait = true,
+      desc = desc,
+    })
+  end
+
+  map("h", function()
+    obj:pan(-PAN_STEP * vim.v.count1, 0)
+  end, "nvgui canvas: sola kaydır")
+  map("l", function()
+    obj:pan(PAN_STEP * vim.v.count1, 0)
+  end, "nvgui canvas: sağa kaydır")
+  map("j", function()
+    obj:pan(0, PAN_STEP * vim.v.count1)
+  end, "nvgui canvas: aşağı kaydır")
+  map("k", function()
+    obj:pan(0, -PAN_STEP * vim.v.count1)
+  end, "nvgui canvas: yukarı kaydır")
+  map("<C-d>", function()
+    obj:pan(0, SCROLL_HALF_STEP * vim.v.count1)
+  end, "nvgui canvas: yarım ekran aşağı")
+  map("<C-u>", function()
+    obj:pan(0, -SCROLL_HALF_STEP * vim.v.count1)
+  end, "nvgui canvas: yarım ekran yukarı")
+  map("+", function()
+    local vp = obj:view()
+    obj:zoom(vp.zoom * (ZOOM_FACTOR ^ vim.v.count1))
+  end, "nvgui canvas: yakınlaştır")
+  map("-", function()
+    local vp = obj:view()
+    obj:zoom(vp.zoom / (ZOOM_FACTOR ^ vim.v.count1))
+  end, "nvgui canvas: uzaklaştır")
+  map("=", function()
+    obj:fit()
+  end, "nvgui canvas: sığdır")
+  map("0", function()
+    obj:reset()
+  end, "nvgui canvas: sıfırla")
+  map("<ScrollWheelUp>", function()
+    obj:pan(0, -PAN_STEP * vim.v.count1)
+  end, "nvgui canvas: teker yukarı")
+  map("<ScrollWheelDown>", function()
+    obj:pan(0, PAN_STEP * vim.v.count1)
+  end, "nvgui canvas: teker aşağı")
+  map("<ScrollWheelLeft>", function()
+    obj:pan(-PAN_STEP * vim.v.count1, 0)
+  end, "nvgui canvas: teker sola")
+  map("<ScrollWheelRight>", function()
+    obj:pan(PAN_STEP * vim.v.count1, 0)
+  end, "nvgui canvas: teker sağa")
+end
+
+local Canvas = {}
+Canvas.__index = Canvas
+
+function Canvas:send(data)
+  if type(data) ~= "string" then
+    error("nvgui: canvas mesajı dize (bayt dizisi) olmalı", 2)
+  end
+  if not vim.api.nvim_buf_is_valid(self.buf) then
+    return false
+  end
+  return sync.notify("canvas_message", { buf = self.buf, data = data })
+end
+
+function Canvas:on(event, fn)
+  if not VALID_EVENTS[event] then
+    error("nvgui: geçersiz canvas olayı: " .. tostring(event), 2)
+  end
+  lifecycle.on(self.buf, event, fn)
+  return self
+end
+
+function Canvas:zoom(factor, win)
+  if not is_finite(factor) then
+    error("nvgui: zoom sonlu bir sayı olmalı", 2)
+  end
+  local target_win = resolve_win(self.buf, win)
+  if not target_win then
+    return self
+  end
+  local vp = get_or_init_vp(self.buf, target_win)
+  set_viewport(self.buf, target_win, vp.scroll_x, vp.scroll_y, clamp_zoom(factor))
+  return self
+end
+
+function Canvas:pan(dx, dy, win)
+  local ddx = dx == nil and 0 or dx
+  local ddy = dy == nil and 0 or dy
+  if not is_finite(ddx) or not is_finite(ddy) then
+    error("nvgui: pan değerleri sonlu sayı olmalı", 2)
+  end
+  local target_win = resolve_win(self.buf, win)
+  if not target_win then
+    return self
+  end
+  local vp = get_or_init_vp(self.buf, target_win)
+  set_viewport(self.buf, target_win, vp.scroll_x + ddx, vp.scroll_y + ddy, vp.zoom)
+  return self
+end
+
+function Canvas:fit(win)
+  local target_win = resolve_win(self.buf, win)
+  if not target_win then
+    return self
+  end
+  set_viewport(self.buf, target_win, 0.0, 0.0, 1.0)
+  return self
+end
+
+function Canvas:reset(win)
+  local target_win = resolve_win(self.buf, win)
+  if not target_win then
+    return self
+  end
+  set_viewport(self.buf, target_win, 0.0, 0.0, 1.0)
+  return self
+end
+
+function Canvas:view(win)
+  local target_win = resolve_win(self.buf, win)
+  if not target_win then
+    return default_viewport()
+  end
+  local vp = get_or_init_vp(self.buf, target_win)
+  return {
+    scroll_x = vp.scroll_x,
+    scroll_y = vp.scroll_y,
+    zoom = vp.zoom,
+  }
+end
+
+function Canvas:close()
+  return lifecycle.close(self.buf)
+end
+
+function M.set_keymaps_enabled(fn)
+  if type(fn) == "function" then
+    keymaps_enabled_fn = fn
+  end
+end
+
+function M.new(opts)
+  if not sync.is_attached() then
+    error("nvgui: GUI bağlı değil", 2)
+  end
+  if type(opts) ~= "table" then
+    error("nvgui: canvas() tablo argümanı bekler", 2)
+  end
+
+  local argv = lifecycle.validate_argv(opts.argv)
+  local placement = lifecycle.validate_placement(opts.placement)
+
+  local entry = lifecycle.create_proxy({
+    kind = "canvas",
+    argv = argv,
+    name = opts.name,
+    cwd = opts.cwd,
+  })
+  viewports[entry.buf] = {}
+
+  local obj = setmetatable({
+    buf = entry.buf,
+    win = nil,
+    kind = "canvas",
+    name = entry.name,
+    argv = copy_list(entry.argv),
+    cwd = entry.cwd,
+  }, Canvas)
+
+  install_keymaps(obj)
+
+  sync.notify("create_canvas", {
+    buf = entry.buf,
+    argv = copy_list(entry.argv),
+    cwd = entry.cwd,
+  })
+
+  local win = lifecycle.place(entry.buf, placement)
+  obj.win = win
+  ensure_buf_viewports(entry.buf)[win] = default_viewport()
+  sync.sync_wins()
+
+  return obj
+end
+
+--- GUI tarafından canvas üreticisinin mesajı geldiğinde çağrılır.
+function M._on_message(buf, data)
+  local entry = lifecycle.get(buf)
+  if not entry or entry.kind ~= "canvas" then
+    return false
+  end
+  lifecycle.emit(entry.buf, "message", data)
+  return true
+end
+
+function M._on_win_closed(win)
+  local id = sync.to_int(win)
+  if not id then
+    return
+  end
+  for _, map in pairs(viewports) do
+    map[id] = nil
+  end
+end
+
+function M._on_buf_wiped(buf)
+  local id = sync.to_int(buf)
+  if id then
+    viewports[id] = nil
+  end
+end
+
+return M
