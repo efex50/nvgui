@@ -164,6 +164,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         let mut cfg = SessionConfig::new(args.endpoint, size, waker);
         cfg.lua_dir = args.lua_dir;
+        cfg.ui_only = args.ui_only;
         cfg.output_scale = scale;
         cfg.font_family = args.font_family;
         cfg.font_size = args.font_size;

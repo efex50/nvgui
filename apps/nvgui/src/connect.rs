@@ -1,12 +1,18 @@
-//! `nvgui --connect ssh://[kullanıcı@]sunucu[:port]/oturum`
+//! `nvgui --connect [kullanıcı@]sunucu[:port][/oturum]`
 //!
-//! Oturum sunucuda yaşar; `nvgui-present` sunucuda çalışır ve penceresini waypipe yerel
-//! masaüstüne taşır. Kopan bağlantıda yeni bir pencere açılır, oturum süreçleri değişmez.
+//! Oturum sunucuda yaşar. İki yol vardır:
+//!
+//! - **Tam:** `nvgui-present` sunucuda çalışır ve penceresini waypipe yerel masaüstüne taşır.
+//!   Sunucuda nvgui ile waypipe, burada waypipe gerekir.
+//! - **Düz:** Sunucuda yalnızca `nvim` ve `sh` yeter (nvssh'ın yöntemi). Ekransız nvim'in soketi
+//!   ssh ile buraya taşınır, pencereyi yerel nvgui çizer; gömülü uygulama yoktur.
+//!
+//! Kopan bağlantıda yeni bir pencere açılır, oturum süreçleri değişmez.
 
 use std::fs::DirBuilder;
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
@@ -17,20 +23,116 @@ use crate::cli::{ConnectArgs, validate_session_name};
 /// ssh'ın bağlantı hatası için ayırdığı çıkış kodu.
 const SSH_LOST: i32 = 255;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15);
+const DEFAULT_SESSION: &str = "0";
 
-/// Sunucuda programları bulur, oturumu waypipe ortamının dışında başlatır.
-/// Son satırı `nvgui=<yol>` olur. 3: waypipe yok, 4: nvgui yok, 5: oturum başlamadı.
+/// Hazırlık ve listeleme betiklerinin ortak başı. Etkileşimsiz ssh kabuğunun PATH'i dardır.
+const COMMON: &str = r#"
+PATH="$PATH:$HOME/.local/bin:$HOME/bin:/usr/local/bin"
+plain="${XDG_STATE_HOME:-$HOME/.local/state}/nvgui/nvim"
+nvssh="${XDG_RUNTIME_DIR:-/tmp}/nvssh-$(id -u)"
+find_nvgui() {
+  if [ -n "$want" ]; then
+    # Kullanıcı yolu açıkça verdiyse başkasına düşme.
+    [ -x "$want" ] && printf '%s' "$want"
+    return
+  fi
+  for c in "$(command -v nvgui 2>/dev/null)" "$HOME/opt/nvgui/bin/nvgui"; do
+    if [ -n "$c" ] && [ -x "$c" ]; then printf '%s' "$c"; return; fi
+  done
+}
+# Numara başka bir sürece geçmiş olabilir; komut satırında soketin yolu aranır.
+alive() {
+  [ -S "$1.sock" ] && [ -O "$1.sock" ] || return 1
+  p=$(cat "$1.pid" 2>/dev/null)
+  case "$p" in ''|*[!0-9]*) return 1;; esac
+  if [ -r "/proc/$p/cmdline" ]; then tr '\0' ' ' <"/proc/$p/cmdline"
+  else ps -o args= -p "$p" 2>/dev/null; fi | grep -qF -- "$1.sock"
+}
+"#;
+
+/// Oturumu waypipe ortamının dışında başlatır. `mode`: auto, full, plain.
+/// Son satırı `nvgui=<yol>` ya da `nvim=<soket>` olur; düz yola düşüldüyse `why=` nedeni söyler.
 const PREPARE: &str = r#"
-command -v waypipe >/dev/null 2>&1 || exit 3
 found=
-for c in "$want" "$(command -v nvgui 2>/dev/null)" "$HOME/opt/nvgui/bin/nvgui" "$HOME/.local/bin/nvgui"; do
-  if [ -n "$c" ] && [ -x "$c" ]; then found=$c; break; fi
-  # Kullanıcı yolu açıkça verdiyse başkasına düşme.
-  if [ -n "$want" ]; then break; fi
+why=
+if [ "$mode" != plain ]; then
+  found=$(find_nvgui)
+  if ! command -v waypipe >/dev/null 2>&1; then
+    [ "$mode" = full ] && exit 3
+    why=waypipe
+  fi
+  if [ -z "$found" ]; then
+    [ "$mode" = full ] && exit 4
+    why="$why nvgui"
+  fi
+fi
+if [ -n "$dir" ]; then cd -- "$dir" || exit 6; fi
+if [ "$mode" != plain ] && [ -z "$why" ]; then
+  if "$found" --session "$name" --font "$font" --font-size "$size" --start </dev/null >&2; then
+    printf 'nvgui=%s\n' "$found"
+    exit 0
+  fi
+  [ "$mode" = full ] && exit 5
+  why=start
+fi
+printf 'why=%s\n' "$why"
+command -v nvim >/dev/null 2>&1 || exit 7
+# nvssh ile açılmış aynı adlı oturum varsa ona bağlan.
+if ! alive "$plain/$name" && alive "$nvssh/$name"; then
+  printf 'nvim=%s\n' "$nvssh/$name.sock"
+  exit 0
+fi
+base="$plain/$name"
+if ! alive "$base"; then
+  (umask 077; mkdir -p "$plain" && : >"$base.log") || exit 8
+  rm -f "$base.sock" "$base.pid"
+  # Bağlantı kapanınca SIGHUP almasın.
+  if command -v setsid >/dev/null 2>&1; then run=setsid; else run=nohup; fi
+  $run nvim --headless --listen "$base.sock" </dev/null >"$base.log" 2>&1 &
+  p=$!
+  printf '%s\n' "$p" >"$base.pid"
+  n=0
+  while [ ! -S "$base.sock" ]; do
+    n=$((n + 1))
+    if ! kill -0 "$p" 2>/dev/null || [ "$n" -gt 300 ]; then
+      kill "$p" 2>/dev/null
+      cat "$base.log" >&2
+      exit 8
+    fi
+    sleep 0.05
+  done
+fi
+printf 'nvim=%s\n' "$base.sock"
+"#;
+
+const LIST: &str = r#"
+found=$(find_nvgui)
+if [ -n "$found" ]; then "$found" --list-sessions </dev/null | sed 's/$/\ttam/'; fi
+for d in "$plain" "$nvssh"; do
+  for s in "$d"/*.sock; do
+    b=${s%.sock}
+    if alive "$b"; then printf '%s\tdüz\n' "${b##*/}"; fi
+  done
 done
-[ -n "$found" ] || exit 4
-"$found" --session "$name" --start </dev/null >&2 || exit 5
-printf 'nvgui=%s\n' "$found"
+"#;
+
+/// Paketi standart girdiden (`tar.gz`) `~/opt/nvgui` altına kurar; önce ayrı yerde dener.
+/// Oradaki başka dosyalara dokunmaz.
+const INSTALL: &str = r#"
+[ "$(uname -s) $(uname -m)" = "Linux $arch" ] || { uname -sm >&2; exit 10; }
+dest="$HOME/opt/nvgui"
+if [ -e "$dest" ] && [ ! -x "$dest/bin/nvgui" ]; then exit 11; fi
+set -e
+mkdir -p "$dest"
+tmp=$(mktemp -d "$HOME/opt/.nvgui.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/new" "$tmp/old"
+tar -xzf - -C "$tmp/new"
+"$tmp/new/bin/nvgui" --help >/dev/null || exit 12
+for d in bin lib share; do
+  if [ -e "$dest/$d" ]; then mv "$dest/$d" "$tmp/old/"; fi
+  if [ -e "$tmp/new/$d" ]; then mv "$tmp/new/$d" "$dest/$d"; fi
+done
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,15 +140,21 @@ pub struct Target {
     /// `kullanıcı@sunucu` ya da ssh config takma adı.
     pub host: String,
     pub port: Option<u16>,
-    pub session: String,
+    /// Verilmediyse `None`.
+    pub session: Option<String>,
 }
 
 /// Parçalar ssh komut satırına girdiği için dar bir karakter kümesi kabul edilir.
 pub fn parse_target(url: &str) -> Result<Target> {
-    let usage = "beklenen biçim: ssh://[kullanıcı@]sunucu[:port]/oturum";
-    let rest = url.strip_prefix("ssh://").context(usage)?;
-    let (authority, session) = rest.split_once('/').context(usage)?;
-    validate_session_name(session)?;
+    let usage = "beklenen biçim: [kullanıcı@]sunucu[:port][/oturum]";
+    let rest = url.strip_prefix("ssh://").unwrap_or(url);
+    let (authority, session) = match rest.split_once('/') {
+        Some((authority, session)) => (authority, Some(session)),
+        None => (rest, None),
+    };
+    if let Some(session) = session {
+        validate_session_name(session)?;
+    }
     let (user, addr) = match authority.rsplit_once('@') {
         Some((user, addr)) => (Some(user), addr),
         None => (None, authority),
@@ -75,7 +183,7 @@ pub fn parse_target(url: &str) -> Result<Target> {
     Ok(Target {
         host: user.map_or_else(|| host.to_owned(), |u| format!("{u}@{host}")),
         port,
-        session: session.to_owned(),
+        session: session.map(str::to_owned),
     })
 }
 
@@ -83,19 +191,31 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Tam yol olmuyorsa düz yol.
+    Auto,
+    Full,
+    Plain,
+}
+
 enum Prepared {
-    Ready(String),
+    /// Sunucudaki nvgui'nin yolu.
+    Full(String),
+    /// Sunucudaki nvim soketi ve tam yolun neden kullanılmadığı (`why`).
+    Plain { socket: String, why: String },
     /// Sunucuya ulaşılamadı; yeniden denenebilir.
     Unreachable,
 }
 
 struct Ssh {
     target: Target,
+    session: String,
     control: PathBuf,
 }
 
 impl Ssh {
-    fn new(target: Target) -> Result<Self> {
+    fn new(target: &Target) -> Result<Self> {
         let base = match std::env::var_os("XDG_RUNTIME_DIR") {
             Some(dir) if !dir.is_empty() => PathBuf::from(dir),
             _ => bail!("XDG_RUNTIME_DIR tanımlı değil"),
@@ -108,7 +228,11 @@ impl Ssh {
             .context("ssh denetim dizini oluşturulamadı")?;
         Ok(Self {
             control: dir.join(format!("{}.sock", std::process::id())),
-            target,
+            session: target
+                .session
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SESSION.to_owned()),
+            target: target.clone(),
         })
     }
 
@@ -133,12 +257,8 @@ impl Ssh {
         out
     }
 
-    fn prepare(&self, remote_nvgui: Option<&str>) -> Result<Prepared> {
-        let script = format!(
-            "want={}\nname={}\n{PREPARE}",
-            sh_quote(remote_nvgui.unwrap_or_default()),
-            sh_quote(&self.target.session)
-        );
+    /// Betiği sunucuda `sh` ile çalıştırır; stderr kullanıcıya akar.
+    fn script(&self, script: &str) -> Result<std::process::Output> {
         let mut child = Command::new("ssh")
             .args(self.options())
             .arg(&self.target.host)
@@ -151,25 +271,149 @@ impl Ssh {
             // Bağlantı kurulamadıysa boru kapanır; asıl neden çıkış kodundadır.
             let _ = stdin.write_all(script.as_bytes());
         }
-        let out = child.wait_with_output()?;
+        Ok(child.wait_with_output()?)
+    }
+
+    fn prepare(&self, args: &ConnectArgs, mode: Mode) -> Result<Prepared> {
+        let mut script = String::new();
+        for (key, value) in [
+            ("want", args.remote_nvgui.as_deref().unwrap_or_default()),
+            ("name", &self.session),
+            ("dir", args.dir.as_deref().unwrap_or_default()),
+            ("font", &args.font_family),
+            ("size", &args.font_size.to_string()),
+            (
+                "mode",
+                match mode {
+                    Mode::Auto => "auto",
+                    Mode::Full => "full",
+                    Mode::Plain => "plain",
+                },
+            ),
+        ] {
+            script.push_str(&format!("{key}={}\n", sh_quote(value)));
+        }
+        script.push_str(COMMON);
+        script.push_str(PREPARE);
+        let out = self.script(&script)?;
         let host = &self.target.host;
         match out.status.code() {
             Some(0) => {}
             Some(SSH_LOST) => return Ok(Prepared::Unreachable),
             Some(3) => bail!("{host} üzerinde waypipe yok (Fedora: sudo dnf install waypipe)"),
             Some(4) => bail!(
-                "{host} üzerinde nvgui bulunamadı; zip'i orada ~/opt/nvgui altına açın \
+                "{host} üzerinde nvgui bulunamadı; --install ile kurun \
                  ya da yolunu --remote-nvgui ile verin"
             ),
             Some(5) => bail!("{host} üzerindeki oturum başlatılamadı (neden yukarıda)"),
+            Some(6) => bail!("{host} üzerinde --dir ile verilen dizine girilemedi"),
+            Some(7) => bail!("{host} üzerinde nvim bulunamadı"),
+            Some(8) => bail!("{host} üzerinde nvim başlatılamadı (neden yukarıda)"),
             _ => bail!("{host} hazırlanamadı: {}", out.status),
         }
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .rev()
-            .find_map(|l| l.strip_prefix("nvgui=").map(str::to_owned))
-            .map(Prepared::Ready)
-            .context("sunucudan beklenmeyen yanıt")
+        let text = String::from_utf8_lossy(&out.stdout);
+        let field = |key: &str| {
+            text.lines()
+                .rev()
+                .find_map(|l| l.strip_prefix(key).map(str::to_owned))
+        };
+        if let Some(nvgui) = field("nvgui=") {
+            return Ok(Prepared::Full(nvgui));
+        }
+        let socket = field("nvim=").context("sunucudan beklenmeyen yanıt")?;
+        Ok(Prepared::Plain {
+            socket,
+            why: field("why=").unwrap_or_default(),
+        })
+    }
+
+    fn list(&self) -> Result<()> {
+        let out = self.script(&format!("want=\n{COMMON}{LIST}"))?;
+        let host = &self.target.host;
+        if out.status.code() == Some(SSH_LOST) {
+            bail!("{host} sunucusuna bağlanılamadı");
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for (name, kind) in text.lines().filter_map(|l| l.split_once('\t')) {
+            println!("{name}\t{kind}");
+        }
+        Ok(())
+    }
+
+    /// Çalışan paketi (`bin`, `lib`, `share`) sunucudaki `~/opt/nvgui` altına kopyalar.
+    fn install(&self) -> Result<()> {
+        let host = &self.target.host;
+        let prefix = package_root()?;
+        let dirs = ["bin", "lib", "share"]
+            .into_iter()
+            .filter(|d| prefix.join(d).is_dir());
+        eprintln!("nvgui: {host}:~/opt/nvgui altına kuruluyor…");
+        let mut tar = Command::new("tar")
+            .arg("-C")
+            .arg(&prefix)
+            .args(["-czf", "-"])
+            .args(dirs)
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("tar çalıştırılamadı")?;
+        let stdin = tar.stdout.take().context("tar çıktısı alınamadı")?;
+        let script = format!("arch={}\n{INSTALL}", std::env::consts::ARCH);
+        let status = Command::new("ssh")
+            .args(self.options())
+            .arg(&self.target.host)
+            .args(["sh", "-c", &sh_quote(&script)])
+            .stdin(stdin)
+            .status()
+            .context("ssh çalıştırılamadı")?;
+        let packed = tar.wait()?;
+        match status.code() {
+            Some(0) if packed.success() => {
+                eprintln!("nvgui: kuruldu");
+                Ok(())
+            }
+            Some(0) => bail!("paket eksik gönderildi: tar {packed}"),
+            Some(SSH_LOST) => bail!("{host} sunucusuna bağlanılamadı"),
+            Some(10) => bail!("{host} bu paketle uyumlu değil (Linux x86_64 gerekir)"),
+            Some(11) => bail!("{host}:~/opt/nvgui var ama nvgui kurulumu değil; dokunulmadı"),
+            Some(12) => bail!("nvgui {host} üzerinde çalışmıyor (neden yukarıda); kurulmadı"),
+            _ => bail!("{host} üzerine kurulamadı: {status}"),
+        }
+    }
+
+    /// Uzak nvim soketini buraya taşır ve pencereyi yerel nvgui ile açar.
+    fn present_plain(&self, socket: &str, args: &ConnectArgs) -> Result<()> {
+        let local = self.control.with_extension("nvim");
+        let _ = std::fs::remove_file(&local);
+        let status = Command::new("ssh")
+            .args(self.options())
+            .args(["-O", "forward", "-L"])
+            .arg(format!("{}:{socket}", local.display()))
+            .arg(&self.target.host)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .context("ssh çalıştırılamadı")?;
+        if !status.success() {
+            // Bağlantı tam bu sırada koptuysa döngü yeniden dener.
+            if self.is_alive() {
+                bail!("nvim soketi {} üzerinden taşınamadı", self.target.host);
+            }
+            return Ok(());
+        }
+        let status = Command::new(std::env::current_exe().context("program yolu bulunamadı")?)
+            .args(["--ui-only", "--font", &args.font_family])
+            .args(["--font-size", &args.font_size.to_string()])
+            .arg("--server")
+            .arg(&local)
+            .status()
+            .context("nvgui penceresi açılamadı")?;
+        let _ = std::fs::remove_file(&local);
+        // ssh soketleri kapattıktan hemen sonra çıkar; canlılık denetimi onu beklesin.
+        std::thread::sleep(Duration::from_millis(200));
+        if !status.success() && self.is_alive() {
+            bail!("nvgui penceresi hatayla kapandı: {status}");
+        }
+        Ok(())
     }
 
     /// Pencere kapanana ya da bağlantı kopana kadar sürer.
@@ -179,7 +423,7 @@ impl Ssh {
             .args(self.options())
             .arg(&self.target.host)
             .arg(sh_quote(nvgui))
-            .args(["--session", &self.target.session])
+            .args(["--session", &self.session])
             .status()
             .context("waypipe çalıştırılamadı")?;
         Ok(status.code())
@@ -209,28 +453,82 @@ impl Drop for Ssh {
     }
 }
 
-pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
-    let has_waypipe = Command::new("waypipe")
+/// Zip'ten açılmış paketin kökü.
+fn package_root() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("program yolu bulunamadı")?;
+    exe.parent()
+        .and_then(Path::parent)
+        .filter(|root| {
+            root.join("bin/nvgui-present").is_file()
+                && root.join("share/nvgui/lua/nvgui/init.lua").is_file()
+        })
+        .map(Path::to_owned)
+        .context("--install yalnızca zip paketinden çalışan nvgui ile kullanılabilir")
+}
+
+/// Düz yola neden düşüldüğünü ve tam yol için ne gerektiğini söyler.
+fn explain_plain(host: &str, why: &str) {
+    let mut fixes = Vec::new();
+    for item in why.split_whitespace() {
+        fixes.push(match item {
+            "nvgui" => "sunucuda nvgui yok (kurmak için --install ekleyin)",
+            "waypipe" => "sunucuda waypipe yok (Fedora: sudo dnf install waypipe)",
+            "start" => "sunucudaki nvgui oturum açamadı (neden yukarıda)",
+            _ => "bu bilgisayarda waypipe yok (Fedora: sudo dnf install waypipe)",
+        });
+    }
+    eprintln!("nvgui: {host}: düz Neovim penceresi açılıyor; gömülü uygulama, resim ve PDF yok");
+    for fix in fixes {
+        eprintln!("  - {fix}");
+    }
+}
+
+fn has_waypipe() -> bool {
+    Command::new("waypipe")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|s| s.success());
-    if !has_waypipe {
-        bail!("bu bilgisayarda waypipe yok (Fedora: sudo dnf install waypipe)");
-    }
-    let ssh = Ssh::new(args.target.clone())?;
+        .is_ok_and(|s| s.success())
+}
+
+pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
+    let ssh = Ssh::new(&args.target)?;
     let host = &args.target.host;
+    if args.list {
+        ssh.list()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.install {
+        ssh.install()?;
+    }
+    let local_waypipe = has_waypipe();
+    let mut mode = if args.ui_only {
+        Mode::Plain
+    } else if args.remote_nvgui.is_some() {
+        if !local_waypipe {
+            bail!("bu bilgisayarda waypipe yok (Fedora: sudo dnf install waypipe)");
+        }
+        Mode::Full
+    } else if local_waypipe {
+        Mode::Auto
+    } else {
+        Mode::Plain
+    };
     let mut connected_before = false;
     let mut delay = Duration::from_secs(1);
     loop {
-        match ssh.prepare(args.remote_nvgui.as_deref())? {
-            Prepared::Ready(nvgui) => {
-                if connected_before {
-                    eprintln!("nvgui: {host} ile yeniden bağlanıldı");
-                }
-                connected_before = true;
-                delay = Duration::from_secs(1);
+        let prepared = ssh.prepare(args, mode)?;
+        if !matches!(prepared, Prepared::Unreachable) {
+            if connected_before {
+                eprintln!("nvgui: {host} ile yeniden bağlanıldı");
+            }
+            delay = Duration::from_secs(1);
+        }
+        match prepared {
+            Prepared::Full(nvgui) => {
+                // Yeniden bağlanınca başka türden bir oturuma geçilmesin.
+                mode = Mode::Full;
                 let code = ssh.present(&nvgui)?;
                 // Bağlantı ayaktaysa pencere kapatılmış ya da oturum bitmiştir.
                 if code == Some(0) || ssh.is_alive() {
@@ -241,13 +539,27 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
                         ExitCode::FAILURE
                     });
                 }
-                eprintln!("nvgui: {host} bağlantısı koptu, yeniden bağlanılıyor (Ctrl+C bırakır)");
+            }
+            Prepared::Plain { socket, why } => {
+                if !connected_before && !args.ui_only {
+                    explain_plain(host, if local_waypipe { &why } else { "local" });
+                }
+                mode = Mode::Plain;
+                ssh.present_plain(&socket, args)?;
+                if ssh.is_alive() {
+                    return Ok(ExitCode::SUCCESS);
+                }
             }
             Prepared::Unreachable if !connected_before => bail!("{host} sunucusuna bağlanılamadı"),
-            Prepared::Unreachable => {}
+            Prepared::Unreachable => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(MAX_RETRY_DELAY);
+                continue;
+            }
         }
+        connected_before = true;
+        eprintln!("nvgui: {host} bağlantısı koptu, yeniden bağlanılıyor (Ctrl+C bırakır)");
         std::thread::sleep(delay);
-        delay = (delay * 2).min(MAX_RETRY_DELAY);
     }
 }
 
@@ -260,10 +572,13 @@ mod tests {
         let t = |host: &str, port, session: &str| Target {
             host: host.into(),
             port,
-            session: session.into(),
+            session: (!session.is_empty()).then(|| session.into()),
         };
         for (url, want) in [
             ("ssh://sunucu/dev", t("sunucu", None, "dev")),
+            ("sunucu/dev", t("sunucu", None, "dev")),
+            ("sunucu", t("sunucu", None, "")),
+            ("ssh://ali@sunucu:22", t("ali@sunucu", Some(22), "")),
             (
                 "ssh://ali@10.0.0.2:2222/is-1",
                 t("ali@10.0.0.2", Some(2222), "is-1"),
@@ -273,8 +588,10 @@ mod tests {
             assert_eq!(parse_target(url).unwrap(), want);
         }
         for bad in [
-            "sunucu/dev",
-            "ssh://sunucu",
+            "",
+            "-oProxyCommand=x",
+            "http://sunucu",
+            "sunucu/a/b",
             "ssh://sunucu/",
             "ssh:///dev",
             "ssh://-oProxyCommand=x/dev",

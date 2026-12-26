@@ -20,9 +20,16 @@ Seçenekler:
   --tty               --session ile: oturumu bu terminalde aç (nvim --remote-ui)
   --headless          --session ile: oturum sunucusunu ön planda çalıştır
   --start             --session ile: oturumu arka planda başlat, pencere açma
-  --connect <url>     Uzak oturum: ssh://[kullanıcı@]sunucu[:port]/oturum
+  --connect <sunucu> [oturum]
+                      Uzak oturum: [kullanıcı@]sunucu[:port][/oturum] ya da ssh
+                      takma adı; oturum verilmezse 0. Sunucuda yalnızca nvim varsa
+                      düz Neovim penceresi açılır.
+  --install           --connect ile: bu nvgui'yi sunucuya (~/opt/nvgui) kur, sonra bağlan
+  --dir <dizin>       --connect ile: yeni oturumun sunucudaki başlangıç dizini
   --remote-nvgui <y>  --connect ile: sunucudaki nvgui'nin yolu
-  --list-sessions     Çalışan oturumları listele
+  --ui-only           --connect ya da --server ile: yalnızca Neovim arayüzü,
+                      gömülü uygulama ve eklenti yok
+  --list-sessions     Çalışan oturumları listele (--connect ile: sunucudakileri)
   --help, -h          Bu yardım metnini göster
 ";
 
@@ -32,6 +39,7 @@ pub struct CliArgs {
     pub font_family: String,
     pub font_size: f32,
     pub lua_dir: Option<PathBuf>,
+    pub ui_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +67,12 @@ pub struct SessionArgs {
 pub struct ConnectArgs {
     pub target: Target,
     pub remote_nvgui: Option<String>,
+    pub dir: Option<String>,
+    pub install: bool,
+    pub ui_only: bool,
+    pub list: bool,
+    pub font_family: String,
+    pub font_size: f32,
 }
 
 #[derive(Debug)]
@@ -81,6 +95,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
     let mut mode = SessionMode::Window;
     let mut connect: Option<Target> = None;
     let mut remote_nvgui: Option<String> = None;
+    let mut dir: Option<String> = None;
+    let mut install = false;
+    let mut ui_only = false;
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -116,6 +133,18 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         }
         if let Some(val) = take_value(&arg, "--remote-nvgui", &mut args)? {
             remote_nvgui = Some(val);
+            continue;
+        }
+        if let Some(val) = take_value(&arg, "--dir", &mut args)? {
+            dir = Some(val);
+            continue;
+        }
+        if arg == "--install" {
+            install = true;
+            continue;
+        }
+        if arg == "--ui-only" {
+            ui_only = true;
             continue;
         }
         if let Some(val) = take_value(&arg, "--session", &mut args)? {
@@ -164,22 +193,52 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         files.push(arg);
     }
 
-    if let Some(target) = connect {
-        if session.is_some()
-            || mode != SessionMode::Window
-            || server.is_some()
-            || clean
-            || !files.is_empty()
-        {
-            anyhow::bail!("--connect yalnızca --remote-nvgui ile birlikte kullanılabilir");
+    if let Some(mut target) = connect {
+        let list = mode == SessionMode::List;
+        if !(list || mode == SessionMode::Window) || server.is_some() || clean {
+            anyhow::bail!(
+                "--connect; --server, --clean, --tty, --headless ve --start ile kullanılamaz"
+            );
         }
+        if ui_only && (install || remote_nvgui.is_some()) {
+            anyhow::bail!(
+                "--ui-only sunucudaki nvgui'yi kullanmaz; --install ve --remote-nvgui ile verilemez"
+            );
+        }
+        if install && (list || remote_nvgui.is_some()) {
+            anyhow::bail!("--install; --list-sessions ve --remote-nvgui ile kullanılamaz");
+        }
+        // Oturum adı adreste, ikinci sözcükte ya da --session ile verilebilir; yalnızca birinde.
+        let mut names = target
+            .session
+            .take()
+            .into_iter()
+            .chain(session)
+            .chain(files);
+        let name = names.next();
+        if names.next().is_some() {
+            anyhow::bail!("--connect tek bir oturum adı alır");
+        }
+        if let Some(name) = &name {
+            validate_session_name(name)?;
+        }
+        target.session = name;
         return Ok(ParseOutcome::Connect(ConnectArgs {
             target,
             remote_nvgui,
+            dir,
+            install,
+            ui_only,
+            list,
+            font_family,
+            font_size,
         }));
     }
-    if remote_nvgui.is_some() {
-        anyhow::bail!("--remote-nvgui için --connect gerekli");
+    if remote_nvgui.is_some() || install || dir.is_some() {
+        anyhow::bail!("--remote-nvgui, --install ve --dir için --connect gerekli");
+    }
+    if ui_only && server.is_none() {
+        anyhow::bail!("--ui-only için --connect ya da --server gerekli");
     }
 
     if session.is_some() || mode != SessionMode::Window {
@@ -229,6 +288,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         font_family,
         font_size,
         lua_dir: find_lua_dir(),
+        ui_only,
     }))
 }
 
@@ -304,4 +364,40 @@ pub fn find_lua_dir() -> Option<PathBuf> {
 
 fn has_nvgui_lua(dir: &Path) -> bool {
     dir.join("lua").join("nvgui").join("init.lua").is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> anyhow::Result<ParseOutcome> {
+        parse_args(line.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn connect_takes_one_session_name() {
+        for (line, want) in [
+            ("--connect sunucu", None),
+            ("--connect sunucu api", Some("api")),
+            ("--connect sunucu/api --install", Some("api")),
+            ("--connect sunucu --session api --ui-only", Some("api")),
+        ] {
+            let Ok(ParseOutcome::Connect(args)) = parse(line) else {
+                panic!("{line}");
+            };
+            assert_eq!(args.target.session.as_deref(), want, "{line}");
+        }
+        for bad in [
+            "--connect sunucu a b",
+            "--connect sunucu/a b",
+            "--connect sunucu $(id)",
+            "--connect sunucu --tty",
+            "--connect sunucu --ui-only --install",
+            "--install",
+            "--ui-only",
+            "--dir x",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 }

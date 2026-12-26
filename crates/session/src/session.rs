@@ -75,6 +75,9 @@ pub struct SessionConfig {
     pub runtime_dir: Option<PathBuf>,
     /// `lua/nvgui/init.lua` içeren üst dizin (`runtimepath`'e eklenir).
     pub lua_dir: Option<PathBuf>,
+    /// Neovim başka bir makinede: yalnızca arayüz çizilir. Eklenti yüklenmez ve oradan gelen
+    /// istekler yok sayılır; yoksa uzak taraf bu makinede program başlatabilirdi.
+    pub ui_only: bool,
     pub output_size: Size,
     pub output_scale: f64,
     pub font_family: String,
@@ -92,6 +95,7 @@ impl SessionConfig {
             endpoint,
             runtime_dir: None,
             lua_dir: None,
+            ui_only: false,
             output_size,
             output_scale: 1.0,
             font_family: "monospace".to_owned(),
@@ -149,6 +153,7 @@ pub struct Session {
     runtime_dir: PathBuf,
     owns_runtime_dir: bool,
     lua_dir: Option<PathBuf>,
+    ui_only: bool,
     output_size: Size,
     output_scale: f64,
     font_family: String,
@@ -271,6 +276,7 @@ impl Session {
             runtime_dir,
             owns_runtime_dir,
             lua_dir: config.lua_dir,
+            ui_only: config.ui_only,
             output_size: config.output_size,
             output_scale: sanitize_scale(config.output_scale),
             font_family: config.font_family,
@@ -563,6 +569,9 @@ impl Session {
     fn handle_nvim_event(&mut self, event: NvimEvent) {
         match event {
             NvimEvent::Reply(id, res) => self.handle_rpc_reply(id, res),
+            NvimEvent::Lua(_) if self.ui_only => {
+                tracing::warn!("uzak Neovim'den gelen eklenti isteği yok sayıldı");
+            }
             NvimEvent::Lua(lua_ev) => self.handle_lua_event(lua_ev),
             NvimEvent::Redraw(ops) => self.handle_redraw(ops),
             NvimEvent::Closed => {
@@ -590,7 +599,11 @@ impl Session {
                     if let Some(chan) = chan {
                         self.nvim_chan = Some(chan);
                         tracing::debug!(chan, "neovim kanal kimliği alındı");
-                        self.send_attach_lua(chan);
+                        if self.ui_only {
+                            self.send_ui_attach();
+                        } else {
+                            self.send_attach_lua(chan);
+                        }
                     } else {
                         tracing::error!(value = ?val, "nvim_get_api_info beklenmedik yanıt döndü");
                         self.send_ui_attach();

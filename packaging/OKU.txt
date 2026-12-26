@@ -26,7 +26,9 @@ PDF:  :Nvgui pdf <dosya>   (tuşlar için g?)
 
 Müzik ve video (sudo dnf install mpv):  :Nvgui music <klasör>    :Nvgui video <dosya>
 
-Uzak oturum (iki tarafta waypipe, sunucuda bu klasör ~/opt/nvgui altında):
-  bin/nvgui --connect ssh://sunucu/is
+Uzak oturum (sunucuda nvim yeter; ssh takma adı olur):
+  bin/nvgui --connect sunucu             oturum 0; ad için: --connect sunucu is
+  bin/nvgui --connect sunucu --install   nvgui'yi sunucuya da kurar; iki tarafta waypipe
+                                         varsa uygulama, resim ve PDF de çalışır
 
 Sorun olursa günlük:   NVGUI_LOG=debug bin/nvgui dosya 2> nvgui.log

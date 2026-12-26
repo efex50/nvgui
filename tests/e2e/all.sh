@@ -22,6 +22,7 @@ workspace.sh
 session.sh
 tty.sh
 remote.sh
+connect.sh
 dmabuf.sh
 image.sh
 media.sh

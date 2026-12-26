@@ -66,9 +66,10 @@ En riskli parça önce, Neovim olmadan.
 | Paket | Dosyalar |
 |---|---|
 | SSH, waypipe başlatma, hata bildirimi | `apps/nvgui/src/connect.rs` |
-| Kopma, donma ve gecikme testleri | `tests/e2e/{remote.sh,cut_proxy.py,latency.py}` |
+| Yalnızca nvim olan sunucu (düz yol), `--install` | `apps/nvgui/src/connect.rs`, `tests/e2e/connect.sh` |
+| Kopma, donma ve gecikme testleri | `tests/e2e/{remote.sh,sshd.sh,cut_proxy.py,latency.py}` |
 
-**Kabul:** `nvgui --connect ssh://efeserver/dev` çalışır. SSH tuş basılıyken kesilip bağlanınca tuş takılı kalmaz, süreçler değişmez, ilk kare tamdır.
+**Kabul:** `nvgui --connect efeserver dev` çalışır. SSH tuş basılıyken kesilip bağlanınca tuş takılı kalmaz, süreçler değişmez, ilk kare tamdır.
 
 ## Sonrası
 
