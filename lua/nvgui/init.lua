@@ -5,6 +5,7 @@ local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
 local mpv = require("nvgui.mpv")
 local open = require("nvgui.open")
+local pdf = require("nvgui.pdf")
 local sync = require("nvgui.sync")
 local wayland = require("nvgui.wayland")
 
@@ -39,6 +40,13 @@ local config = {
   image = {
     auto_open = true,
     telescope = true,
+  },
+  pdf = {
+    cmd = "nvgui-pdf",
+    auto_open = true,
+    telescope = true,
+    remember = true,
+    reload = true,
   },
   mpv = {
     cmd = "mpv",
@@ -145,6 +153,30 @@ function M.setup(opts)
     end
     image.setup(config.image)
   end
+  if opts.pdf ~= nil then
+    if type(opts.pdf) ~= "table" then
+      error("nvgui: pdf ayarları tablo olmalı", 2)
+    end
+    if opts.pdf.cmd ~= nil then
+      if type(opts.pdf.cmd) ~= "string" or opts.pdf.cmd == "" then
+        error("nvgui: pdf.cmd boş olmayan bir dize olmalı", 2)
+      end
+      config.pdf.cmd = opts.pdf.cmd
+    end
+    if opts.pdf.auto_open ~= nil then
+      config.pdf.auto_open = opts.pdf.auto_open == true
+    end
+    if opts.pdf.telescope ~= nil then
+      config.pdf.telescope = opts.pdf.telescope == true
+    end
+    if opts.pdf.remember ~= nil then
+      config.pdf.remember = opts.pdf.remember == true
+    end
+    if opts.pdf.reload ~= nil then
+      config.pdf.reload = opts.pdf.reload == true
+    end
+    pdf.setup(config.pdf)
+  end
   if opts.mpv ~= nil then
     if type(opts.mpv) ~= "table" then
       error("nvgui: mpv ayarları tablo olmalı", 2)
@@ -200,6 +232,7 @@ function M._attach(chan, caps)
   wire()
   local response = sync._attach(chan, caps)
   vim.schedule(image._on_attach)
+  vim.schedule(pdf._on_attach)
   return response
 end
 

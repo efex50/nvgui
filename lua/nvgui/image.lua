@@ -159,6 +159,7 @@ local function restore_winbar(session)
     return
   end
   session.winbar_active = false
+  session.last_winbar = nil
   if session.win and vim.api.nvim_win_is_valid(session.win) then
     pcall(function()
       vim.wo[session.win][0].winbar = session.orig_winbar or ""
@@ -213,18 +214,31 @@ local function send_open(session, abs_path)
   })
 end
 
+local function has_canvas_keymap(buf, opts)
+  local has_map = opts and opts.keymaps
+  if has_map == nil then
+    local map = vim.api.nvim_buf_call(buf, function()
+      return vim.fn.maparg("=", "n", false, true)
+    end)
+    has_map = map.buffer == 1
+  end
+  return has_map == true
+end
+
+local function protect_raw_buf(buf)
+  vim.bo[buf].buftype = "nofile"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].readonly = true
+  vim.bo[buf].modified = false
+  vim.bo[buf].buflisted = false
+end
+
 -- `0` ve `=` canvas'ın kendi sığdırma tuşlarıdır; burada yalnızca `1` (%100) eklenir.
 -- Ölçeğin tek sahibi canvas viewport'udur, bu yüzden üreticiye ayrıca mesaj gitmez.
 local function install_image_keymaps(session, opts)
   local buf = session.canvas.buf
-  local has_canvas_map = opts and opts.keymaps
-  if has_canvas_map == nil then
-    local map = vim.api.nvim_buf_call(buf, function()
-      return vim.fn.maparg("=", "n", false, true)
-    end)
-    has_canvas_map = map.buffer == 1
-  end
-  if not has_canvas_map then
+  if not has_canvas_keymap(buf, opts) then
     return
   end
   vim.keymap.set("n", "1", function()
@@ -350,12 +364,7 @@ local function auto_open(buf)
   end
 
   -- Ham dosya buffer'ını koru: `:w` / `:w!` diskteki resmi asla ezmesin.
-  vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].modifiable = false
-  vim.bo[buf].readonly = true
-  vim.bo[buf].modified = false
-  vim.bo[buf].buflisted = false
+  protect_raw_buf(buf)
 
   if M.attach(win, abs_path) then
     vim.schedule(function()
@@ -597,6 +606,20 @@ function M.open(path, opts)
   end
   return M.attach(vim.api.nvim_get_current_win(), abs_path, opts)
 end
+
+M._helpers = {
+  is_finite = is_finite,
+  normalize_path = normalize_path,
+  ext_of = ext_of,
+  sanitize_text = sanitize_text,
+  escape_winbar = escape_winbar,
+  bin_exists = bin_exists,
+  is_showing_canvas = is_showing_canvas,
+  restore_winbar = restore_winbar,
+  send_msg = send_msg,
+  has_canvas_keymap = has_canvas_keymap,
+  protect_raw_buf = protect_raw_buf,
+}
 
 setup_auto_open()
 

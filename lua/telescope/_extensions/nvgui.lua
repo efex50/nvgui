@@ -1,4 +1,4 @@
--- Telescope uzantısı: resimlerde nvgui canvas, diğer dosyalarda kullanıcının özgün önizleyicisi.
+-- Telescope uzantısı: resim ve PDF'lerde nvgui canvas, diğer dosyalarda özgün önizleyici.
 local ok_tel, telescope = pcall(require, "telescope")
 if not ok_tel then
   return {}
@@ -6,12 +6,17 @@ end
 
 local nvgui = require("nvgui")
 local image = require("nvgui.image")
+local pdf = require("nvgui.pdf")
 local sync = require("nvgui.sync")
 
 local wrapped_set = setmetatable({}, { __mode = "k" })
 
-local function preview_enabled(ext_config)
-  if type(ext_config) == "table" and ext_config.enabled == false then
+local function ext_enabled(ext_config)
+  return not (type(ext_config) == "table" and ext_config.enabled == false)
+end
+
+local function image_enabled(ext_config)
+  if not ext_enabled(ext_config) then
     return false
   end
   local cfg = nvgui.get_config()
@@ -21,11 +26,22 @@ local function preview_enabled(ext_config)
   return image.available()
 end
 
-local function is_previewable_image(filepath)
+local function pdf_enabled(ext_config)
+  if not ext_enabled(ext_config) then
+    return false
+  end
+  local cfg = nvgui.get_config()
+  if type(cfg.pdf) == "table" and cfg.pdf.telescope == false then
+    return false
+  end
+  return pdf.available()
+end
+
+local function is_previewable(mod, filepath)
   if type(filepath) ~= "string" or filepath == "" then
     return false
   end
-  if not image.supported(filepath) then
+  if not mod.supported(filepath) then
     return false
   end
   local abs_path = vim.fn.fnamemodify(filepath, ":p")
@@ -42,6 +58,14 @@ local function wrap_maker(orig_maker, ext_config)
 
   local active_handles = {}
 
+  local function close_entry(entry)
+    if entry and entry.handle then
+      pcall(function()
+        entry.handle:close()
+      end)
+    end
+  end
+
   local function ensure_close_hook(winid)
     local ok, group = pcall(vim.api.nvim_create_augroup, "nvgui_telescope_win_" .. winid, { clear = true })
     if not ok then
@@ -51,17 +75,30 @@ local function wrap_maker(orig_maker, ext_config)
       group = group,
       callback = function(ev)
         if tonumber(ev.match) == winid then
-          local handle = active_handles[winid]
+          local entry = active_handles[winid]
           active_handles[winid] = nil
-          if handle then
-            pcall(function()
-              handle:close()
-            end)
-          end
+          close_entry(entry)
           pcall(vim.api.nvim_del_augroup_by_id, group)
         end
       end,
     })
+  end
+
+  local function attach_kind(winid, kind, mod, abs_path, attach_opts)
+    local prev = active_handles[winid]
+    if prev and prev.kind ~= kind then
+      active_handles[winid] = nil
+      close_entry(prev)
+    end
+    local handle = mod.attach(winid, abs_path, attach_opts)
+    if handle then
+      if not prev then
+        ensure_close_hook(winid)
+      end
+      active_handles[winid] = { kind = kind, handle = handle }
+      return true
+    end
+    return false
   end
 
   local function wrapper(filepath, bufnr, opts)
@@ -72,23 +109,24 @@ local function wrap_maker(orig_maker, ext_config)
     end
     local valid_win = type(winid) == "number" and winid > 0 and vim.api.nvim_win_is_valid(winid)
 
-    if preview_enabled(ext_config) and valid_win then
-      local ok_img, abs_path = is_previewable_image(filepath)
-      if ok_img then
-        local handle = image.attach(winid, abs_path)
-        if handle then
-          if not active_handles[winid] then
-            ensure_close_hook(winid)
-          end
-          active_handles[winid] = handle
+    if valid_win then
+      if image_enabled(ext_config) then
+        local ok_img, abs_path = is_previewable(image, filepath)
+        if ok_img and attach_kind(winid, "image", image, abs_path) then
+          return
+        end
+      end
+      if pdf_enabled(ext_config) then
+        local ok_pdf, abs_path = is_previewable(pdf, filepath)
+        if ok_pdf and attach_kind(winid, "pdf", pdf, abs_path, { preview = true }) then
           return
         end
       end
     end
 
-    -- Resim dışındaki dosyaya geçince açık canvas'ı gizle (picker kapanana kadar süreç yeniden kullanılır).
+    -- Resim ve PDF dışındaki dosyaya geçince açık canvas'ı gizle (picker kapanana kadar süreç yeniden kullanılır).
     if valid_win and active_handles[winid] then
-      if not vim.api.nvim_buf_is_valid(active_handles[winid].buf) then
+      if not vim.api.nvim_buf_is_valid(active_handles[winid].handle.buf) then
         active_handles[winid] = nil
       elseif type(bufnr) == "number" and vim.api.nvim_buf_is_valid(bufnr) then
         if vim.api.nvim_win_get_buf(winid) ~= bufnr then

@@ -668,6 +668,9 @@ test("open: türü uzantıdan ve içerikten seçer", function()
   recorded = {}
   vim.cmd("Show " .. dir .. "/uzantisiz")
   assert_eq(filter_events("create_canvas")[1].payload.argv[1]:match("[^/]+$"), "nvgui-image")
+  recorded = {}
+  vim.cmd("Show " .. dir .. "/belge")
+  assert_eq(filter_events("create_canvas")[1].payload.argv[1]:match("[^/]+$"), "nvgui-pdf")
   ui_notices = {}
   vim.cmd("Show " .. dir .. "/yok.png")
   assert_true(ui_notices[1].msg:find("dosya yok") ~= nil)
@@ -736,7 +739,7 @@ test("commands: open, run, canvas, triangle, typst, list, close ve tamamlama", f
 
   -- tamamlama
   local sub_all = commands.complete("", "Nvgui ", 6)
-  assert_eq(#sub_all, 10)
+  assert_eq(#sub_all, 11)
   local sub_tr = commands.complete("tr", "Nvgui tr", 8)
   assert_eq(#sub_tr, 1)
   assert_eq(sub_tr[1], "triangle")
