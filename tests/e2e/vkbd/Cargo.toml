@@ -1,0 +1,17 @@
+[package]
+name = "vkbd"
+description = "E2E testler icin gercek XKB keymap kullanan sanal klavye ve fare araci"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rustix.workspace = true
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+xkbcommon = "0.8"

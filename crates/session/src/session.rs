@@ -139,6 +139,7 @@ struct WaylandMeta {
 
 pub struct Session {
     nvim: Option<NvimClient>,
+    is_remote_server: bool,
     wayland: Option<WaylandHandle>,
     canvas_server: Option<CanvasServer>,
     renderer: WgpuRenderer,
@@ -238,6 +239,7 @@ impl Session {
                 return Err(err).context("gömülü wayland compositor başlatılamadı");
             }
         };
+        let is_remote_server = matches!(config.endpoint, Endpoint::Socket(_));
         let nvim = match NvimClient::connect(config.endpoint, Arc::clone(&config.waker)) {
             Ok(client) => client,
             Err(err) => {
@@ -252,6 +254,7 @@ impl Session {
 
         let mut session = Self {
             nvim: Some(nvim),
+            is_remote_server,
             wayland: Some(wayland),
             canvas_server: Some(canvas_server),
             renderer,
@@ -307,6 +310,18 @@ impl Session {
 
     pub fn set_frame_interval(&mut self, interval: Duration) {
         self.frame_interval = interval.clamp(Duration::from_millis(4), Duration::from_millis(100));
+    }
+
+    pub fn set_keymap(&mut self, keymap: String) {
+        if let Some(wl) = &self.wayland {
+            wl.send(WaylandCmd::Keymap(keymap));
+        }
+    }
+
+    pub fn set_layout_group(&mut self, group: u32) {
+        if let Some(wl) = &self.wayland {
+            wl.send(WaylandCmd::LayoutGroup(group));
+        }
     }
 
     pub fn should_exit(&self) -> bool {
@@ -372,6 +387,18 @@ impl Session {
                 "nvim_exec_lua",
                 vec![Value::from(code), Value::Array(vec![])],
             );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kill_compositor_for_test(&mut self) {
+        if let Some(wl) = &self.wayland {
+            wl.send(WaylandCmd::Shutdown);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while wl.is_alive() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!wl.is_alive());
         }
     }
 
@@ -851,6 +878,14 @@ impl Session {
                 last_sent_visible: None,
             },
         );
+        if !self.wayland.as_ref().is_some_and(WaylandHandle::is_alive) {
+            // Komut ölü thread'e gider ve yanıt gelmez; surface "Initializing"de asılı kalmasın.
+            self.handle_wayland_event(WaylandEvent::Failed(
+                sref,
+                "gömülü compositor çalışmıyor; nvgui'yi yeniden başlatın".to_owned(),
+            ));
+            return;
+        }
         tracing::info!(?buf, ?sref, ?spawn_size, "wayland surface başlatıldı");
     }
 
@@ -1596,6 +1631,27 @@ impl Session {
             let routes = self.router.set_mode(InputMode::Neovim);
             self.apply_routes(routes);
         }
+        if self.is_remote_server {
+            if let Some(nvim) = &self.nvim
+                && !nvim.is_closed()
+            {
+                if let Some(chan) = self.nvim_chan {
+                    let _ = nvim.notify(
+                        "nvim_exec_lua",
+                        vec![
+                            Value::from(
+                                "local ok, m = pcall(require, 'nvgui'); if ok then m._detach(...) end",
+                            ),
+                            Value::Array(vec![Value::from(chan)]),
+                        ],
+                    );
+                }
+                let _ = nvim.notify("nvim_ui_detach", Vec::new());
+            }
+            self.ui_attached = false;
+            self.should_exit = true;
+            return;
+        }
         let Some(nvim) = &self.nvim else {
             self.should_exit = true;
             return;
@@ -1849,8 +1905,10 @@ impl Session {
         };
     }
 
-    fn has_visible_wayland(&self) -> bool {
-        self.wayland_meta.values().any(|m| m.visible && m.mapped)
+    fn has_visible_wayland_callbacks(&self) -> bool {
+        self.wayland
+            .as_ref()
+            .is_some_and(WaylandHandle::has_pending_callbacks)
     }
 
     fn window_pixel_size(&self, win: WinId) -> Option<Size> {
@@ -1988,7 +2046,7 @@ impl Engine for Session {
             SessionEvent::Wayland(ev) => self.handle_wayland_event(ev),
             SessionEvent::Platform(ev) => self.handle_platform_event(ev),
             SessionEvent::Presented => {
-                if self.has_visible_wayland()
+                if self.has_visible_wayland_callbacks()
                     && let Some(wl) = &self.wayland
                 {
                     wl.send(WaylandCmd::FrameTick);
@@ -1998,7 +2056,7 @@ impl Engine for Session {
             SessionEvent::Timer => {
                 let now = Instant::now();
                 self.poll_processes(now);
-                if self.has_visible_wayland()
+                if self.has_visible_wayland_callbacks()
                     && now >= self.last_frame_tick + self.frame_interval
                     && let Some(wl) = &self.wayland
                 {
@@ -2031,7 +2089,7 @@ impl Engine for Session {
         if let Some(d) = self.init_poll_at {
             push(d);
         }
-        if self.has_visible_wayland() {
+        if self.has_visible_wayland_callbacks() {
             push(self.last_frame_tick + self.frame_interval);
         }
         earliest

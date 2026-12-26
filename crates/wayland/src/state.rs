@@ -230,12 +230,14 @@ pub(crate) struct State {
     pub(crate) runtime_dir: PathBuf,
     output_size: Size,
     pub(crate) events: Arc<EventQueue>,
+    pending_callbacks_flag: Arc<std::sync::atomic::AtomicBool>,
     start_time: Instant,
     pub(crate) surfaces: HashMap<SurfaceRef, SurfaceRecord>,
     pub(crate) pending_listener_removals: Vec<RegistrationToken>,
 
     pressed_buttons: HashSet<u32>,
     pointer_lock: Option<PointerLock>,
+    host_layout_group: u32,
 }
 
 impl State {
@@ -245,6 +247,7 @@ impl State {
         output_size: Size,
         keymap: Option<String>,
         events: Arc<EventQueue>,
+        pending_callbacks_flag: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, WaylandError> {
         let compositor_state = CompositorState::new::<Self>(dh);
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
@@ -304,11 +307,13 @@ impl State {
             runtime_dir,
             output_size,
             events,
+            pending_callbacks_flag,
             start_time: Instant::now(),
             surfaces: HashMap::new(),
             pending_listener_removals: Vec::new(),
             pressed_buttons: HashSet::new(),
             pointer_lock: None,
+            host_layout_group: 0,
         };
 
         if let Some(keymap_str) = keymap {
@@ -404,6 +409,20 @@ impl State {
     pub(crate) fn set_visible(&mut self, sref: SurfaceRef, visible: bool) {
         if let Some(record) = self.surfaces.get_mut(&sref) {
             record.visible = visible;
+        }
+        self.refresh_pending_callbacks(visible);
+    }
+
+    fn refresh_pending_callbacks(&self, wake_on_rise: bool) {
+        let has_any = self
+            .surfaces
+            .values()
+            .any(|r| r.visible && r.pending_callbacks.iter().any(|cb| cb.is_alive()));
+        let prev = self
+            .pending_callbacks_flag
+            .swap(has_any, std::sync::atomic::Ordering::AcqRel);
+        if wake_on_rise && has_any && !prev {
+            self.events.wake();
         }
     }
 
@@ -573,7 +592,36 @@ impl State {
         let keyboard = self.keyboard.clone();
         if let Err(err) = keyboard.set_keymap_from_string(self, keymap) {
             tracing::warn!(error = ?err, "geçersiz keymap yoksayıldı");
+            return;
         }
+        let group = self.host_layout_group;
+        self.apply_layout_group(group);
+    }
+
+    pub(crate) fn set_layout_group(&mut self, group: u32) {
+        self.host_layout_group = group;
+        self.apply_layout_group(group);
+    }
+
+    fn apply_layout_group(&mut self, group: u32) {
+        let keyboard = self.keyboard.clone();
+        let mut clamped_out = group;
+        keyboard.with_xkb_state(self, |mut ctx| {
+            let num_layouts = ctx
+                .xkb()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .layouts()
+                .count() as u32;
+            if num_layouts == 0 {
+                clamped_out = 0;
+                return;
+            }
+            let target = if group < num_layouts { group } else { 0 };
+            clamped_out = target;
+            ctx.set_layout(smithay::input::keyboard::Layout(target));
+        });
+        self.host_layout_group = clamped_out;
     }
 
     pub(crate) fn frame_tick(&mut self) {
@@ -588,6 +636,7 @@ impl State {
                 }
             }
         }
+        self.refresh_pending_callbacks(false);
     }
 
     pub(crate) fn close_surface(&mut self, sref: SurfaceRef) {
@@ -637,6 +686,7 @@ impl State {
             }
         }
 
+        let had_exited = !exited.is_empty();
         for (sref, code) in exited {
             if let Some(mut record) = self.surfaces.remove(&sref) {
                 record.cleanup_socket(&mut self.pending_listener_removals);
@@ -646,6 +696,10 @@ impl State {
                 surface: sref,
                 code,
             });
+        }
+
+        if had_exited {
+            self.refresh_pending_callbacks(false);
         }
 
         if any_alive {
@@ -828,6 +882,7 @@ impl State {
             && let Some(record) = self.surfaces.get_mut(&sref)
         {
             record.pending_callbacks.extend(callbacks);
+            self.refresh_pending_callbacks(true);
         }
 
         match buf_assignment {

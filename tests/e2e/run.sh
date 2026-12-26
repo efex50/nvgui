@@ -1,28 +1,124 @@
 #!/bin/sh
-# Gerçek pencere testi: ekransız Sway içinde bir senaryo çalıştırır.
-# Kullanım (konteynerde): tests/e2e/run.sh <senaryo.sh> ; çıktılar $OUT altında.
+# Gerçek pencere testi: ekransız Sway + kalıcı vkbd içinde tek senaryo çalıştırır.
+# Kullanım (konteynerde): tests/e2e/run.sh <senaryo.sh>
 set -eu
-export OUT="${OUT:-/tmp/e2e}"; mkdir -p "$OUT"
-export XDG_RUNTIME_DIR="$(mktemp -d)"; chmod 700 "$XDG_RUNTIME_DIR"
+
+SCENARIO="$1"
+SCENARIO_NAME="$(basename "$SCENARIO" .sh)"
+E2E_DIR="$(cd "$(dirname "$0")" && pwd)"
+export E2E_DIR
+export B="${B:-/target/debug}"
+export OUT="${OUT:-/tmp/e2e/$SCENARIO_NAME}"
+mkdir -p "$OUT"
+rm -f "$OUT"/*.ppm "$OUT"/*.log "$OUT"/*.txt "$OUT"/*.typ "$OUT"/*.pdf "$OUT"/vkbd.ready 2>/dev/null || true
+
+export XDG_RUNTIME_DIR="$(mktemp -d)"
+chmod 700 "$XDG_RUNTIME_DIR"
+export HOME="${E2E_HOME:-$(mktemp -d)}"
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
-export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 HOME="${E2E_HOME:-$(mktemp -d)}"
+export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
+export NVGUI_LUA_DIR="${NVGUI_LUA_DIR:-/work}"
+export PATH="$B:$PATH"
+
+VKBD_BIN="${VKBD_BIN:-$B/vkbd}"
+if [ ! -x "$VKBD_BIN" ]; then
+  echo "HATA: vkbd binary bulunamadı: $VKBD_BIN" >&2
+  exit 1
+fi
+
+sway_pid=""
+vkbd_pid=""
+EXTRA_PIDS=""
+cleanup() {
+  for p in $EXTRA_PIDS; do
+    kill "$p" 2>/dev/null || true
+  done
+  if [ -n "$vkbd_pid" ]; then
+    kill "$vkbd_pid" 2>/dev/null || true
+    wait "$vkbd_pid" 2>/dev/null || true
+  fi
+  exec 3>&- 2>/dev/null || true
+  if [ -n "$sway_pid" ]; then
+    kill "$sway_pid" 2>/dev/null || true
+    wait "$sway_pid" 2>/dev/null || true
+  fi
+  rm -rf "$XDG_RUNTIME_DIR"
+  if [ -z "${E2E_HOME:-}" ]; then
+    rm -rf "$HOME"
+  fi
+}
+trap cleanup EXIT
+
 cat > "$XDG_RUNTIME_DIR/sway.conf" <<C
 output HEADLESS-1 resolution 1280x800
 input * xkb_layout ${E2E_LAYOUT:-tr}
 default_border none
 seat * hide_cursor 0
 C
+
 sway -c "$XDG_RUNTIME_DIR/sway.conf" >"$OUT/sway.log" 2>&1 &
 sway_pid=$!
-trap 'kill $sway_pid 2>/dev/null || true; wait $sway_pid 2>/dev/null || true' EXIT
-i=0; while ! ls "$XDG_RUNTIME_DIR"/wayland-? >/dev/null 2>&1; do
-  i=$((i+1)); [ $i -lt 100 ] || { echo "sway açılmadı"; tail -20 "$OUT/sway.log"; exit 1; }; sleep 0.05
+
+i=0
+while ! ls "$XDG_RUNTIME_DIR"/wayland-? >/dev/null 2>&1; do
+  i=$((i + 1))
+  [ "$i" -lt 100 ] || { echo "sway açılmadı"; tail -20 "$OUT/sway.log"; exit 1; }
+  sleep 0.05
 done
 export WAYLAND_DISPLAY="$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-? | head -1)")"
 export SWAYSOCK="$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock | head -1)"
-# Kalıcı sanal klavye: yoksa her wtype klavyeyi takıp çıkarır ve ilk tuşu kaybolur.
-wtype -s 300000 -k Shift_L 2>/dev/null & kbd_pid=$!
-trap 'kill $kbd_pid $sway_pid 2>/dev/null || true; wait $sway_pid 2>/dev/null || true' EXIT
-sleep 0.3
+
+mkfifo "$XDG_RUNTIME_DIR/vkbd.fifo"
+exec 3<>"$XDG_RUNTIME_DIR/vkbd.fifo"
+"$VKBD_BIN" --layout "${E2E_VKBD_LAYOUT:-tr}" --width 1280 --height 800 <&3 >"$OUT/vkbd.ready" 2>"$OUT/vkbd.log" &
+vkbd_pid=$!
+
+i=0
+while ! swaymsg -t get_inputs 2>/dev/null | grep -q 'keyboard'; do
+  kill -0 "$vkbd_pid" 2>/dev/null || { echo "vkbd çöktü"; cat "$OUT/vkbd.log"; exit 1; }
+  i=$((i + 1))
+  [ "$i" -lt 100 ] || { echo "vkbd input görünmedi"; cat "$OUT/vkbd.log"; exit 1; }
+  sleep 0.05
+done
+# Sway sanal klavyeyi seat'e bağlaması için kısa senkronizasyon.
+sleep 0.1
+
+track_pid() { EXTRA_PIDS="$EXTRA_PIDS $1"; }
+vkbd() { printf '%s\n' "$*" >&3; }
 shot() { grim -t ppm "$OUT/$1.ppm"; }
-. "$1"
+wait_for() {
+  _secs="$1"; shift
+  _end=$(($(date +%s%3N) + _secs * 1000))
+  while ! "$@"; do
+    if [ "$(date +%s%3N)" -ge "$_end" ]; then
+      echo "ZAMAN AŞIMI (${_secs}s): $*" >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+}
+wait_for_nvgui_win() {
+  wait_for 10 sh -c "swaymsg -t get_tree 2>/dev/null | grep -q '\"app_id\"' || swaymsg -t get_tree 2>/dev/null | grep -q '\"title\": \"nvgui'"
+}
+wait_for_sock() {
+  wait_for "${2:-10}" test -S "$1"
+}
+nvim_lua() {
+  python3 "$E2E_DIR/nvim_rpc.py" "$1" lua "$2"
+}
+nvim_cmd() {
+  python3 "$E2E_DIR/nvim_rpc.py" "$1" cmd "$2"
+}
+nvim_wait_attached() {
+  wait_for 10 python3 "$E2E_DIR/nvim_rpc.py" "$1" wait_attached
+}
+assert_eq() {
+  if [ "$1" != "$2" ]; then
+    echo "BAŞARISIZ: beklenen='$2' gelen='$1' (${3:-})" >&2
+    exit 1
+  fi
+}
+
+echo "=== E2E: $SCENARIO_NAME ==="
+. "$SCENARIO"
+echo "=== GEÇTİ: $SCENARIO_NAME ==="

@@ -36,6 +36,10 @@ impl InputTranslator {
         self.alt_gr_down = false;
     }
 
+    pub fn is_altgr_down(&self) -> bool {
+        self.alt_gr_down
+    }
+
     pub fn translate_key(&mut self, event: &WinitKeyEvent) -> KeyEvent {
         let pressed = event.state == ElementState::Pressed;
         if matches!(event.logical_key, Key::Named(NamedKey::AltGraph)) {

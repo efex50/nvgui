@@ -1,14 +1,16 @@
 //! cosmic-text şekillendirme (hücre başına, ligature kapalı), swash raster ve atlas yerleşimi.
 
 use std::collections::HashMap;
+use std::process::Command;
 
 use cosmic_text::{
     Attrs, Buffer, CacheKey, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping, Style,
-    SwashCache, SwashContent, Weight, Wrap,
+    SwashCache, SwashContent, Weight, Wrap, fontdb,
 };
 use nvgui_core::geometry::Size;
 
 use crate::atlas::{AtlasKind, GlyphAtlas, GlyphBitmap};
+use crate::colr;
 use crate::device::Options;
 use crate::quad::GlyphInstance;
 
@@ -37,19 +39,31 @@ pub(crate) struct TextEngine {
     swash: SwashCache,
     scratch: Buffer,
     options: Options,
+    default_mono: Option<String>,
+    resolved_family: String,
     features: FontFeatures,
     metrics: CellMetrics,
     font_version: u64,
     shape_cache: HashMap<ShapeKey, Vec<ShapedGlyph>>,
+    colrv1_fonts: HashMap<fontdb::ID, bool>,
 }
 
 impl TextEngine {
     pub(crate) fn new(opts: Options) -> Self {
         let mut font_system = FontSystem::new();
+        let default_mono = resolve_default_monospace(font_system.db());
+        if let Some(mono) = &default_mono {
+            font_system.db_mut().set_monospace_family(mono.clone());
+        }
         let swash = SwashCache::new();
         let sanitized = sanitize_options(opts);
+        let resolved_family = resolve_font_family(
+            font_system.db(),
+            &sanitized.font_family,
+            default_mono.as_deref(),
+        );
         let features = no_ligature_features();
-        let metrics = measure_cell(&mut font_system, &sanitized, &features);
+        let metrics = measure_cell(&mut font_system, &sanitized, &resolved_family, &features);
         let mut scratch = Buffer::new(
             &mut font_system,
             Metrics::new(sanitized.font_px, metrics.cell.height as f32),
@@ -62,10 +76,13 @@ impl TextEngine {
             swash,
             scratch,
             options: sanitized,
+            default_mono,
+            resolved_family,
             features,
             metrics,
             font_version: 1,
             shape_cache: HashMap::new(),
+            colrv1_fonts: HashMap::new(),
         }
     }
 
@@ -75,7 +92,17 @@ impl TextEngine {
             return false;
         }
         self.options = sanitized;
-        self.metrics = measure_cell(&mut self.font_system, &self.options, &self.features);
+        self.resolved_family = resolve_font_family(
+            self.font_system.db(),
+            &self.options.font_family,
+            self.default_mono.as_deref(),
+        );
+        self.metrics = measure_cell(
+            &mut self.font_system,
+            &self.options,
+            &self.resolved_family,
+            &self.features,
+        );
         self.scratch.set_metrics(Metrics::new(
             self.options.font_px,
             self.metrics.cell.height as f32,
@@ -179,7 +206,7 @@ impl TextEngine {
             return cached.clone();
         }
 
-        let family = family_from_name(&self.options.font_family);
+        let family = family_from_name(&self.resolved_family);
         let attrs = Attrs::new()
             .family(family)
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
@@ -220,6 +247,29 @@ impl TextEngine {
     ) -> Option<GlyphBitmap> {
         if let Some(hit) = atlas.lookup(&cache_key) {
             return Some(hit);
+        }
+
+        let is_colrv1_font = *self
+            .colrv1_fonts
+            .entry(cache_key.font_id)
+            .or_insert_with(|| colr::font_has_colrv1(&self.font_system, cache_key.font_id));
+
+        if is_colrv1_font
+            && let Some(rast) = colr::rasterize_colrv1_glyph(&mut self.font_system, cache_key)
+        {
+            return atlas.insert(
+                device,
+                queue,
+                tex_bgl,
+                glyph_sampler,
+                cache_key,
+                rast.kind,
+                rast.width,
+                rast.height,
+                rast.left,
+                rast.top,
+                &rast.pixels,
+            );
         }
 
         let image = self
@@ -289,14 +339,109 @@ fn no_ligature_features() -> FontFeatures {
     features
 }
 
+fn fc_match_monospace() -> Option<String> {
+    let output = Command::new("fc-match")
+        .args(["-f", "%{family[0]}", "monospace"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(output.stdout).ok()?;
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn find_family_in_db(db: &fontdb::Database, name: &str) -> Option<String> {
+    let mut exact: Option<String> = None;
+    let mut ci_normal: Option<String> = None;
+    let mut ci_any: Option<String> = None;
+
+    for face in db.faces() {
+        for (fam, _) in &face.families {
+            if fam == name {
+                if face.style == Style::Normal && face.weight == Weight::NORMAL {
+                    return Some(fam.clone());
+                }
+                exact.get_or_insert_with(|| fam.clone());
+            } else if fam.eq_ignore_ascii_case(name) {
+                if face.style == Style::Normal && face.weight == Weight::NORMAL {
+                    ci_normal.get_or_insert_with(|| fam.clone());
+                } else {
+                    ci_any.get_or_insert_with(|| fam.clone());
+                }
+            }
+        }
+    }
+    exact.or(ci_normal).or(ci_any)
+}
+
+fn pick_db_monospace_family(db: &fontdb::Database) -> Option<String> {
+    let mut best: Option<(u8, u16, String)> = None;
+    for face in db.faces() {
+        if !face.monospaced || face.post_script_name.contains("Emoji") {
+            continue;
+        }
+        let Some((fam, _)) = face.families.first() else {
+            continue;
+        };
+        let style_rank = if face.style == Style::Normal { 0 } else { 1 };
+        let weight_diff = face.weight.0.abs_diff(Weight::NORMAL.0);
+        let candidate = (style_rank, weight_diff, fam.clone());
+        if best.as_ref().is_none_or(|cur| candidate < *cur) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, fam)| fam)
+}
+
+fn resolve_default_monospace(db: &fontdb::Database) -> Option<String> {
+    if let Some(matched) = fc_match_monospace()
+        && let Some(canonical) = find_family_in_db(db, &matched)
+    {
+        return Some(canonical);
+    }
+    pick_db_monospace_family(db)
+}
+
+fn resolve_font_family(
+    db: &fontdb::Database,
+    requested: &str,
+    default_mono: Option<&str>,
+) -> String {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("monospace") {
+        return default_mono.unwrap_or("monospace").to_owned();
+    }
+    if let Some(canonical) = find_family_in_db(db, trimmed) {
+        return canonical;
+    }
+    let fallback = default_mono.unwrap_or("monospace");
+    tracing::warn!(
+        requested = trimmed,
+        fallback,
+        "bilinmeyen font ailesi; monospace yedeğine düşülüyor"
+    );
+    fallback.to_owned()
+}
+
 fn measure_cell(
     font_system: &mut FontSystem,
     opts: &Options,
+    resolved_family: &str,
     features: &FontFeatures,
 ) -> CellMetrics {
     let font_px = opts.font_px;
-    let family = family_from_name(&opts.font_family);
-    let attrs = Attrs::new().family(family).font_features(features.clone());
+    let family = family_from_name(resolved_family);
+    let attrs = Attrs::new()
+        .family(family)
+        .weight(Weight::NORMAL)
+        .style(Style::Normal)
+        .font_features(features.clone());
 
     let mut buf = Buffer::new(font_system, Metrics::new(font_px, font_px * 1.2));
     buf.set_wrap(Wrap::None);
@@ -410,4 +555,59 @@ fn clip_glyph_to_cell(
         uv_px_max: [u0 + uw * tx1, v0 + vh * ty1],
         color,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monospace_resolves_m_to_normal_style() {
+        let mut engine = TextEngine::new(Options {
+            font_family: "monospace".to_owned(),
+            font_px: 16.0,
+        });
+        let shaped = engine.shape_cluster("M", false, false);
+        assert!(!shaped.is_empty(), "'M' glifi çözülmeli");
+        let face = engine
+            .font_system
+            .db()
+            .face(shaped[0].cache_key.font_id)
+            .expect("yüz fontdb'de olmalı");
+        assert_eq!(
+            face.style,
+            Style::Normal,
+            "beklenen Normal stil, gelen: {:?} ({})",
+            face.style,
+            face.post_script_name
+        );
+        assert_eq!(
+            face.weight,
+            Weight::NORMAL,
+            "beklenen Normal ağırlık, gelen: {:?} ({})",
+            face.weight,
+            face.post_script_name
+        );
+    }
+
+    #[test]
+    fn unknown_family_falls_back_to_normal_monospace() {
+        let mono = TextEngine::new(Options {
+            font_family: "monospace".to_owned(),
+            font_px: 16.0,
+        });
+        let mut unknown = TextEngine::new(Options {
+            font_family: "NvguiNoSuchFontFamily_DoesNotExist".to_owned(),
+            font_px: 16.0,
+        });
+        assert_eq!(unknown.resolved_family, mono.resolved_family);
+        let shaped = unknown.shape_cluster("M", false, false);
+        assert!(!shaped.is_empty(), "yedek fontta 'M' glifi çözülmeli");
+        let face = unknown
+            .font_system
+            .db()
+            .face(shaped[0].cache_key.font_id)
+            .expect("yüz fontdb'de olmalı");
+        assert_eq!(face.style, Style::Normal);
+    }
 }

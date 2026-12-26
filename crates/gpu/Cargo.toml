@@ -15,3 +15,5 @@ thiserror.workspace = true
 tracing.workspace = true
 wgpu.workspace = true
 cosmic-text.workspace = true
+skrifa = "0.40"
+tiny-skia = "0.12"

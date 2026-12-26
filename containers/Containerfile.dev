@@ -6,8 +6,13 @@ RUN dnf -y install --setopt=install_weak_deps=False \
       libxkbcommon-devel wayland-devel pixman-devel mesa-libgbm-devel \
       mesa-vulkan-drivers vulkan-loader vulkan-tools \
       neovim weston foot cage sway grim wtype waypipe openssl-devel procps-ng mpv zathura zathura-pdf-poppler \
-      dejavu-sans-mono-fonts python3-msgpack openssh-clients \
+      dejavu-sans-mono-fonts google-noto-sans-cjk-fonts google-noto-color-emoji-fonts ripgrep \
+      python3-msgpack openssh-clients \
     && dnf clean all
+# Telescope kabul testi için plenary.nvim + telescope.nvim.
+RUN mkdir -p /opt/nvim-plugins \
+    && git clone --depth 1 https://github.com/nvim-lua/plenary.nvim /opt/nvim-plugins/plenary.nvim \
+    && git clone --depth 1 https://github.com/nvim-telescope/telescope.nvim /opt/nvim-plugins/telescope.nvim
 # sway'in cap_sys_nice işareti yetkisiz konteynerde exec'i engeller; test için gerekmez.
 RUN setcap -r /usr/bin/sway
 WORKDIR /work

@@ -53,6 +53,7 @@ pub struct WaylandHandle {
     cmd_tx: channel::Sender<WaylandCmd>,
     events: Arc<EventQueue>,
     alive: Arc<AtomicBool>,
+    pending_callbacks: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -63,6 +64,11 @@ impl WaylandHandle {
 
     pub fn try_recv(&self) -> Option<WaylandEvent> {
         self.events.pop()
+    }
+
+    /// Görünür bir surface'te yanıt bekleyen `wl_surface.frame` callback'i varsa `true`.
+    pub fn has_pending_callbacks(&self) -> bool {
+        self.pending_callbacks.load(Ordering::Acquire)
     }
 
     /// Compositor thread'i çalışıyorsa `true`; kapandıysa veya paniklediyse `false`.
@@ -143,6 +149,10 @@ impl EventQueue {
         (self.waker)();
     }
 
+    pub(crate) fn wake(&self) {
+        (self.waker)();
+    }
+
     pub(crate) fn pop(&self) -> Option<WaylandEvent> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(event) = inner.events.pop_front() {
@@ -208,10 +218,12 @@ fn start_inner(
     let (cmd_tx, cmd_rx) = channel::channel::<WaylandCmd>();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WaylandError>>(1);
     let alive = Arc::new(AtomicBool::new(true));
+    let pending_callbacks = Arc::new(AtomicBool::new(false));
     let initialized = Arc::new(AtomicBool::new(false));
 
     let events_for_thread = Arc::clone(&events);
     let alive_for_thread = Arc::clone(&alive);
+    let pending_callbacks_for_thread = Arc::clone(&pending_callbacks);
     let initialized_for_thread = Arc::clone(&initialized);
     let output_size = config.output_size;
     let keymap = config.keymap;
@@ -230,6 +242,7 @@ fn start_inner(
                     output_size,
                     keymap,
                     events_for_thread,
+                    pending_callbacks_for_thread,
                     cmd_rx,
                     init_tx,
                     initialized_for_thread,
@@ -249,6 +262,7 @@ fn start_inner(
             cmd_tx,
             events,
             alive,
+            pending_callbacks,
             thread: Some(thread),
         }),
         Ok(Err(err)) => {

@@ -486,6 +486,7 @@ mod tests {
                     "-u".into(),
                     "NONE".into(),
                     "--embed".into(),
+                    "-n".into(),
                 ],
             },
             waker,
@@ -698,7 +699,7 @@ mod tests {
         let _ = std::fs::remove_file(&sock_path);
 
         let child = Command::new("nvim")
-            .args(["--clean", "-u", "NONE", "--headless", "--listen"])
+            .args(["--clean", "-n", "-u", "NONE", "--headless", "--listen"])
             .arg(&sock_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

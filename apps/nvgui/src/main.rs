@@ -25,14 +25,18 @@ const DEFAULT_WIDTH: f64 = 1280.0;
 const DEFAULT_HEIGHT: f64 = 720.0;
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum UserEvent {
     Wake,
+    Keymap(String),
+    LayoutGroup(u32),
 }
 
 struct App {
     args: Option<CliArgs>,
     keymap: Option<String>,
+    layout_group: u32,
+    group_detector: keymap::LayoutGroupDetector,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
     session: Option<Session>,
@@ -45,10 +49,22 @@ struct App {
 }
 
 impl App {
-    fn new(args: CliArgs, keymap: Option<String>, proxy: EventLoopProxy<UserEvent>) -> Self {
+    fn new(
+        args: CliArgs,
+        keymap: Option<String>,
+        layout_group: u32,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Self {
+        let mut group_detector = keymap::LayoutGroupDetector::default();
+        if let Some(km) = &keymap {
+            group_detector.set_keymap(km);
+        }
+        group_detector.set_group(layout_group);
         Self {
             args: Some(args),
             keymap,
+            layout_group,
+            group_detector,
             proxy,
             window: None,
             session: None,
@@ -173,6 +189,9 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
+        if self.layout_group != 0 {
+            session.set_layout_group(self.layout_group);
+        }
 
         self.window_size = size;
         self.scale_factor = scale;
@@ -212,6 +231,27 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.sync_title();
                 self.request_redraw_if_needed();
+            }
+            UserEvent::Keymap(km) => {
+                self.group_detector.set_keymap(&km);
+                self.layout_group = self.group_detector.current_group();
+                if let Some(session) = &mut self.session {
+                    tracing::info!("host XKB keymap güncellendi");
+                    session.set_keymap(km);
+                } else {
+                    self.keymap = Some(km);
+                }
+            }
+            UserEvent::LayoutGroup(group) => {
+                self.group_detector.set_group(group);
+                self.layout_group = self.group_detector.current_group();
+                if let Some(session) = &mut self.session {
+                    tracing::info!(
+                        group = self.layout_group,
+                        "host klavye düzen grubu güncellendi"
+                    );
+                    session.set_layout_group(self.layout_group);
+                }
             }
         }
     }
@@ -276,6 +316,26 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => {
                 let key = self.input.translate_key(&event);
+                if key.pressed
+                    && !key.repeat
+                    && !key.modifiers.ctrl
+                    && !key.modifiers.alt
+                    && !key.modifiers.logo
+                    && !self.input.is_altgr_down()
+                    && let winit::keyboard::Key::Character(s) = &event.logical_key
+                    && s.chars().count() == 1
+                    && let Some(ch) = s.chars().next()
+                    && !ch.is_control()
+                    && let Some(group) =
+                        self.group_detector
+                            .observe_key(key.evdev, ch, key.modifiers.shift)
+                {
+                    self.layout_group = group;
+                    tracing::info!(group, "host klavye düzen grubu güncellendi");
+                    if let Some(session) = &mut self.session {
+                        session.set_layout_group(group);
+                    }
+                }
                 self.dispatch_platform(PlatformEvent::Key(key));
             }
             WindowEvent::Ime(Ime::Commit(text)) if !text.is_empty() => {
@@ -410,8 +470,6 @@ fn main() -> ExitCode {
         }
     };
 
-    let host_keymap = keymap::fetch_host_keymap();
-
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(el) => el,
         Err(err) => {
@@ -420,7 +478,17 @@ fn main() -> ExitCode {
         }
     };
     let proxy = event_loop.create_proxy();
-    let mut app = App::new(args, host_keymap, proxy);
+    let km_proxy = proxy.clone();
+    let initial_km = keymap::start_keymap_watcher(move |ev| match ev {
+        keymap::HostKeymapEvent::Keymap(km) => {
+            let _ = km_proxy.send_event(UserEvent::Keymap(km));
+        }
+        keymap::HostKeymapEvent::Group(group) => {
+            let _ = km_proxy.send_event(UserEvent::LayoutGroup(group));
+        }
+    });
+    let _keymap_watcher = initial_km.watcher;
+    let mut app = App::new(args, initial_km.keymap, initial_km.group, proxy);
 
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("nvgui: olay döngüsü hatası: {err}");

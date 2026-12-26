@@ -92,7 +92,8 @@ fn new_test_session(prefix: &str) -> (Session, TempDirGuard) {
     let mut cfg = SessionConfig::new(
         Endpoint::Embed {
             program: "nvim".to_owned(),
-            args: vec!["--embed".to_owned(), "--clean".to_owned()],
+            // -n: paralel nvim'ler aynı takas adını kapışınca E303 + "Press ENTER" çıkıyor.
+            args: ["--embed", "--clean", "-n"].map(str::to_owned).to_vec(),
         },
         OUTPUT,
         Arc::new(|| {}),
@@ -119,12 +120,29 @@ fn pump_until(session: &mut Session, timeout: Duration, mut pred: impl FnMut(&Se
         }
         assert!(
             Instant::now() < deadline,
-            "zaman aşımı ({timeout:?}): koşul sağlanmadı (should_exit={}, ui_attached={})",
+            "zaman aşımı ({timeout:?}): koşul sağlanmadı (should_exit={}, ui_attached={}, başlık={:?})\n{}",
             session.should_exit(),
-            session.is_ui_attached()
+            session.is_ui_attached(),
+            session.title(),
+            grid_dump(session)
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn grid_dump(session: &Session) -> String {
+    let mut out = String::new();
+    for (id, grid) in &session.published_grids().grids {
+        out.push_str(&format!("[{id:?}]\n"));
+        for row in grid.cells.chunks(grid.width.max(1) as usize) {
+            let line: String = row.iter().map(|c| c.text.as_str()).collect();
+            if !matches!(line.trim(), "" | "~") {
+                out.push_str(line.trim_end());
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 fn wait_ready_ui(session: &mut Session) {
@@ -796,4 +814,14 @@ fn canvas_scroll_routes_to_nvim_mouse() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn spawn_after_compositor_death_fails_visibly() {
+    let (mut session, _tmp) = new_test_session("olu-compositor");
+    wait_ready_ui(&mut session);
+    session.kill_compositor_for_test();
+    session.exec_lua_for_test(r#"require("nvgui").spawn({ argv = { "foot" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| has_grid_text(s, "Failed"));
+    assert!(!session.should_exit());
 }

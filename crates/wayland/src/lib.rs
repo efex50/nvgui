@@ -48,6 +48,8 @@ pub enum WaylandCmd {
     },
     /// Host keymap'i (XKB metni).
     Keymap(String),
+    /// Host klavye düzen grubu (XKB locked layout indeksi, ör. tr=0, us=1).
+    LayoutGroup(u32),
     FrameTick,
     /// xdg close -> süre dolarsa kendi başlattığımız sürece SIGTERM.
     Close(SurfaceRef),

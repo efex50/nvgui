@@ -34,6 +34,7 @@ pub(crate) fn run_loop(
     output_size: Size,
     keymap: Option<String>,
     events: Arc<EventQueue>,
+    pending_callbacks: Arc<AtomicBool>,
     cmd_rx: Channel<WaylandCmd>,
     init_tx: mpsc::SyncSender<Result<(), WaylandError>>,
     initialized: Arc<AtomicBool>,
@@ -48,7 +49,14 @@ pub(crate) fn run_loop(
     };
     let dh = display.handle();
 
-    let mut state = match State::new(&dh, runtime_dir, output_size, keymap, events) {
+    let mut state = match State::new(
+        &dh,
+        runtime_dir,
+        output_size,
+        keymap,
+        events,
+        pending_callbacks,
+    ) {
         Ok(s) => s,
         Err(err) => {
             let _ = init_tx.send(Err(err));
@@ -193,6 +201,7 @@ pub(crate) fn run_loop(
                         event,
                     } => state.handle_pointer(target, local, event),
                     WaylandCmd::Keymap(km) => state.set_keymap(km),
+                    WaylandCmd::LayoutGroup(group) => state.set_layout_group(group),
                     WaylandCmd::FrameTick => {
                         #[cfg(test)]
                         if let Some(trigger) = &panic_on_tick

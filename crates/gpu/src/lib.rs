@@ -6,6 +6,7 @@ use nvgui_core::{frame::CpuFrame, geometry::Size, grid::Grids, id::SurfaceRef, s
 mod atlas;
 mod boxdraw;
 mod cells;
+mod colr;
 mod device;
 mod offscreen;
 mod quad;

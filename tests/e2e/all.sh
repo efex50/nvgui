@@ -1,0 +1,54 @@
+#!/bin/sh
+# Tüm E2E kabul senaryolarını bağımsız olarak koşar, özet ve çıkış kodu üretir.
+set -u
+
+E2E_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_OUT="${OUT:-/tmp/e2e}"
+mkdir -p "$ROOT_OUT"
+
+SCENARIOS="
+foot.sh
+apps.sh
+idle_cpu.sh
+modes.sh
+unicode.sh
+triangle.sh
+typst.sh
+keymap.sh
+"
+
+PASS=0
+FAIL=0
+SUMMARY=""
+
+for s in $SCENARIOS; do
+  name="$(basename "$s" .sh)"
+  scen_out="$ROOT_OUT/$name"
+  mkdir -p "$scen_out"
+  start_ts="$(date +%s)"
+  if [ "$name" = "keymap" ]; then
+    extra_env="E2E_LAYOUT=tr,us E2E_VKBD_LAYOUT=tr,us"
+  else
+    extra_env=""
+  fi
+  if timeout 30 env $extra_env OUT="$scen_out" "$E2E_DIR/run.sh" "$E2E_DIR/$s"; then
+    dur="$(($(date +%s) - start_ts))"
+    PASS=$((PASS + 1))
+    SUMMARY="${SUMMARY}GEÇTİ  ${name} (${dur}s)\n"
+  else
+    rc=$?
+    dur="$(($(date +%s) - start_ts))"
+    FAIL=$((FAIL + 1))
+    SUMMARY="${SUMMARY}KALDI  ${name} (rc=${rc}, ${dur}s)\n"
+    if [ -f "$scen_out/nvgui.log" ]; then
+      echo "--- $name nvgui.log (son 20 satır) ---"
+      tail -n 20 "$scen_out/nvgui.log"
+    fi
+  fi
+done
+
+echo ""
+echo "================ E2E ÖZET ================"
+printf "%b" "$SUMMARY"
+echo "Toplam: $PASS geçti, $FAIL kaldı"
+[ "$FAIL" -eq 0 ]
