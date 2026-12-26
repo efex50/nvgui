@@ -20,5 +20,9 @@ i=0; while ! ls "$XDG_RUNTIME_DIR"/wayland-? >/dev/null 2>&1; do
 done
 export WAYLAND_DISPLAY="$(basename "$(ls "$XDG_RUNTIME_DIR"/wayland-? | head -1)")"
 export SWAYSOCK="$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock | head -1)"
+# Kalıcı sanal klavye: yoksa her wtype klavyeyi takıp çıkarır ve ilk tuşu kaybolur.
+wtype -s 300000 -k Shift_L 2>/dev/null & kbd_pid=$!
+trap 'kill $kbd_pid $sway_pid 2>/dev/null || true; wait $sway_pid 2>/dev/null || true' EXIT
+sleep 0.3
 shot() { grim -t ppm "$OUT/$1.ppm"; }
 . "$1"
