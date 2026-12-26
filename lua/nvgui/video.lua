@@ -1,0 +1,797 @@
+-- Video oynatıcı Lua eklentisi (`:Nvgui video <dosya|url>...`).
+-- mpv Wayland surface'ini `wayland.spawn` ile split'te açar.
+local mpv = require("nvgui.mpv")
+local sync = require("nvgui.sync")
+local wayland = require("nvgui.wayland")
+
+local M = {}
+
+local uv = vim.uv or vim.loop
+local DIR_MODE = tonumber("700", 8)
+local BAR_WIDTH = 16
+
+local active_session = nil
+
+local function notify_err(msg)
+  vim.notify("nvgui video: " .. msg, vim.log.levels.ERROR)
+end
+
+local function is_finite(x)
+  return type(x) == "number" and x == x and x ~= math.huge and x ~= -math.huge
+end
+
+local function is_url(s)
+  return type(s) == "string" and s:match("^[%a][%w+.-]*://") ~= nil
+end
+
+local function escape_winbar(text)
+  return tostring(text or ""):gsub("%%", "%%%%")
+end
+
+local function format_time(sec)
+  if not is_finite(sec) or sec < 0 then
+    return "00:00"
+  end
+  local total = math.floor(sec)
+  local h = math.floor(total / 3600)
+  local m = math.floor((total % 3600) / 60)
+  local s = total % 60
+  if h > 0 then
+    return string.format("%d:%02d:%02d", h, m, s)
+  end
+  return string.format("%02d:%02d", m, s)
+end
+
+local function format_bar(pos, dur, width)
+  local w = width or BAR_WIDTH
+  if not is_finite(pos) or not is_finite(dur) or dur <= 0 then
+    return "[" .. string.rep("░", w) .. "]"
+  end
+  local ratio = pos / dur
+  if ratio < 0 then
+    ratio = 0
+  elseif ratio > 1 then
+    ratio = 1
+  end
+  local filled = math.floor(ratio * w + 0.5)
+  return "[" .. string.rep("█", filled) .. string.rep("░", w - filled) .. "]"
+end
+
+local function watch_later_dir()
+  local base = vim.fn.stdpath("state")
+  if type(base) ~= "string" or base == "" then
+    return nil
+  end
+  local dir = base .. "/nvgui/mpv-watch-later"
+  pcall(vim.fn.mkdir, dir, "p", DIR_MODE)
+  pcall(uv.fs_chmod, dir, DIR_MODE)
+  return dir
+end
+
+local function selected_track_label(track_list, kind, current_id, visibility)
+  if kind == "sub" and visibility == false then
+    return "kapalı"
+  end
+  if current_id == false or current_id == "no" then
+    return "yok"
+  end
+  if type(track_list) == "table" then
+    for i = 1, #track_list do
+      local t = track_list[i]
+      if type(t) == "table" and t.type == kind and t.selected then
+        local lbl = t.lang or t.title or tostring(t.id or "?")
+        return tostring(lbl)
+      end
+    end
+  end
+  if type(current_id) == "number" then
+    return "#" .. tostring(math.floor(current_id))
+  end
+  if current_id == "auto" then
+    return "oto"
+  end
+  return "yok"
+end
+
+local function current_chapter_label(session)
+  local list = session.chapter_list
+  local idx = session.chapter
+  if type(list) == "table" and is_finite(idx) and idx >= 0 then
+    local item = list[math.floor(idx) + 1]
+    if type(item) == "table" then
+      local title = item.title
+      if type(title) == "string" and title ~= "" then
+        return title
+      end
+      return "#" .. tostring(math.floor(idx) + 1)
+    end
+  end
+  return nil
+end
+
+local function format_winbar(session)
+  local status = session.mpv_state == "durdu" and "⏹ durdu"
+    or (session.paused and "⏸" or "▶")
+  local parts = {
+    status,
+    format_time(session.time_pos) .. "/" .. format_time(session.duration),
+    format_bar(session.time_pos, session.duration, BAR_WIDTH),
+    string.format("ses:%d%%%%%s", math.floor(session.volume + 0.5), session.mute and "(M)" or ""),
+  }
+  if is_finite(session.speed) and math.abs(session.speed - 1.0) > 0.01 then
+    parts[#parts + 1] = string.format("%.2fx", session.speed)
+  end
+  parts[#parts + 1] = "sub:" .. escape_winbar(selected_track_label(session.track_list, "sub", session.sid, session.sub_visibility))
+  parts[#parts + 1] = "ses_izi:" .. escape_winbar(selected_track_label(session.track_list, "audio", session.aid, true))
+  local ch = current_chapter_label(session)
+  if ch then
+    parts[#parts + 1] = "böl:" .. escape_winbar(ch)
+  end
+  return table.concat(parts, "  ")
+end
+
+local function get_buf_wins_in_current_tab(buf, exclude_win)
+  local out = {}
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return out
+  end
+  local wins = vim.api.nvim_tabpage_list_wins(0)
+  for i = 1, #wins do
+    local w = wins[i]
+    if w ~= exclude_win and vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) == buf then
+      out[#out + 1] = w
+    end
+  end
+  return out
+end
+
+local function apply_winbar(session)
+  local buf = session.surface and session.surface.buf
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  -- Tam ekranda yalnızca video kalır.
+  local in_fullscreen = session.fullscreen and session.fullscreen.tab == vim.api.nvim_get_current_tabpage()
+  local text = in_fullscreen and "" or format_winbar(session)
+  local wins = get_buf_wins_in_current_tab(buf)
+  for i = 1, #wins do
+    local w = wins[i]
+    if session.orig_winbars[w] == nil then
+      local ok, prev = pcall(function()
+        return vim.wo[w].winbar
+      end)
+      session.orig_winbars[w] = ok and prev or ""
+    end
+    -- mpv her karede konum bildirir; görünen metin değişmedikçe ekranı yeniden çizdirme.
+    if vim.wo[w].winbar ~= text then
+      vim.wo[w][0].winbar = text
+    end
+  end
+end
+
+local function restore_winbars(session)
+  for w, prev in pairs(session.orig_winbars) do
+    if vim.api.nvim_win_is_valid(w) then
+      pcall(function()
+        vim.wo[w].winbar = prev
+      end)
+    end
+  end
+  session.orig_winbars = {}
+end
+
+local function restore_fullscreen_state(session)
+  local fs = session.fullscreen
+  if not fs then
+    return
+  end
+  session.fullscreen = nil
+  session.in_fs_transition = true
+
+  pcall(function()
+    if fs.tab and vim.api.nvim_tabpage_is_valid(fs.tab) then
+      local cur_tab = vim.api.nvim_get_current_tabpage()
+      if fs.orig_tab and vim.api.nvim_tabpage_is_valid(fs.orig_tab) and fs.orig_tab ~= fs.tab then
+        vim.api.nvim_set_current_tabpage(fs.orig_tab)
+      end
+      if vim.api.nvim_tabpage_is_valid(fs.tab) and #vim.api.nvim_list_tabpages() > 1 then
+        local tabnr = vim.api.nvim_tabpage_get_number(fs.tab)
+        vim.cmd("tabclose " .. tostring(tabnr))
+      elseif cur_tab == fs.tab and fs.orig_tab and vim.api.nvim_tabpage_is_valid(fs.orig_tab) then
+        vim.api.nvim_set_current_tabpage(fs.orig_tab)
+      end
+    end
+  end)
+
+  pcall(function()
+    vim.o.laststatus = fs.laststatus
+    vim.o.showtabline = fs.showtabline
+    vim.o.cmdheight = fs.cmdheight
+  end)
+
+  session.in_fs_transition = false
+end
+
+local function toggle_fullscreen(session)
+  if session.closed then
+    return
+  end
+  if session.fullscreen then
+    restore_fullscreen_state(session)
+    apply_winbar(session)
+    return
+  end
+
+  local buf = session.surface and session.surface.buf
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+
+  session.in_fs_transition = true
+  local fs = {
+    orig_tab = vim.api.nvim_get_current_tabpage(),
+    laststatus = vim.o.laststatus,
+    showtabline = vim.o.showtabline,
+    cmdheight = vim.o.cmdheight,
+    tab = nil,
+  }
+  local ok = pcall(function()
+    vim.cmd("tabnew")
+    fs.tab = vim.api.nvim_get_current_tabpage()
+    local fs_win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(fs_win, buf)
+    vim.o.laststatus = 0
+    vim.o.showtabline = 0
+    vim.o.cmdheight = 0
+  end)
+  if ok then
+    session.fullscreen = fs
+  else
+    pcall(function()
+      vim.o.laststatus = fs.laststatus
+      vim.o.showtabline = fs.showtabline
+      vim.o.cmdheight = fs.cmdheight
+    end)
+  end
+  session.in_fs_transition = false
+  apply_winbar(session)
+end
+
+local function should_pause_hidden(session)
+  if session.pause_hidden_override ~= nil then
+    return session.pause_hidden_override
+  end
+  return mpv.get_config().pause_hidden ~= false
+end
+
+local function update_visibility(session, exclude_win)
+  if session.closed or session.in_fs_transition or session.restarting then
+    return
+  end
+  local buf = session.surface and session.surface.buf
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+
+  local visible = #get_buf_wins_in_current_tab(buf, exclude_win) > 0
+  if visible then
+    apply_winbar(session)
+    if should_pause_hidden(session) and session.auto_paused and not session.user_paused then
+      session.auto_paused = false
+      session.paused = false
+      session.player:set("pause", false)
+      apply_winbar(session)
+    end
+  else
+    if should_pause_hidden(session) and not session.paused and not session.user_paused then
+      session.auto_paused = true
+      session.paused = true
+      session.player:set("pause", true)
+    end
+  end
+end
+
+local function select_chapter(session)
+  local list = session.chapter_list
+  if type(list) ~= "table" or #list == 0 then
+    vim.notify("nvgui video: bölüm bulunamadı", vim.log.levels.INFO)
+    return
+  end
+  local items = {}
+  for i = 1, #list do
+    local ch = list[i]
+    if type(ch) == "table" then
+      local t = format_time(ch.time)
+      local title = (type(ch.title) == "string" and ch.title ~= "") and ch.title or ("Bölüm " .. tostring(i))
+      items[#items + 1] = { idx = i - 1, label = t .. "  " .. title }
+    end
+  end
+  vim.ui.select(items, {
+    prompt = "Bölüm seç:",
+    format_item = function(item)
+      return item.label
+    end,
+  }, function(choice)
+    if choice and not session.closed and session.player then
+      session.player:set("chapter", choice.idx)
+    end
+  end)
+end
+
+local function cycle_repeat(session)
+  if session.loop_file ~= "inf" and session.loop_playlist ~= "inf" then
+    session.loop_file = "inf"
+    session.loop_playlist = "no"
+  elseif session.loop_file == "inf" then
+    session.loop_file = "no"
+    session.loop_playlist = "inf"
+  else
+    session.loop_file = "no"
+    session.loop_playlist = "no"
+  end
+  session.player:set("loop-file", session.loop_file)
+  session.player:set("loop-playlist", session.loop_playlist)
+  apply_winbar(session)
+end
+
+local function set_volume(session, delta)
+  local next_vol = math.max(0, math.min(130, session.volume + delta))
+  session.volume = next_vol
+  session.player:set("volume", next_vol)
+  apply_winbar(session)
+end
+
+local function change_speed(session, delta)
+  local next_speed = math.max(0.25, math.min(4.0, math.floor((session.speed + delta) * 100 + 0.5) / 100))
+  session.speed = next_speed
+  session.player:set("speed", next_speed)
+  apply_winbar(session)
+end
+
+local function toggle_pause(session)
+  local next_paused = not session.paused
+  session.paused = next_paused
+  session.user_paused = next_paused
+  session.auto_paused = false
+  session.player:set("pause", next_paused)
+  apply_winbar(session)
+end
+
+local function cleanup_session(session)
+  if session.closed then
+    return
+  end
+  session.closed = true
+  if active_session == session then
+    active_session = nil
+  end
+  if session.augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
+    session.augroup = nil
+  end
+  restore_fullscreen_state(session)
+  restore_winbars(session)
+  if session.player then
+    pcall(session.player.close, session.player)
+    session.player = nil
+  end
+  if session.surface and vim.api.nvim_buf_is_valid(session.surface.buf) then
+    pcall(session.surface.close, session.surface)
+  end
+  session.surface = nil
+end
+
+local function install_keymaps(session, buf)
+  local function map(lhs, fn, desc)
+    vim.keymap.set("n", lhs, fn, {
+      buffer = buf,
+      silent = true,
+      nowait = true,
+      desc = "nvgui video: " .. desc,
+    })
+  end
+
+  map("<Space>", function()
+    toggle_pause(session)
+  end, "duraklat/sürdür")
+
+  map("h", function()
+    session.player:command({ "seek", -5, "relative" })
+  end, "5 sn geri")
+  map("<Left>", function()
+    session.player:command({ "seek", -5, "relative" })
+  end, "5 sn geri")
+  map("l", function()
+    session.player:command({ "seek", 5, "relative" })
+  end, "5 sn ileri")
+  map("<Right>", function()
+    session.player:command({ "seek", 5, "relative" })
+  end, "5 sn ileri")
+  map("H", function()
+    session.player:command({ "seek", -60, "relative" })
+  end, "60 sn geri")
+  map("L", function()
+    session.player:command({ "seek", 60, "relative" })
+  end, "60 sn ileri")
+
+  map("<", function()
+    session.player:command({ "playlist-prev" })
+  end, "önceki")
+  map(">", function()
+    session.player:command({ "playlist-next" })
+  end, "sonraki")
+  map("p", function()
+    session.player:command({ "playlist-prev" })
+  end, "önceki")
+  map("n", function()
+    session.player:command({ "playlist-next" })
+  end, "sonraki")
+
+  map("+", function()
+    set_volume(session, 5)
+  end, "ses artır")
+  map("-", function()
+    set_volume(session, -5)
+  end, "ses azalt")
+  map("k", function()
+    set_volume(session, 5)
+  end, "ses artır")
+  map("j", function()
+    set_volume(session, -5)
+  end, "ses azalt")
+
+  map("m", function()
+    session.player:command({ "cycle", "mute" })
+  end, "sessiz")
+  map("r", function()
+    cycle_repeat(session)
+  end, "tekrar modu")
+  map("s", function()
+    if session.shuffle then
+      session.shuffle = false
+      session.player:command({ "playlist-unshuffle" })
+    else
+      session.shuffle = true
+      session.player:command({ "playlist-shuffle" })
+    end
+    apply_winbar(session)
+  end, "karıştır")
+
+  map("[", function()
+    change_speed(session, -0.1)
+  end, "hız azalt")
+  map("]", function()
+    change_speed(session, 0.1)
+  end, "hız artır")
+
+  map("a", function()
+    session.player:command({ "cycle", "aid" })
+  end, "ses izi")
+  map("v", function()
+    session.player:command({ "cycle", "sub-visibility" })
+  end, "altyazı görünürlüğü")
+  map("J", function()
+    session.player:command({ "cycle", "sid" })
+  end, "altyazı izi")
+  map("c", function()
+    select_chapter(session)
+  end, "bölüm seç")
+
+  map(".", function()
+    session.player:command({ "frame-step" })
+  end, "kare ilerlet")
+  map(",", function()
+    session.player:command({ "frame-back-step" })
+  end, "kare geri")
+
+  map("f", function()
+    toggle_fullscreen(session)
+  end, "tam ekran")
+  map("q", function()
+    cleanup_session(session)
+  end, "kapat")
+end
+
+local function install_autocmds(session)
+  if session.augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
+  end
+  local buf = session.surface and session.surface.buf
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local augroup = vim.api.nvim_create_augroup("nvgui_video_buf_" .. buf, { clear = true })
+  session.augroup = augroup
+
+  vim.api.nvim_create_autocmd({ "BufWinEnter", "BufWinLeave", "BufHidden", "TabEnter", "WinNew" }, {
+    group = augroup,
+    callback = function()
+      update_visibility(session)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = augroup,
+    callback = function(ev)
+      local closed_win = tonumber(ev.match)
+      if closed_win then
+        session.orig_winbars[closed_win] = nil
+      end
+      update_visibility(session, closed_win)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = augroup,
+    buffer = buf,
+    callback = function()
+      if not session.restarting then
+        cleanup_session(session)
+      end
+    end,
+  })
+end
+
+local function normalize_targets(items)
+  local targets = {}
+  for i = 1, #items do
+    local raw = items[i]
+    if type(raw) == "string" and raw ~= "" then
+      if is_url(raw) then
+        targets[#targets + 1] = raw
+      else
+        targets[#targets + 1] = mpv.local_path(raw)
+      end
+    end
+  end
+  return targets
+end
+
+local function spawn_surface_for_session(session, argv, on_exit)
+  local old_surface = session.surface
+  local target_win = nil
+  if old_surface and vim.api.nvim_buf_is_valid(old_surface.buf) then
+    local wins = get_buf_wins_in_current_tab(old_surface.buf)
+    target_win = wins[1]
+  end
+
+  local placement = target_win and "current" or (session.placement or "split")
+  local surface
+  local spawned_ok, spawned_res = pcall(function()
+    if target_win and vim.api.nvim_win_is_valid(target_win) then
+      local out
+      vim.api.nvim_win_call(target_win, function()
+        out = wayland.spawn({
+          argv = argv,
+          name = session.name,
+          placement = "current",
+        })
+      end)
+      return out
+    end
+    return wayland.spawn({
+      argv = argv,
+      name = session.name,
+      placement = placement,
+    })
+  end)
+
+  if not spawned_ok or not spawned_res then
+    error("nvgui video: wayland yüzeyi açılamadı: " .. tostring(spawned_res), 2)
+  end
+  surface = spawned_res
+
+  if old_surface and vim.api.nvim_buf_is_valid(old_surface.buf) then
+    session.restarting = true
+    pcall(old_surface.close, old_surface)
+    session.restarting = false
+  end
+
+  session.surface = surface
+  install_keymaps(session, surface.buf)
+  install_autocmds(session)
+  apply_winbar(session)
+
+  surface:on("exit", function(_, info)
+    if session.surface == surface and not session.closed and not session.restarting then
+      local code = info and info.code or 1
+      on_exit(code, nil)
+    end
+  end)
+
+  return {
+    close = function()
+      if session.closed and vim.api.nvim_buf_is_valid(surface.buf) then
+        pcall(surface.close, surface)
+      end
+    end,
+    kill = function()
+      if session.closed and vim.api.nvim_buf_is_valid(surface.buf) then
+        pcall(surface.close, surface)
+      end
+    end,
+  }
+end
+
+function M.open(items, opts)
+  opts = opts or {}
+  if not sync.is_attached() then
+    notify_err("GUI bağlı değil")
+    return nil
+  end
+  if type(items) ~= "table" or #items == 0 then
+    notify_err("kullanım: :Nvgui video <dosya|url>...")
+    return nil
+  end
+
+  local targets = normalize_targets(items)
+  if #targets == 0 then
+    notify_err("kullanım: :Nvgui video <dosya|url>...")
+    return nil
+  end
+
+  if active_session and not active_session.closed then
+    for i = 1, #targets do
+      local flag = (i == 1) and "replace" or "append"
+      active_session.player:command({ "loadfile", targets[i], flag })
+    end
+    return active_session
+  end
+
+  local name = is_url(targets[1]) and (targets[1]:match("([^/]+)$") or "video")
+    or vim.fn.fnamemodify(targets[1], ":t")
+
+  local session = {
+    name = name,
+    placement = opts.placement or "split",
+    pause_hidden_override = opts.pause_hidden,
+    surface = nil,
+    player = nil,
+    augroup = nil,
+    orig_winbars = {},
+    fullscreen = nil,
+    in_fs_transition = false,
+    restarting = false,
+    closed = false,
+    mpv_state = "baslatiliyor",
+    paused = false,
+    user_paused = false,
+    auto_paused = false,
+    time_pos = 0,
+    duration = 0,
+    volume = mpv.get_config().volume or 100,
+    mute = false,
+    speed = 1.0,
+    loop_file = "no",
+    loop_playlist = "no",
+    shuffle = false,
+    aid = nil,
+    sid = nil,
+    sub_visibility = true,
+    track_list = {},
+    chapter = nil,
+    chapter_list = {},
+  }
+
+  function session:close()
+    cleanup_session(self)
+  end
+
+  local wl_dir = opts.watch_later_dir or watch_later_dir()
+  local base_launcher = opts.launcher or function(argv, on_exit)
+    return spawn_surface_for_session(session, argv, on_exit)
+  end
+
+  local ok, p_or_err = pcall(mpv.new, {
+    kind = "video",
+    cmd = opts.cmd,
+    args = opts.args,
+    volume = opts.volume,
+    save_position = true,
+    watch_later_dir = wl_dir,
+    launcher = base_launcher,
+    connect_timeout_ms = opts.connect_timeout_ms,
+    retry_interval_ms = opts.retry_interval_ms,
+  })
+  if not ok then
+    cleanup_session(session)
+    notify_err(tostring(p_or_err))
+    return nil
+  end
+
+  local p = p_or_err
+  session.player = p
+  session.mpv_state = p.state
+  active_session = session
+
+  p:on("state", function(new_state)
+    session.mpv_state = new_state
+    apply_winbar(session)
+  end)
+
+  p:observe("pause", function(val)
+    if type(val) == "boolean" then
+      session.paused = val
+      apply_winbar(session)
+    end
+  end)
+  p:observe("time-pos", function(val)
+    session.time_pos = is_finite(val) and math.max(0, val) or 0
+    apply_winbar(session)
+  end)
+  p:observe("duration", function(val)
+    session.duration = is_finite(val) and math.max(0, val) or 0
+    apply_winbar(session)
+  end)
+  p:observe("volume", function(val)
+    if is_finite(val) then
+      session.volume = val
+      apply_winbar(session)
+    end
+  end)
+  p:observe("mute", function(val)
+    if type(val) == "boolean" then
+      session.mute = val
+      apply_winbar(session)
+    end
+  end)
+  p:observe("speed", function(val)
+    if is_finite(val) and val > 0 then
+      session.speed = val
+      apply_winbar(session)
+    end
+  end)
+  p:observe("loop-file", function(val)
+    session.loop_file = val == "inf" and "inf" or "no"
+    apply_winbar(session)
+  end)
+  p:observe("loop-playlist", function(val)
+    session.loop_playlist = val == "inf" and "inf" or "no"
+    apply_winbar(session)
+  end)
+  p:observe("aid", function(val)
+    session.aid = val
+    apply_winbar(session)
+  end)
+  p:observe("sid", function(val)
+    session.sid = val
+    apply_winbar(session)
+  end)
+  p:observe("sub-visibility", function(val)
+    if type(val) == "boolean" then
+      session.sub_visibility = val
+      apply_winbar(session)
+    end
+  end)
+  p:observe("track-list", function(val)
+    session.track_list = type(val) == "table" and val or {}
+    apply_winbar(session)
+  end)
+  p:observe("chapter", function(val)
+    session.chapter = is_finite(val) and math.floor(val) or nil
+    apply_winbar(session)
+  end)
+  p:observe("chapter-list", function(val)
+    session.chapter_list = type(val) == "table" and val or {}
+    apply_winbar(session)
+  end)
+
+  for i = 1, #targets do
+    local flag = (i == 1) and "replace" or "append"
+    p:command({ "loadfile", targets[i], flag })
+  end
+
+  if opts.surface then
+    session.surface = opts.surface
+    install_keymaps(session, opts.surface.buf)
+    install_autocmds(session)
+  end
+  apply_winbar(session)
+  return session
+end
+
+function M.current()
+  return active_session
+end
+
+return M

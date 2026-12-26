@@ -3,6 +3,7 @@ local canvas = require("nvgui.canvas")
 local commands = require("nvgui.commands")
 local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
+local mpv = require("nvgui.mpv")
 local sync = require("nvgui.sync")
 local wayland = require("nvgui.wayland")
 
@@ -50,6 +51,12 @@ local config = {
   image = {
     auto_open = true,
     telescope = true,
+  },
+  mpv = {
+    cmd = "mpv",
+    args = {},
+    pause_hidden = true,
+    volume = nil,
   },
 }
 
@@ -149,6 +156,44 @@ function M.setup(opts)
       config.image.telescope = opts.image.telescope == true
     end
     image.setup(config.image)
+  end
+  if opts.mpv ~= nil then
+    if type(opts.mpv) ~= "table" then
+      error("nvgui: mpv ayarları tablo olmalı", 2)
+    end
+    if opts.mpv.cmd ~= nil then
+      if type(opts.mpv.cmd) ~= "string" or opts.mpv.cmd == "" then
+        error("nvgui: mpv.cmd boş olmayan bir dize olmalı", 2)
+      end
+      config.mpv.cmd = opts.mpv.cmd
+    end
+    if opts.mpv.args ~= nil then
+      if type(opts.mpv.args) ~= "table" then
+        error("nvgui: mpv.args dize listesi olmalı", 2)
+      end
+      local copied = {}
+      for i = 1, #opts.mpv.args do
+        if type(opts.mpv.args[i]) ~= "string" then
+          error("nvgui: mpv.args[" .. tostring(i) .. "] dize olmalı", 2)
+        end
+        copied[i] = opts.mpv.args[i]
+      end
+      config.mpv.args = copied
+    end
+    if opts.mpv.pause_hidden ~= nil then
+      config.mpv.pause_hidden = opts.mpv.pause_hidden == true
+    end
+    if opts.mpv.volume ~= nil then
+      local vol = opts.mpv.volume
+      if vol == vim.NIL then
+        config.mpv.volume = nil
+      elseif type(vol) == "number" and vol == vol and vol ~= math.huge and vol ~= -math.huge and vol >= 0 and vol <= 1000 then
+        config.mpv.volume = vol
+      else
+        error("nvgui: mpv.volume 0 ile 1000 arasında bir sayı olmalı", 2)
+      end
+    end
+    mpv.setup(config.mpv)
   end
   wire()
   sync.notify("config", gui_config())
