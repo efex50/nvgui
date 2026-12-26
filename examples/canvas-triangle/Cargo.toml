@@ -1,0 +1,14 @@
+[package]
+name = "nvgui-canvas-triangle"
+description = "Canvas IPC ornek ureticisi: barycentric RGBA8 ucgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nvgui-core.workspace = true
+nvgui-ipc.workspace = true

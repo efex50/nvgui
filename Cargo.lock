@@ -1053,6 +1053,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvgui-canvas-triangle"
+version = "0.1.0"
+dependencies = [
+ "nvgui-core",
+ "nvgui-ipc",
+]
+
+[[package]]
 name = "nvgui-core"
 version = "0.1.0"
 dependencies = [

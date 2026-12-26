@@ -42,6 +42,11 @@ pub enum ToServer {
         lease: Lease,
         damage: Vec<PixelRect>,
     },
+    /// Üretici -> Lua eklentisi, ör. "şu satıra git". nvgui içeriği yorumlamaz.
+    Message(Vec<u8>),
+    /// Mantıksal içerik boyutu (ör. tüm sayfalar). Verilirse kaydırma GPU'da değil,
+    /// üreticide yapılır: tampon yalnızca `Viewport` ile istenen bölgeyi taşır.
+    ContentSize(Size),
 }
 
 #[derive(Debug, Clone)]
