@@ -5,7 +5,7 @@ export NVGUI_PDFIUM_LIB=/work/target/pdfium/lib/libpdfium.so
 P="$OUT/pdf"; rm -rf "$P"; mkdir -p "$P"
 python3 "$E2E_DIR/pdf_make.py" "$P/buyuk.pdf" 300 1,0,0
 head -c 900 "$P/buyuk.pdf" > "$P/bozuk.pdf"
-cp /work/apps/nvgui-pdf/tests/fixtures/sifreli.pdf "$P/sifreli.pdf"
+cp /work/apps/nvgui-pdf/tests/fixtures/encrypted.pdf "$P/sifreli.pdf"
 nvim --clean --headless --listen "$SOCK" -u NONE \
   --cmd "set rtp+=$NVGUI_LUA_DIR,/opt/nvim-plugins/plenary.nvim,/opt/nvim-plugins/telescope.nvim" \
   --cmd "cd $P" >/dev/null 2>"$OUT/nvim.log" &
@@ -102,7 +102,7 @@ wait_for 5 sh -c "! pgrep -x nvgui-pdf >/dev/null"
 # 10) Telescope önizlemesi tek süreçle çalışır ve kapanınca süreç bırakmaz.
 nvim_lua "$SOCK" "require('telescope').setup({}) require('telescope').load_extension('nvgui') require('telescope.builtin').find_files({ default_text = 'buyuk' })"
 wait_for 5 pgrep -x nvgui-pdf
-sleep 0.8; shot pdf_telescope
+see pdf_telescope blue 3000
 [ "$(pgrep -xc nvgui-pdf)" -eq 1 ]
 vkbd key esc; vkbd key esc
 wait_for 5 sh -c "! pgrep -x nvgui-pdf >/dev/null"

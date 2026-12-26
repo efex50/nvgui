@@ -318,7 +318,11 @@ impl LiveState {
         let margin = (self.size.height as f32 * 0.12).min(48.0);
         if target_y < top + margin || target_y > bot - margin {
             let max_y = layout.content_size.height.saturating_sub(self.size.height) as f32;
-            let desired_y = (target_y - self.size.height as f32 * 0.35).clamp(0.0, max_y);
+            // Sayfa başındaki eşleşmede önceki sayfanın kuyruğunu gösterme.
+            let page_top = layout.page_frac_to_scroll_y(jump.page, 0.0).unwrap_or(0.0);
+            let desired_y = (target_y - self.size.height as f32 * 0.35)
+                .max(page_top)
+                .clamp(0.0, max_y);
             let _ = send_msg(&mut self.client, &OutboundMsg::Scroll { y: desired_y });
         }
     }

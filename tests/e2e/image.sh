@@ -105,6 +105,11 @@ end"
 see img_tel green 500 1280 20000
 [ "$(count img_tel red 500 1280)" -lt 2000 ] || { echo "BAŞARISIZ: eski önizleme kaldı" >&2; exit 1; }
 nvim_lua "$SOCK" "require('telescope.actions').close(vim.api.nvim_get_current_buf())"
+# Liste hiç yenilenmese de ilk önizleme görünür (Telescope'un gecikmeli buffer'ı tuvali ezmemeli).
+wait_for 5 sh -c "! pgrep -x nvgui-image >/dev/null"
+nvim_lua "$SOCK" "require('telescope.builtin').find_files({ find_command = { 'echo', 'c_mavi.png' } })"
+see tel_tek blue 700 1280 3000
+nvim_lua "$SOCK" "require('telescope.actions').close(vim.api.nvim_get_current_buf())"
 wait_for 5 sh -c "! pgrep -x nvgui-image >/dev/null"
 wait_for 5 python3 "$E2E_DIR/nvim_rpc.py" "$SOCK" wait_lua "return #require('nvgui').list() == 0"
 kill -0 "$nvim_pid"

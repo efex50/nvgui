@@ -95,7 +95,20 @@ local function wrap_maker(orig_maker, ext_config)
       if not prev then
         ensure_close_hook(winid)
       end
-      active_handles[winid] = { kind = kind, handle = handle }
+      local entry = { kind = kind, handle = handle }
+      active_handles[winid] = entry
+      -- Telescope yeni girdide kendi boş buffer'ını gecikmeli koyar ve tuvali ezer; ardından geri al.
+      vim.schedule(function()
+        if
+          active_handles[winid] == entry
+          and vim.api.nvim_win_is_valid(winid)
+          and vim.api.nvim_buf_is_valid(handle.buf)
+          and vim.api.nvim_win_get_buf(winid) ~= handle.buf
+        then
+          vim.api.nvim_win_set_buf(winid, handle.buf)
+          sync.sync_wins()
+        end
+      end)
       return true
     end
     return false
@@ -126,6 +139,8 @@ local function wrap_maker(orig_maker, ext_config)
 
     -- Resim ve PDF dışındaki dosyaya geçince açık canvas'ı gizle (picker kapanana kadar süreç yeniden kullanılır).
     if valid_win and active_handles[winid] then
+      -- Yeni tablo, bekleyen geri almayı geçersiz kılar.
+      active_handles[winid] = { kind = active_handles[winid].kind, handle = active_handles[winid].handle }
       if not vim.api.nvim_buf_is_valid(active_handles[winid].handle.buf) then
         active_handles[winid] = nil
       elseif type(bufnr) == "number" and vim.api.nvim_buf_is_valid(bufnr) then

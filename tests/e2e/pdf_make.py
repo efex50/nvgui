@@ -18,7 +18,7 @@ for i in range(count):
     color = accent if n in (1, count // 2 + 1, count) else "0 0.8 0"
     word = "aranan kelime" if n % 100 == 22 else "metin"
     s = (
-        f"{color} rg 50 100 495 150 re f 0 g BT /F 28 Tf 60 760 Td (Sayfa {n}) Tj "
+        f"{color} rg 50 520 495 60 re f 0 g BT /F 28 Tf 60 760 Td (Sayfa {n}) Tj "
         f"0 -40 Td ({word}) Tj ET"
     ).encode()
     annots = "/Annots [7 0 R 8 0 R]" if n == 1 else ""
