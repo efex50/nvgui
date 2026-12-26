@@ -7,9 +7,9 @@
 //! üreticiler sınırlı kuyruk taştığında düşürülür ve diğer surface'leri etkilemez.
 
 use crate::PROTOCOL_VERSION;
-use crate::canvas::{self, Lease, ToProducer, Viewport};
+use crate::canvas::{self, Lease, ToProducer, ToServer, Viewport};
 use crate::shm::{self, MAX_SLOTS, ShmRegion};
-use crate::wire::{self, ClientPacket, WireError};
+use crate::wire::{self, WireError};
 use nvgui_core::{
     frame::{CpuFrame, PixelLayout},
     geometry::{PixelRect, Size},
@@ -838,7 +838,7 @@ fn reader_loop(stream: UnixStream, shared: Arc<SurfaceShared>) {
                 return;
             }
         };
-        let pkt = match wire::decode_client_packet(&payload) {
+        let pkt = match wire::decode_to_server(&payload) {
             Ok(p) => p,
             Err(err) => {
                 shared.fail(format!("bozuk msgpack: {err}"));
@@ -855,10 +855,10 @@ fn reader_loop(stream: UnixStream, shared: Arc<SurfaceShared>) {
 fn handle_packet(
     shared: &SurfaceShared,
     state: &mut ConnState,
-    pkt: ClientPacket,
+    pkt: ToServer,
 ) -> Result<(), String> {
     match pkt {
-        ClientPacket::Hello { version } => {
+        ToServer::Hello { version } => {
             if state.welcomed {
                 return Err("yinelenen Hello".into());
             }
@@ -879,7 +879,7 @@ fn handle_packet(
                 .push_control(CanvasEvent::Connected(shared.surface));
             Ok(())
         }
-        ClientPacket::Configure { layout, slots } => {
+        ToServer::Configure { layout, slots } => {
             if !state.welcomed {
                 return Err("Hello öncesi Configure".into());
             }
@@ -937,7 +937,7 @@ fn handle_packet(
             }
             Ok(())
         }
-        ClientPacket::Present { lease, damage } => {
+        ToServer::Present { lease, damage } => {
             if !state.welcomed {
                 return Err("Hello öncesi Present".into());
             }
@@ -1001,7 +1001,7 @@ fn handle_packet(
             shared.events.push_frame(shared.surface, frame);
             Ok(())
         }
-        ClientPacket::Message(bytes) => {
+        ToServer::Message(bytes) => {
             if !state.welcomed {
                 return Err("Hello öncesi Message".into());
             }
@@ -1012,7 +1012,7 @@ fn handle_packet(
             );
             Ok(())
         }
-        ClientPacket::ContentSize(size) => {
+        ToServer::ContentSize(size) => {
             if !state.welcomed {
                 return Err("Hello öncesi ContentSize".into());
             }
@@ -1126,6 +1126,58 @@ mod tests {
         fs::read_dir("/proc/self/fd").expect("proc fd").count()
     }
 
+    fn run_self_isolated(test_name: &str, timeout: Duration) -> bool {
+        const ENV_KEY: &str = "NVGUI_IPC_ISOLATED_FD_TEST";
+        if std::env::var_os(ENV_KEY).as_deref() == Some(std::ffi::OsStr::new(test_name)) {
+            return false;
+        }
+        let dir = TempRuntimeDir::new(0o700);
+        let out_path = dir.0.join("child.log");
+        let stdout_file = fs::File::create(&out_path).unwrap();
+        let stderr_file = stdout_file.try_clone().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(exe)
+            .args(["--exact", test_name, "--nocapture"])
+            .env(ENV_KEY, test_name)
+            .stdout(stdout_file)
+            .stderr(stderr_file)
+            .spawn()
+            .unwrap();
+        let dl = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= dl {
+                let _ = child.kill();
+                let _ = child.wait();
+                let log = fs::read_to_string(&out_path).unwrap_or_default();
+                panic!("izole test zaman aşımına uğradı: {test_name}\n{log}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let log = fs::read_to_string(&out_path).unwrap_or_default();
+        assert!(
+            status.success() && log.contains("1 passed"),
+            "izole test başarısız ({status}): {test_name}\n{log}"
+        );
+        true
+    }
+
+    fn assert_peer_closed(rx: &UnixStream, label: &str) {
+        use std::io::Read;
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 1];
+        loop {
+            match (&*rx).read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => panic!("{label}: beklenmeyen {n} bayt"),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => panic!("{label}: FD kapatılmadı (EOF gelmedi): {e}"),
+            }
+        }
+    }
+
     #[test]
     fn rejects_insecure_runtime_dir() {
         let dir = TempRuntimeDir::new(0o755);
@@ -1232,6 +1284,13 @@ mod tests {
 
     #[test]
     fn thousand_fast_frames_keep_fds_and_pending_bounded() {
+        // Paralel testlerden etkilenmemek için FD sayımını izole alt süreçte koş.
+        if run_self_isolated(
+            "server::tests::thousand_fast_frames_keep_fds_and_pending_bounded",
+            Duration::from_secs(30),
+        ) {
+            return;
+        }
         let dir = TempRuntimeDir::new(0o700);
         let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
         let surf = sref(2, 1);
@@ -1261,8 +1320,8 @@ mod tests {
             }
             let fds_after = fd_count();
             assert!(
-                fds_after <= fds_before + 16,
-                "istemci FD sızıntısı: before={fds_before}, after={fds_after}"
+                fds_after <= fds_before,
+                "FD sızıntısı: before={fds_before}, after={fds_after}"
             );
         });
 
@@ -1347,13 +1406,13 @@ mod tests {
         let s1 = sref(10, 2);
         let p1 = server.open(s1).unwrap();
         let c1 = UnixStream::connect(&p1).unwrap();
-        let hello = wire::encode_client_packet(&ClientPacket::Hello {
+        let hello = wire::encode_to_server(&ToServer::Hello {
             version: PROTOCOL_VERSION,
         })
         .unwrap();
         wire::send_frame(&c1, &hello, &[]).unwrap();
         let _ = wire::recv_frame(&c1).unwrap(); // Welcome
-        let cfg = wire::encode_client_packet(&ClientPacket::Configure {
+        let cfg = wire::encode_to_server(&ToServer::Configure {
             layout: PixelLayout {
                 width: 8,
                 height: 8,
@@ -1371,7 +1430,7 @@ mod tests {
             ToProducer::Release { lease } => lease,
             other => panic!("beklenen Release, gelen {other:?}"),
         };
-        let pres = wire::encode_client_packet(&ClientPacket::Present {
+        let pres = wire::encode_to_server(&ToServer::Present {
             lease,
             damage: vec![PixelRect {
                 x: 0,
@@ -1395,7 +1454,7 @@ mod tests {
         wire::send_frame(&c2, &cfg, &[]).unwrap();
         let _ = wire::recv_frame(&c2).unwrap();
         let _ = wire::recv_frame(&c2).unwrap();
-        let stale = wire::encode_client_packet(&ClientPacket::Present {
+        let stale = wire::encode_to_server(&ToServer::Present {
             lease: Lease {
                 owner: sref(11, 4),
                 slot: 0,
@@ -1413,7 +1472,7 @@ mod tests {
         let c3 = UnixStream::connect(&p3).unwrap();
         wire::send_frame(&c3, &hello, &[]).unwrap();
         let _ = wire::recv_frame(&c3).unwrap();
-        let bad_cfg = wire::encode_client_packet(&ClientPacket::Configure {
+        let bad_cfg = wire::encode_to_server(&ToServer::Configure {
             layout: PixelLayout {
                 width: 8,
                 height: 8,
@@ -1440,7 +1499,7 @@ mod tests {
             ToProducer::Release { lease } => lease,
             other => panic!("beklenen Release, gelen {other:?}"),
         };
-        let bad_dmg = wire::encode_client_packet(&ClientPacket::Present {
+        let bad_dmg = wire::encode_to_server(&ToServer::Present {
             lease: lease4,
             damage: vec![PixelRect {
                 x: 4,
@@ -1525,7 +1584,7 @@ mod tests {
         let s3 = sref(32, 1);
         let p3 = server.open(s3).unwrap();
         let c3 = UnixStream::connect(&p3).unwrap();
-        let bad_hello = wire::encode_client_packet(&ClientPacket::Hello { version: 99 }).unwrap();
+        let bad_hello = wire::encode_to_server(&ToServer::Hello { version: 99 }).unwrap();
         wire::send_frame(&c3, &bad_hello, &[]).unwrap();
         assert!(wait_failed(&server, s3, Duration::from_secs(2)).contains("sürüm"));
 
@@ -1533,13 +1592,15 @@ mod tests {
         let s4 = sref(33, 1);
         let p4 = server.open(s4).unwrap();
         let c4 = UnixStream::connect(&p4).unwrap();
-        let good_hello = wire::encode_client_packet(&ClientPacket::Hello {
+        let good_hello = wire::encode_to_server(&ToServer::Hello {
             version: PROTOCOL_VERSION,
         })
         .unwrap();
-        let extra = memfd_create(c"unexpected", MemfdFlags::CLOEXEC).unwrap();
-        wire::send_frame(&c4, &good_hello, &[extra.as_fd()]).unwrap();
+        let (extra_tx, extra_rx) = UnixStream::pair().unwrap();
+        wire::send_frame(&c4, &good_hello, &[extra_tx.as_fd()]).unwrap();
+        drop(extra_tx);
         assert!(wait_failed(&server, s4, Duration::from_secs(2)).contains("FD"));
+        assert_peer_closed(&extra_rx, "unexpected-fd");
 
         // MAX_FRAME_BYTES üstü çerçeve -> Failed.
         let s5 = sref(34, 1);
@@ -1722,17 +1783,23 @@ mod tests {
             .configure(8, 8, PixelFormat::Rgba8, AlphaMode::Opaque, 1)
             .unwrap();
 
-        // Sınırlı kuyruğu taşır; send bloklamamalı.
+        // Soket tamponunu aşacak büyük mesajlarla çıkış kuyruğunu deterministik taşır;
+        // send bloklamamalı.
+        let chunk = vec![0u8; 1024 * 1024];
         let start = Instant::now();
         let mut overflowed = false;
-        for _ in 0..400 {
+        for _ in 0..128 {
             if matches!(
-                server.send(slow, CanvasCmd::Visible(true)),
+                server.send(slow, CanvasCmd::Message(chunk.clone())),
                 Err(ServerError::QueueFull(s) | ServerError::UnknownSurface(s)) if s == slow
             ) {
                 overflowed = true;
                 break;
             }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "yavaş üreticiye send blokladı"
+            );
         }
         assert!(overflowed, "yavaş üretici kuyruğu taşmalı");
         assert!(start.elapsed() < Duration::from_secs(2));
@@ -1780,14 +1847,14 @@ mod tests {
         let sock = server.open(surf).unwrap();
         let c = UnixStream::connect(&sock).unwrap();
 
-        let hello = wire::encode_client_packet(&ClientPacket::Hello {
+        let hello = wire::encode_to_server(&ToServer::Hello {
             version: PROTOCOL_VERSION,
         })
         .unwrap();
         wire::send_frame(&c, &hello, &[]).unwrap();
         let _ = wire::recv_frame(&c).unwrap(); // Welcome
 
-        let cfg1 = wire::encode_client_packet(&ClientPacket::Configure {
+        let cfg1 = wire::encode_to_server(&ToServer::Configure {
             layout: PixelLayout {
                 width: 8,
                 height: 8,
@@ -1806,7 +1873,7 @@ mod tests {
             other => panic!("beklenen Release, gelen {other:?}"),
         };
 
-        let cfg2 = wire::encode_client_packet(&ClientPacket::Configure {
+        let cfg2 = wire::encode_to_server(&ToServer::Configure {
             layout: PixelLayout {
                 width: 16,
                 height: 16,
@@ -1821,7 +1888,7 @@ mod tests {
         let _ = wire::recv_frame(&c).unwrap(); // Buffers 2
         let _ = wire::recv_frame(&c).unwrap(); // Release 2
 
-        let stale = wire::encode_client_packet(&ClientPacket::Present {
+        let stale = wire::encode_to_server(&ToServer::Present {
             lease: old_lease,
             damage: vec![],
         })

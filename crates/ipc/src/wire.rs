@@ -70,26 +70,6 @@ pub struct RawFrame {
     pub fds: Vec<OwnedFd>,
 }
 
-/// Üreticiden oturuma giden kablo paketi.
-/// `canvas::ToServer` donmuş olduğu için `Message` ve `ContentSize` bu sarmalayıcıda taşınır;
-/// `Hello`, `Configure` ve `Present` kablo biçimi `encode_to_server` ile birebir aynıdır.
-#[derive(Debug, Clone)]
-pub enum ClientPacket {
-    Hello {
-        version: u32,
-    },
-    Configure {
-        layout: PixelLayout,
-        slots: u32,
-    },
-    Present {
-        lease: Lease,
-        damage: Vec<PixelRect>,
-    },
-    Message(Vec<u8>),
-    ContentSize(Size),
-}
-
 /// Beklenen FD sayısını doğrular; uyuşmazlıkta gelen tüm FD'ler drop ile kapatılır.
 pub fn take_exact_fds(frame: RawFrame, expected: usize) -> Result<Vec<OwnedFd>, WireError> {
     if frame.fds.len() != expected {
@@ -481,21 +461,8 @@ pub fn encode_to_server(msg: &ToServer) -> Result<Vec<u8>, WireError> {
         ToServer::Present { lease, damage } => {
             ValueRef::Array(vec![v_str("present"), v_lease(*lease), v_damage(damage)?])
         }
-    };
-    encode_value_ref(&val)
-}
-
-pub fn encode_client_packet(pkt: &ClientPacket) -> Result<Vec<u8>, WireError> {
-    let val = match pkt {
-        ClientPacket::Hello { version } => ValueRef::Array(vec![v_str("hello"), v_u32(*version)]),
-        ClientPacket::Configure { layout, slots } => {
-            ValueRef::Array(vec![v_str("configure"), v_layout(layout), v_u32(*slots)])
-        }
-        ClientPacket::Present { lease, damage } => {
-            ValueRef::Array(vec![v_str("present"), v_lease(*lease), v_damage(damage)?])
-        }
-        ClientPacket::Message(data) => return encode_client_message(data),
-        ClientPacket::ContentSize(size) => ValueRef::Array(vec![
+        ToServer::Message(data) => return encode_client_message(data),
+        ToServer::ContentSize(size) => ValueRef::Array(vec![
             v_str("content_size"),
             v_u32(size.width),
             v_u32(size.height),
@@ -724,18 +691,6 @@ fn decode_damage(val: &ValueRef<'_>) -> Result<Vec<PixelRect>, WireError> {
 }
 
 pub fn decode_to_server(bytes: &[u8]) -> Result<ToServer, WireError> {
-    match decode_client_packet(bytes)? {
-        ClientPacket::Hello { version } => Ok(ToServer::Hello { version }),
-        ClientPacket::Configure { layout, slots } => Ok(ToServer::Configure { layout, slots }),
-        ClientPacket::Present { lease, damage } => Ok(ToServer::Present { lease, damage }),
-        ClientPacket::Message(_) => Err(WireError::Decode("beklenmeyen message etiketi".into())),
-        ClientPacket::ContentSize(_) => {
-            Err(WireError::Decode("beklenmeyen content_size etiketi".into()))
-        }
-    }
-}
-
-pub fn decode_client_packet(bytes: &[u8]) -> Result<ClientPacket, WireError> {
     let root = read_root(bytes)?;
     let arr = root
         .as_array()
@@ -749,7 +704,7 @@ pub fn decode_client_packet(bytes: &[u8]) -> Result<ClientPacket, WireError> {
             if arr.len() != 2 {
                 return Err(WireError::Decode("hello 2 öğe olmalı".into()));
             }
-            Ok(ClientPacket::Hello {
+            Ok(ToServer::Hello {
                 version: expect_u32(&arr[1])?,
             })
         }
@@ -757,7 +712,7 @@ pub fn decode_client_packet(bytes: &[u8]) -> Result<ClientPacket, WireError> {
             if arr.len() != 3 {
                 return Err(WireError::Decode("configure 3 öğe olmalı".into()));
             }
-            Ok(ClientPacket::Configure {
+            Ok(ToServer::Configure {
                 layout: decode_layout(&arr[1])?,
                 slots: expect_u32(&arr[2])?,
             })
@@ -766,7 +721,7 @@ pub fn decode_client_packet(bytes: &[u8]) -> Result<ClientPacket, WireError> {
             if arr.len() != 3 {
                 return Err(WireError::Decode("present 3 öğe olmalı".into()));
             }
-            Ok(ClientPacket::Present {
+            Ok(ToServer::Present {
                 lease: decode_lease(&arr[1])?,
                 damage: decode_damage(&arr[2])?,
             })
@@ -775,13 +730,13 @@ pub fn decode_client_packet(bytes: &[u8]) -> Result<ClientPacket, WireError> {
             if arr.len() != 2 {
                 return Err(WireError::Decode("message 2 öğe olmalı".into()));
             }
-            Ok(ClientPacket::Message(expect_bin(&arr[1])?.to_vec()))
+            Ok(ToServer::Message(expect_bin(&arr[1])?.to_vec()))
         }
         "content_size" => {
             if arr.len() != 3 {
                 return Err(WireError::Decode("content_size 3 öğe olmalı".into()));
             }
-            Ok(ClientPacket::ContentSize(Size {
+            Ok(ToServer::ContentSize(Size {
                 width: expect_u32(&arr[1])?,
                 height: expect_u32(&arr[2])?,
             }))
@@ -885,12 +840,39 @@ pub fn decode_to_producer(bytes: &[u8]) -> Result<ToProducer, WireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustix::fs::{MemfdFlags, memfd_create};
-    use std::io::Write;
+    use std::io::{Read, Write};
+    use std::os::fd::BorrowedFd;
+    use std::sync::mpsc;
     use std::thread;
 
-    fn fd_count() -> usize {
-        std::fs::read_dir("/proc/self/fd").expect("proc fd").count()
+    fn read_retry(mut rx: &UnixStream, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match rx.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+
+    fn assert_peer_alive_then_read(rx: &UnixStream, received_fd: BorrowedFd<'_>, label: &str) {
+        let mut writer = UnixStream::from(received_fd.try_clone_to_owned().unwrap());
+        writer.write_all(b"k").unwrap();
+        drop(writer);
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 1];
+        let n = read_retry(rx, &mut buf).unwrap_or_else(|e| panic!("{label}: okuma hatası: {e}"));
+        assert_eq!(n, 1, "{label}: gönderilen FD beklenenden erken kapandı");
+        assert_eq!(buf, *b"k", "{label}: yanlış FD içeriği");
+    }
+
+    fn assert_peer_closed(rx: &UnixStream, label: &str) {
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut buf = [0u8; 1];
+        match read_retry(rx, &mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("{label}: beklenmeyen {n} bayt"),
+            Err(e) => panic!("{label}: FD kapatılmadı (EOF gelmedi): {e}"),
+        }
     }
 
     #[test]
@@ -949,13 +931,19 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        let b = encode_client_packet(&ClientPacket::ContentSize(Size {
+        let b = encode_to_server(&ToServer::Message(vec![9, 8, 7])).unwrap();
+        match decode_to_server(&b).unwrap() {
+            ToServer::Message(data) => assert_eq!(data, vec![9, 8, 7]),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let b = encode_to_server(&ToServer::ContentSize(Size {
             width: 800,
             height: 600,
         }))
         .unwrap();
-        match decode_client_packet(&b).unwrap() {
-            ClientPacket::ContentSize(s) => {
+        match decode_to_server(&b).unwrap() {
+            ToServer::ContentSize(s) => {
                 assert_eq!(
                     s,
                     Size {
@@ -1008,15 +996,15 @@ mod tests {
 
     #[test]
     fn reject_malformed_and_oversized_frames() {
-        assert!(decode_client_packet(&[]).is_err());
-        assert!(decode_client_packet(&[0xC1]).is_err());
+        assert!(decode_to_server(&[]).is_err());
+        assert!(decode_to_server(&[0xC1]).is_err());
         let mut with_trailing = encode_to_server(&ToServer::Hello { version: 1 }).unwrap();
         with_trailing.push(0x00);
-        assert!(decode_client_packet(&with_trailing).is_err());
+        assert!(decode_to_server(&with_trailing).is_err());
 
         // Derin iç içe dizi: stack taşması olmadan reddedilmeli.
         let deep = vec![0x91u8; 64];
-        assert!(decode_client_packet(&deep).is_err());
+        assert!(decode_to_server(&deep).is_err());
 
         // MAX_FRAME_BYTES + 1 çerçeve uzunluğu gövde okunmadan reddedilmeli.
         let (mut tx, rx) = UnixStream::pair().unwrap();
@@ -1031,22 +1019,24 @@ mod tests {
     #[test]
     fn fds_match_exact_messages_and_excess_fds_closed() {
         let (mut tx, rx) = UnixStream::pair().unwrap();
-        let fd_a = memfd_create(c"a", MemfdFlags::CLOEXEC).unwrap();
-        let fd_b = memfd_create(c"b", MemfdFlags::CLOEXEC).unwrap();
+        let (probe_a_tx, probe_a_rx) = UnixStream::pair().unwrap();
+        let (probe_b_tx, probe_b_rx) = UnixStream::pair().unwrap();
         let sender = thread::spawn(move || {
-            send_frame(&tx, b"one", &[fd_a.as_fd()]).unwrap();
+            send_frame(&tx, b"one", &[probe_a_tx.as_fd()]).unwrap();
+            drop(probe_a_tx);
             send_frame(&tx, b"two", &[]).unwrap();
             // 1 baytlık kısmi başlık yazımı + FD
             let len_bytes = (5u32).to_le_bytes();
             let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
             let mut cmsg = SendAncillaryBuffer::new(&mut space);
-            let fds = [fd_b.as_fd()];
+            let fds = [probe_b_tx.as_fd()];
             assert!(cmsg.push(SendAncillaryMessage::ScmRights(&fds)));
             let iov = [IoSlice::new(&len_bytes[..1])];
             assert_eq!(
                 sendmsg(&tx, &iov, &mut cmsg, SendFlags::NOSIGNAL).unwrap(),
                 1
             );
+            drop(probe_b_tx);
             tx.write_all(&len_bytes[1..]).unwrap();
             tx.write_all(b"three").unwrap();
         });
@@ -1058,7 +1048,9 @@ mod tests {
             .unwrap();
         assert_eq!(f1.payload, b"one");
         assert_eq!(f1.fds.len(), 1);
+        assert_peer_alive_then_read(&probe_a_rx, f1.fds[0].as_fd(), "f1");
         drop(f1);
+        assert_peer_closed(&probe_a_rx, "f1");
 
         let f2 = reader
             .recv_with_timeout(&rx, Some(Duration::from_secs(2)))
@@ -1073,27 +1065,61 @@ mod tests {
             .unwrap();
         assert_eq!(f3.payload, b"three");
         assert_eq!(f3.fds.len(), 1);
+        assert_peer_alive_then_read(&probe_b_rx, f3.fds[0].as_fd(), "f3");
         drop(f3);
+        assert_peer_closed(&probe_b_rx, "f3");
         sender.join().unwrap();
 
-        // Beklenmeyen FD'ler drop ile kapatılmalı, sızıntı olmamalı.
+        // Beklenmeyen FD'ler drop ile kapatılmalı: her gönderilen ucun okuma ucunda EOF.
         let (tx2, rx2) = UnixStream::pair().unwrap();
-        let before = fd_count();
+        let (probe_tx_ch, probe_rx_ch) = mpsc::sync_channel(4);
         let sender2 = thread::spawn(move || {
             for _ in 0..80 {
-                let extra = memfd_create(c"extra", MemfdFlags::CLOEXEC).unwrap();
-                send_frame(&tx2, b"x", &[extra.as_fd()]).unwrap();
+                let (extra_tx, extra_rx) = UnixStream::pair().unwrap();
+                send_frame(&tx2, b"x", &[extra_tx.as_fd()]).unwrap();
+                drop(extra_tx);
+                probe_tx_ch.send(extra_rx).unwrap();
             }
         });
-        for _ in 0..80 {
+        for i in 0..80 {
+            let extra_rx = probe_rx_ch.recv().unwrap();
             let frame = recv_frame(&rx2).unwrap();
+            assert_eq!(frame.fds.len(), 1);
+            assert_peer_alive_then_read(&extra_rx, frame.fds[0].as_fd(), &format!("extra-{i}"));
             assert!(expect_no_fds(frame).is_err());
+            assert_peer_closed(&extra_rx, &format!("extra-{i}"));
         }
         sender2.join().unwrap();
-        let after = fd_count();
-        assert!(
-            after <= before + 16,
-            "FD sızıntısı: before={before}, after={after}"
+
+        // take_exact_fds uyuşmazlığında da tüm FD'ler kapatılmalı.
+        let (tx3, rx3) = UnixStream::pair().unwrap();
+        let (mismatch_tx, mismatch_rx) = UnixStream::pair().unwrap();
+        send_frame(&tx3, b"m", &[mismatch_tx.as_fd()]).unwrap();
+        drop(mismatch_tx);
+        let frame = recv_frame(&rx3).unwrap();
+        assert_eq!(frame.fds.len(), 1);
+        assert_peer_alive_then_read(&mismatch_rx, frame.fds[0].as_fd(), "mismatch");
+        assert!(take_exact_fds(frame, 2).is_err());
+        assert_peer_closed(&mismatch_rx, "mismatch");
+
+        // FrameTooLarge hatasında başlığa iliştirilen FD kapatılmalı.
+        let (tx4, rx4) = UnixStream::pair().unwrap();
+        let (large_tx, large_rx) = UnixStream::pair().unwrap();
+        let hdr = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes();
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut cmsg = SendAncillaryBuffer::new(&mut space);
+        let fds = [large_tx.as_fd()];
+        assert!(cmsg.push(SendAncillaryMessage::ScmRights(&fds)));
+        let iov = [IoSlice::new(&hdr)];
+        assert_eq!(
+            sendmsg(&tx4, &iov, &mut cmsg, SendFlags::NOSIGNAL).unwrap(),
+            hdr.len()
         );
+        drop(large_tx);
+        assert!(matches!(
+            recv_frame(&rx4),
+            Err(WireError::FrameTooLarge { .. })
+        ));
+        assert_peer_closed(&large_rx, "too-large");
     }
 }

@@ -5,9 +5,9 @@
 //! sırasında gelen olaylar kaybolmaz, kuyrukta saklanır.
 
 use crate::PROTOCOL_VERSION;
-use crate::canvas::{self, Lease, ToProducer, Viewport};
+use crate::canvas::{self, Lease, ToProducer, ToServer, Viewport};
 use crate::shm::{self, MAX_SLOTS, ShmError, ShmRegion};
-use crate::wire::{self, ClientPacket, FrameReader, WireError};
+use crate::wire::{self, FrameReader, WireError};
 use nvgui_core::{
     frame::{AlphaMode, PixelFormat, PixelLayout},
     geometry::{PixelRect, Size},
@@ -87,7 +87,7 @@ impl CanvasClient {
     pub fn connect(path: &Path) -> Result<Self, ClientError> {
         let stream = UnixStream::connect(path)?;
         let mut reader = FrameReader::new();
-        let hello = wire::encode_client_packet(&ClientPacket::Hello {
+        let hello = wire::encode_to_server(&ToServer::Hello {
             version: PROTOCOL_VERSION,
         })?;
         wire::send_frame(&stream, &hello, &[])?;
@@ -150,7 +150,7 @@ impl CanvasClient {
         };
         let expected_bytes = shm::validate_layout(&layout)?;
 
-        let bytes = wire::encode_client_packet(&ClientPacket::Configure { layout, slots })?;
+        let bytes = wire::encode_to_server(&ToServer::Configure { layout, slots })?;
         wire::send_frame(&self.stream, &bytes, &[])?;
 
         let deadline = Instant::now() + CONFIGURE_TIMEOUT;
@@ -339,7 +339,7 @@ impl CanvasClient {
 
     /// İçerik boyutunu oturuma bildirir.
     pub fn content_size(&mut self, size: Size) -> Result<(), ClientError> {
-        let bytes = wire::encode_client_packet(&ClientPacket::ContentSize(size))?;
+        let bytes = wire::encode_to_server(&ToServer::ContentSize(size))?;
         wire::send_frame(&self.stream, &bytes, &[])?;
         Ok(())
     }
@@ -374,7 +374,7 @@ impl CanvasClient {
     }
 
     fn present_lease(&mut self, lease: Lease, damage: Vec<PixelRect>) -> Result<(), ClientError> {
-        let bytes = wire::encode_client_packet(&ClientPacket::Present { lease, damage })?;
+        let bytes = wire::encode_to_server(&ToServer::Present { lease, damage })?;
         wire::send_frame(&self.stream, &bytes, &[])?;
         Ok(())
     }
