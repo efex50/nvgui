@@ -682,6 +682,8 @@ fn close_requested_sends_confirm_qa_without_killing_dirty_buffer() {
     let (mut session, _tmp) = new_test_session("confirm-qa");
     wait_ready_ui(&mut session);
 
+    // İstem metni sistem diline göre çevrilir; test İngilizcesini arıyor.
+    session.exec_lua_for_test(r#"vim.cmd("language messages C")"#);
     session.exec_lua_for_test(r#"vim.api.nvim_buf_set_lines(0, 0, -1, false, { "KAYDEDILMEDI" })"#);
     pump_until(&mut session, TIMEOUT, |s| has_grid_text(s, "KAYDEDILMEDI"));
 
