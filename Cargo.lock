@@ -2173,6 +2173,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvgui-image"
+version = "0.1.0"
+dependencies = [
+ "gif",
+ "image",
+ "image-webp",
+ "nvgui-core",
+ "nvgui-ipc",
+ "resvg",
+ "rmpv",
+ "rustix 1.1.7",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "nvgui-ipc"
 version = "0.1.0"
 dependencies = [
