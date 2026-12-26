@@ -274,6 +274,7 @@ function M.close(buf)
   end
   if vim.api.nvim_buf_is_valid(id) then
     local ok = pcall(vim.api.nvim_buf_delete, id, { force = true })
+    M.sweep()
     return ok
   end
   if surfaces[id] then
@@ -281,6 +282,16 @@ function M.close(buf)
     return true
   end
   return false
+end
+
+--- Silinmiş proxy buffer'ları GUI'ye bildirir. Autocmd içinden silinen buffer için
+--- BufWipeout tetiklenmez (autocmd'ler iç içe çalışmaz); süreç sahipsiz kalmasın.
+function M.sweep()
+  for buf in pairs(surfaces) do
+    if not vim.api.nvim_buf_is_valid(buf) then
+      sync.buf_wiped(buf)
+    end
+  end
 end
 
 function M._on_buf_wiped(buf)

@@ -109,6 +109,7 @@ impl Grids {
             UiOp::GridDestroy(grid) => {
                 self.grids.remove(grid);
                 self.placements.remove(grid);
+                self.margins.remove(grid);
                 if self.cursor.grid == Some(*grid) {
                     self.cursor.grid = None;
                 }
@@ -171,6 +172,9 @@ impl Grids {
                     }
                 };
                 self.placements.insert(*grid, placement);
+            }
+            UiOp::WinMargins { grid, margins } => {
+                self.margins.insert(*grid, *margins);
             }
             UiOp::MsgSetPos {
                 grid,

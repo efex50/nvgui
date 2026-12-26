@@ -125,6 +125,22 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
         });
         next_order = next_order.saturating_add(1);
 
+        // Gömülü içerik winbar ve kenarlığın içinde kalır.
+        let content = input
+            .grids
+            .content_rect(grid_id, input.cell)
+            .unwrap_or_default();
+        let content_rect = Rect {
+            x: origin.x + content.x,
+            y: origin.y + content.y,
+            ..content
+        };
+        let content_clip = content_rect.intersect(&output_rect);
+        let content_origin = Point {
+            x: content_rect.x,
+            y: content_rect.y,
+        };
+
         let mut surface_drawn = false;
         let mut drawn_surface_id: Option<SurfaceId> = None;
 
@@ -132,6 +148,7 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
             && let Some(surface_ref) = input.table.surface_for_win(win)
             && let Some(entry) = input.table.entry(surface_ref.id)
             && is_drawable_state(&entry.state)
+            && !content_clip.is_empty()
         {
             let root_key = ImageKey {
                 owner: surface_ref,
@@ -149,13 +166,14 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
                         nodes.push(RenderNode {
                             z: placement.z,
                             order: next_order,
-                            clip: win_clip,
+                            clip: content_clip,
                             draw: Draw::Fill { rgba: bg_rgba },
                         });
                         next_order = next_order.saturating_add(1);
 
-                        let transform = input.table.viewport(win).to_transform(origin);
-                        let img_clip = win_clip.intersect(&image_screen_rect(transform, root_size));
+                        let transform = input.table.viewport(win).to_transform(content_origin);
+                        let img_clip =
+                            content_clip.intersect(&image_screen_rect(transform, root_size));
                         if !img_clip.is_empty() {
                             nodes.push(RenderNode {
                                 z: placement.z,
@@ -176,12 +194,12 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
                             let base_transform =
                                 if input.table.sizing_window(surface_ref.id) == Some(win) {
                                     SurfaceTransform {
-                                        origin,
+                                        origin: content_origin,
                                         scale: 1.0,
                                         scroll: Point::default(),
                                     }
                                 } else {
-                                    fit_centered(root_size, win_rect)
+                                    fit_centered(root_size, content_rect)
                                 };
 
                             for (part_id, part_rect) in parts {
@@ -206,8 +224,8 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
                                     scale: base_transform.scale,
                                     scroll: Point::default(),
                                 };
-                                let img_clip =
-                                    win_clip.intersect(&image_screen_rect(transform, part_size));
+                                let img_clip = content_clip
+                                    .intersect(&image_screen_rect(transform, part_size));
                                 if img_clip.is_empty() {
                                     continue;
                                 }
@@ -247,7 +265,7 @@ pub fn build_scene(input: &SceneInput<'_>) -> Scene {
             nodes.push(RenderNode {
                 z: placement.z,
                 order: next_order,
-                clip: win_clip,
+                clip: content_clip,
                 draw: Draw::Border {
                     rgba: PASSTHROUGH_BORDER_RGBA,
                     width: PASSTHROUGH_BORDER_WIDTH,
@@ -668,6 +686,65 @@ mod tests {
                 .nodes
                 .iter()
                 .any(|n| matches!(n.draw, Draw::Image { .. }))
+        );
+    }
+
+    #[test]
+    fn embedded_content_stays_inside_winbar_and_border() {
+        let mut grids = Grids::default();
+        grids.apply(&UiOp::GridResize {
+            grid: GridId(2),
+            width: 20,
+            height: 10,
+        });
+        grids.apply(&UiOp::WinPos {
+            grid: GridId(2),
+            win: WinId(1),
+            row: 1,
+            col: 2,
+            width: 20,
+            height: 10,
+        });
+        grids.apply(&UiOp::WinMargins {
+            grid: GridId(2),
+            margins: crate::grid::Margins {
+                top: 2,
+                bottom: 1,
+                left: 1,
+                right: 1,
+            },
+        });
+        let mut table = SurfaceTable::new();
+        let surf = table.allocate(SurfaceKind::Canvas, BufId(1));
+        table.transition(surf, SurfaceState::Ready).expect("ready");
+        table.set_win_buf(WinId(1), BufId(1));
+        let key = ImageKey {
+            owner: surf,
+            part: PartId(0),
+        };
+        let size = |width, height| Size { width, height };
+        let scene = build_scene(&SceneInput {
+            grids: &grids,
+            table: &table,
+            cell: size(10, 20),
+            output: size(400, 400),
+            parts: &HashMap::new(),
+            image_sizes: &HashMap::from([(key, size(500, 500))]),
+            passthrough: None,
+        });
+        let image = scene
+            .nodes
+            .iter()
+            .find(|n| matches!(n.draw, Draw::Image { .. }))
+            .expect("görüntü çizilmeli");
+        assert_eq!(
+            image.clip,
+            Rect {
+                x: 30.0,
+                y: 60.0,
+                width: 180.0,
+                height: 140.0,
+            }
         );
     }
 }

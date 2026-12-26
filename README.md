@@ -26,6 +26,8 @@ target/release/nvgui --clean belge.typ
 
 Kalıcı oturum: `nvgui --session is` pencereyi kapatsan da yaşar, aynı komut geri döner. `--tty` aynı oturumu terminalde açar, `:detach` grafik görünümü geri getirir. `--list-sessions` listeler, `:qa` bitirir. Dosyaları `~/.local/state/nvgui/sessions/` altındadır.
 
+Resimler: `:Nvgui image [dosya]` ya da resim dosyasını açmak yeterli (PNG, JPEG, WebP, GIF, BMP; SVG metin olarak açılır, komutla görüntülenir). `0` sığdırır, `1` %100, `+`/`-` ve `hjkl`/oklar gezdirir. Telescope önizlemesi: `require('telescope').load_extension('nvgui')`. Ayar: `image = { auto_open = true, telescope = true }`. Başka eklentiler `require('nvgui.image').attach(win, yol)` kullanır.
+
 Uzak oturum: `nvgui --connect ssh://sunucu/is`. İki tarafta `waypipe`, sunucuda ayrıca nvgui (`~/opt/nvgui`, `PATH` ya da `--remote-nvgui <yol>`) gerekir. Uygulamalar sunucuda çalışır; bağlantı koparsa kendiliğinden yeniden bağlanır, pencereyi kapatmak oturumu bitirmez. Ses taşınmaz.
 
 Ayarlar (`init.lua`):

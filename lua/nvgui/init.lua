@@ -96,6 +96,7 @@ local function wire()
       canvas._on_buf_wiped(buf)
       lifecycle._on_buf_wiped(buf)
     end,
+    on_sync = lifecycle.sweep,
     get_config = gui_config,
     get_surfaces = function()
       return lifecycle.get_surfaces()

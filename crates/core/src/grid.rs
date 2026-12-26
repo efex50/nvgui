@@ -2,6 +2,7 @@
 //! İçerik `flush` arasında yarım olabilir; renderer yalnızca `flush` sonrası çizer.
 
 use crate::{
+    geometry::{Rect, Size},
     id::{GridId, WinId},
     ui::{HlAttr, ModeInfo},
 };
@@ -21,6 +22,15 @@ pub struct Grid {
     pub cells: Vec<GridCell>,
     /// İçerik her değiştiğinde artar; renderer önbelleği bununla geçersizlenir.
     pub revision: u64,
+}
+
+/// Pencerenin metin dışı kenarları (winbar, float kenarlığı), hücre birimiyle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Margins {
+    pub top: u32,
+    pub bottom: u32,
+    pub left: u32,
+    pub right: u32,
 }
 
 /// Hücre birimiyle pencere yerleşimi.
@@ -56,9 +66,26 @@ pub struct CursorState {
 pub struct Grids {
     pub grids: HashMap<GridId, Grid>,
     pub placements: HashMap<GridId, Placement>,
+    pub margins: HashMap<GridId, Margins>,
     pub highlights: HashMap<u64, HlAttr>,
     pub colors: DefaultColors,
     pub cursor: CursorState,
     pub modes: Vec<ModeInfo>,
     pub title: String,
+}
+
+impl Grids {
+    /// Gömülü içeriğin yerleşeceği alan: grid'in sol üstüne göre piksel dikdörtgeni.
+    pub fn content_rect(&self, grid: GridId, cell: Size) -> Option<Rect> {
+        let g = self.grids.get(&grid)?;
+        let m = self.margins.get(&grid).copied().unwrap_or_default();
+        let width = g.width.saturating_sub(m.left.saturating_add(m.right));
+        let height = g.height.saturating_sub(m.top.saturating_add(m.bottom));
+        Some(Rect {
+            x: m.left as f32 * cell.width as f32,
+            y: m.top as f32 * cell.height as f32,
+            width: width as f32 * cell.width as f32,
+            height: height as f32 * cell.height as f32,
+        })
+    }
 }

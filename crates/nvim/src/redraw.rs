@@ -3,6 +3,7 @@
 //! Bozuk veya bilinmeyen olaylar panik üretmez; `tracing::debug!` ile loglanıp atlanır.
 
 use nvgui_core::{
+    grid::Margins,
     id::{GridId, WinId},
     ui::{Cell, CursorShape, HlAttr, ModeInfo, UiOp},
 };
@@ -68,6 +69,7 @@ impl RedrawParser {
             "grid_cursor_goto" => parse_cursor_goto(args),
             "win_pos" => self.parse_win_pos(args),
             "win_float_pos" => self.parse_win_float_pos(args),
+            "win_viewport_margins" => parse_win_margins(args),
             "msg_set_pos" => self.parse_msg_set_pos(args),
             "win_hide" => parse_grid_id(args).map(UiOp::WinHide),
             "win_close" => {
@@ -439,6 +441,19 @@ fn as_win_id(v: &Value) -> Option<WinId> {
 
 fn as_u64(v: &Value) -> Option<u64> {
     v.as_u64()
+}
+
+/// `[grid, win, top, bottom, left, right]`
+fn parse_win_margins(args: &[Value]) -> Option<UiOp> {
+    Some(UiOp::WinMargins {
+        grid: as_grid_id(args.first()?)?,
+        margins: Margins {
+            top: as_u32(args.get(2)?)?,
+            bottom: as_u32(args.get(3)?)?,
+            left: as_u32(args.get(4)?)?,
+            right: as_u32(args.get(5)?)?,
+        },
+    })
 }
 
 fn as_u32(v: &Value) -> Option<u32> {

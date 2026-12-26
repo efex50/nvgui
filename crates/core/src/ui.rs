@@ -1,5 +1,6 @@
 //! Neovim UI olaylarının ayrıştırılmış hali. Üreten `nvgui-nvim`, tüketen `grid`.
 
+use crate::grid::Margins;
 use crate::id::{BufId, GridId, WinId};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +58,11 @@ pub enum UiOp {
         z: i32,
         order: u64,
         mouse: bool,
+    },
+    /// Winbar ve kenarlık; değişmedikçe yeniden gelmez.
+    WinMargins {
+        grid: GridId,
+        margins: Margins,
     },
     MsgSetPos {
         grid: GridId,

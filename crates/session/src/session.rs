@@ -2180,45 +2180,12 @@ impl Session {
     }
 
     fn window_pixel_size(&self, win: WinId) -> Option<Size> {
-        let cell = self.renderer.cell_size();
-        if cell.width == 0 || cell.height == 0 {
-            return None;
-        }
-        self.published_grids
-            .placements
-            .iter()
-            .find_map(|(grid_id, p)| {
-                if !p.visible || p.win != Some(win) {
-                    return None;
-                }
-                let g = self.published_grids.grids.get(grid_id)?;
-                Some(Size {
-                    width: g.width.saturating_mul(cell.width),
-                    height: g.height.saturating_mul(cell.height),
-                })
-            })
+        content_pixel_size(&self.published_grids, win, self.renderer.cell_size())
     }
 
     fn window_pixel_size_any(&self, win: WinId) -> Option<Size> {
-        self.window_pixel_size(win).or_else(|| {
-            let cell = self.renderer.cell_size();
-            if cell.width == 0 || cell.height == 0 {
-                return None;
-            }
-            self.pending_grids
-                .placements
-                .iter()
-                .find_map(|(grid_id, p)| {
-                    if !p.visible || p.win != Some(win) {
-                        return None;
-                    }
-                    let g = self.pending_grids.grids.get(grid_id)?;
-                    Some(Size {
-                        width: g.width.saturating_mul(cell.width),
-                        height: g.height.saturating_mul(cell.height),
-                    })
-                })
-        })
+        self.window_pixel_size(win)
+            .or_else(|| content_pixel_size(&self.pending_grids, win, self.renderer.cell_size()))
     }
 
     fn sizing_window_size(&self, surface: SurfaceId) -> Option<Size> {
@@ -2471,4 +2438,20 @@ fn as_string_vec(v: &Value) -> Option<Vec<String>> {
         Value::Map(m) if m.is_empty() => Some(Vec::new()),
         _ => None,
     }
+}
+
+/// Pencerede gömülü içeriğe kalan alan (winbar ve kenarlık hariç).
+fn content_pixel_size(grids: &Grids, win: WinId, cell: Size) -> Option<Size> {
+    if cell.width == 0 || cell.height == 0 {
+        return None;
+    }
+    let (grid, _) = grids
+        .placements
+        .iter()
+        .find(|(id, p)| p.visible && p.win == Some(win) && grids.grids.contains_key(id))?;
+    let rect = grids.content_rect(*grid, cell)?;
+    Some(Size {
+        width: rect.width as u32,
+        height: rect.height as u32,
+    })
 }

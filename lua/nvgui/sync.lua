@@ -15,6 +15,7 @@ local state = {
   hooks = {
     on_win_closed = nil,
     on_buf_wiped = nil,
+    on_sync = nil,
     get_surfaces = nil,
   },
 }
@@ -112,6 +113,9 @@ function M.set_hooks(hooks)
   if hooks.on_buf_wiped ~= nil then
     state.hooks.on_buf_wiped = hooks.on_buf_wiped
   end
+  if hooks.on_sync ~= nil then
+    state.hooks.on_sync = hooks.on_sync
+  end
   if hooks.get_config ~= nil then
     state.hooks.get_config = hooks.get_config
   end
@@ -198,6 +202,12 @@ function M.sync_wins()
     M.notify("win_closed", { win = win })
     safe_hook(state.hooks.on_win_closed, win)
   end
+  safe_hook(state.hooks.on_sync)
+end
+
+function M.buf_wiped(buf)
+  M.notify("buf_wiped", { buf = buf })
+  safe_hook(state.hooks.on_buf_wiped, buf)
 end
 
 function M.setup_autocmds()
@@ -257,8 +267,7 @@ function M.setup_autocmds()
       end
       vim.schedule(function()
         if not vim.api.nvim_buf_is_valid(buf) then
-          M.notify("buf_wiped", { buf = buf })
-          safe_hook(state.hooks.on_buf_wiped, buf)
+          M.buf_wiped(buf)
           M.sync_wins()
         end
       end)
