@@ -1,0 +1,13 @@
+nvgui - test sürümü (Linux x86_64, Wayland)
+
+Gerekenler: Neovim (0.13.0 ile denendi), Vulkan sürücüsü, libxkbcommon, glibc 2.36+ (ör. Fedora 38+, Debian 12+).
+Klasör yapısını bozma: bin/ ile share/ yan yana kalmalı.
+
+Çalıştır:   bin/nvgui --clean ornek.typ
+Kendi ayarlarınla:   bin/nvgui dosya
+
+:Nvgui typst       canlı önizleme (kaydetmeden güncellenir)
+:Nvgui triangle    RGBA üçgen
+:Nvgui run foot    Wayland uygulaması; i ile içine gir, Ctrl+\ ile çık
+
+Sorun olursa günlük:   NVGUI_LOG=debug bin/nvgui dosya 2> nvgui.log

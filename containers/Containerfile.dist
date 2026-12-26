@@ -1,0 +1,4 @@
+# Dağıtım derlemesi: eski glibc (2.36) ile linklenir, yeni sistemlerde de çalışır.
+FROM docker.io/library/rust:1-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev pkg-config binutils && rm -rf /var/lib/apt/lists/*
+WORKDIR /work

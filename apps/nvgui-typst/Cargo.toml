@@ -9,7 +9,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Dağıtım paketi: OpenSSL'i binary'ye gömer, hedefin sürümüne bağlı kalmaz.
+vendored-tls = ["dep:native-tls", "native-tls/vendored"]
+
 [dependencies]
+native-tls = { version = "0.2", optional = true }
 nvgui-core.workspace = true
 nvgui-ipc.workspace = true
 rmpv.workspace = true

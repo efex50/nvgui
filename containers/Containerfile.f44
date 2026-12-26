@@ -1,0 +1,5 @@
+# Dağıtım paketinin Fedora 44'te çalıştığını sınamak için.
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y install --setopt=install_weak_deps=False neovim foot sway grim mesa-vulkan-drivers vulkan-loader libxkbcommon dejavu-sans-mono-fonts python3 procps-ng unzip && dnf clean all
+RUN setcap -r /usr/bin/sway || true
+WORKDIR /work
