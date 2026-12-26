@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use nvgui_core::frame::CpuFrame;
+use nvgui_core::frame::{CpuFrame, DmabufFrame, DmabufSupport};
 use nvgui_core::geometry::{Point, Rect, Size};
 use nvgui_core::grid::Grids;
 use nvgui_core::id::{GridId, ImageKey, SurfaceRef};
@@ -125,6 +125,11 @@ impl WgpuRenderer {
             color_count: 0,
             cmds: Vec::new(),
         }
+    }
+
+    /// `None`: bu GPU DMA-BUF alamıyor, uygulamalar `wl_shm` kullanır.
+    pub fn dmabuf_support(&self) -> Option<DmabufSupport> {
+        self.ctx.dmabuf.clone()
     }
 
     pub fn set_font(&mut self, opts: Options) {
@@ -252,6 +257,24 @@ impl Renderer for WgpuRenderer {
             return Err(GpuError::DeviceLost);
         }
         self.textures.upload(
+            &self.ctx.device,
+            &self.ctx.queue,
+            &self.pipelines.tex_bgl,
+            &self.pipelines.image_sampler,
+            self.ctx.max_texture_dimension_2d,
+            frame,
+        )?;
+        if self.ctx.is_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        Ok(())
+    }
+
+    fn upload_dmabuf(&mut self, frame: &DmabufFrame) -> Result<(), GpuError> {
+        if self.ctx.is_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        self.textures.upload_dmabuf(
             &self.ctx.device,
             &self.ctx.queue,
             &self.pipelines.tex_bgl,

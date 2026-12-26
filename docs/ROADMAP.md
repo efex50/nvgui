@@ -2,7 +2,7 @@
 
 Her kilometre taşı kabul ölçütü geçmeden sonraki başlamaz. Tablo satırları ayrı ajanlara verilebilir; dosyalar çakışmaz. `Cargo.toml`, `Cargo.lock`, `lib.rs` ve `crates/core` tipleri yalnızca entegratörde değişir.
 
-**Durum (2026-12-26):** M0–M5 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. Sıradaki DMA-BUF. E1 (resim görüntüleyici) ve E2 (müzik ve video) en sonda.
+**Durum (2026-12-26):** M0–M5 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. DMA-BUF tamam (tek düzlemli RGB; `NVGUI_NO_DMABUF=1` kapatır). Sıradaki E1. E2 (müzik ve video) en sonda.
 
 ## M0 — Wayland fizibilitesi (geçiş kapısı)
 

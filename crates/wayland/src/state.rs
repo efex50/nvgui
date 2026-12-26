@@ -9,18 +9,21 @@ use std::{
     time::Instant,
 };
 
-use calloop::RegistrationToken;
+use calloop::{Interest, LoopHandle, RegistrationToken, channel::Sender};
 use nvgui_core::{
-    frame::CpuFrame,
+    frame::{
+        BufferLease, CpuFrame, DRM_FORMATS, DmabufFrame, DmabufImage, DmabufSupport, PixelLayout,
+    },
     geometry::{Point, Rect, Size},
     id::{ImageKey, PartId, SurfaceRef},
     input::{KeyEvent, PointerEvent},
 };
 use smithay::{
+    backend::allocator::{Buffer as _, Format, Fourcc, Modifier, dmabuf::Dmabuf},
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_kde_decoration,
-    delegate_output, delegate_seat, delegate_viewporter, delegate_xdg_decoration,
-    delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
+    delegate_kde_decoration, delegate_output, delegate_seat, delegate_viewporter,
+    delegate_xdg_decoration, delegate_xdg_shell,
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
@@ -52,10 +55,14 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, get_parent,
-            with_states, with_surface_tree_upward,
+            SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction, add_blocker,
+            add_pre_commit_hook, get_parent, with_states, with_surface_tree_upward,
         },
         cursor_shape::CursorShapeManagerState,
+        dmabuf::{
+            DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
+            get_dmabuf,
+        },
         output::{OutputHandler, OutputManagerState},
         selection::{
             SelectionHandler,
@@ -76,7 +83,7 @@ use smithay::{
 };
 
 use crate::{
-    SpawnSpec, WaylandEvent,
+    SpawnSpec, WaylandCmd, WaylandEvent,
     process::ChildProcess,
     runtime::{EventQueue, WaylandError},
     shm::{self, CopyError},
@@ -283,6 +290,12 @@ pub(crate) struct State {
     _viewporter_state: ViewporterState,
     _cursor_shape_state: CursorShapeManagerState,
 
+    dmabuf_state: DmabufState,
+    dmabuf: Option<DmabufSupport>,
+    display_handle: DisplayHandle,
+    loop_handle: LoopHandle<'static, Self>,
+    cmd_tx: Sender<WaylandCmd>,
+
     pub(crate) runtime_dir: PathBuf,
     pub(crate) events: Arc<EventQueue>,
     pending_callbacks_flag: Arc<std::sync::atomic::AtomicBool>,
@@ -299,11 +312,15 @@ pub(crate) struct State {
 }
 
 impl State {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         dh: &DisplayHandle,
         runtime_dir: PathBuf,
         output_size: Size,
         keymap: Option<String>,
+        dmabuf: Option<DmabufSupport>,
+        loop_handle: LoopHandle<'static, Self>,
+        cmd_tx: Sender<WaylandCmd>,
         events: Arc<EventQueue>,
         pending_callbacks_flag: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, WaylandError> {
@@ -311,6 +328,21 @@ impl State {
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(dh);
         let shm_state = ShmState::new::<Self>(dh, []);
+        let mut dmabuf_state = DmabufState::new();
+        if let Some(support) = &dmabuf {
+            let formats = support.formats.iter().filter_map(|&(code, modifier)| {
+                Some(Format {
+                    code: Fourcc::try_from(code).ok()?,
+                    modifier: Modifier::from(modifier),
+                })
+            });
+            match DmabufFeedbackBuilder::new(support.device, formats).build() {
+                Ok(feedback) => {
+                    dmabuf_state.create_global_with_default_feedback::<Self>(dh, &feedback);
+                }
+                Err(err) => tracing::warn!(error = %err, "DMA-BUF duyurulamadı"),
+            }
+        }
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
 
         let w = i32::try_from(output_size.width.max(1)).unwrap_or(1920);
@@ -352,6 +384,11 @@ impl State {
             compositor_state,
             xdg_shell_state,
             _xdg_decoration_state: xdg_decoration_state,
+            dmabuf_state,
+            dmabuf,
+            display_handle: dh.clone(),
+            loop_handle,
+            cmd_tx,
             kde_decoration_state: KdeDecorationState::new::<Self>(dh, KdeMode::Server),
             shm_state,
             _output_manager_state: output_manager_state,
@@ -1021,27 +1058,46 @@ impl State {
         buffer_scale: i32,
         is_toplevel: bool,
     ) {
-        let copy_res = shm::copy_shm_buffer(buffer);
-        // Sahipli belleğe kopyalama tamamlandıktan hemen sonra `wl_buffer.release`.
-        buffer.release();
-
-        let copied = match copy_res {
-            Ok(c) => c,
-            Err(CopyError::BadMap) => {
-                self.events.push(WaylandEvent::Failed(
-                    sref,
-                    "wl_shm tamponu okunamadı (SIGBUS)".to_owned(),
-                ));
-                return;
+        let content = match get_dmabuf(buffer) {
+            Ok(dmabuf) => {
+                let Some(image) = dmabuf_image(dmabuf) else {
+                    buffer.release();
+                    return;
+                };
+                let (buffer, cmd_tx) = (buffer.clone(), self.cmd_tx.clone());
+                let lease = BufferLease::new(move || {
+                    buffer.release();
+                    let _ = cmd_tx.send(WaylandCmd::Flush);
+                });
+                Content::Dmabuf(image, lease)
             }
-            Err(err) => {
-                tracing::warn!(surface = ?sref, error = %err, "wl_shm tamponu atlandı");
-                return;
+            Err(_) => {
+                let copy_res = shm::copy_shm_buffer(buffer);
+                // Sahipli belleğe kopyalama tamamlandıktan hemen sonra `wl_buffer.release`.
+                buffer.release();
+                match copy_res {
+                    Ok(c) => Content::Shm(c),
+                    Err(CopyError::BadMap) => {
+                        self.events.push(WaylandEvent::Failed(
+                            sref,
+                            "wl_shm tamponu okunamadı (SIGBUS)".to_owned(),
+                        ));
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(surface = ?sref, error = %err, "wl_shm tamponu atlandı");
+                        return;
+                    }
+                }
             }
         };
+        let layout = match &content {
+            Content::Shm(c) => c.layout,
+            Content::Dmabuf(image, _) => image.layout,
+        };
 
-        let buf_logical_w = (copied.layout.width as i32 / buffer_scale.max(1)).max(1);
-        let buf_logical_h = (copied.layout.height as i32 / buffer_scale.max(1)).max(1);
+        let buf_logical_w = (layout.width as i32 / buffer_scale.max(1)).max(1);
+        let buf_logical_h = (layout.height as i32 / buffer_scale.max(1)).max(1);
         with_states(wl_surface, |states| {
             let _ = ensure_viewport_valid(states, (buf_logical_w, buf_logical_h).into());
         });
@@ -1056,8 +1112,8 @@ impl State {
             };
             let prev_size = part.buffer_size;
             part.buffer_size = Some(Size {
-                width: copied.layout.width,
-                height: copied.layout.height,
+                width: layout.width,
+                height: layout.height,
             });
             part.buffer_scale = buffer_scale.max(1);
             part.seq = part.seq.wrapping_add(1);
@@ -1086,28 +1142,36 @@ impl State {
         // Mapped / Layout her zaman Frame'den önce gönderilir.
         self.emit_layout_if_changed(sref);
 
+        let key = ImageKey {
+            owner: sref,
+            part: part_id,
+        };
+        let copied = match content {
+            Content::Shm(copied) => copied,
+            Content::Dmabuf(image, lease) => {
+                self.events.push(WaylandEvent::Dmabuf(DmabufFrame {
+                    key,
+                    seq,
+                    image,
+                    lease,
+                }));
+                return;
+            }
+        };
         let damage = if size_changed {
             vec![nvgui_core::geometry::PixelRect {
                 x: 0,
                 y: 0,
-                width: copied.layout.width,
-                height: copied.layout.height,
+                width: layout.width,
+                height: layout.height,
             }]
         } else {
-            shm::convert_damage(
-                raw_damage,
-                copied.layout.width,
-                copied.layout.height,
-                buffer_scale,
-            )
+            shm::convert_damage(raw_damage, layout.width, layout.height, buffer_scale)
         };
         self.events.push(WaylandEvent::Frame(CpuFrame {
-            key: ImageKey {
-                owner: sref,
-                part: part_id,
-            },
+            key,
             seq,
-            layout: copied.layout,
+            layout,
             pixels: copied.pixels,
             damage,
         }));
@@ -1500,7 +1564,34 @@ impl CompositorHandler for State {
             .compositor_state
     }
 
-    fn new_surface(&mut self, _surface: &WlSurface) {}
+    fn new_surface(&mut self, surface: &WlSurface) {
+        // İstemcinin GPU işi bitmeden commit uygulanmaz (örtük eşzamanlama).
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            let dmabuf = with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                match attrs.pending().buffer.as_ref() {
+                    Some(BufferAssignment::NewBuffer(buffer)) => get_dmabuf(buffer).cloned().ok(),
+                    _ => None,
+                }
+            });
+            let (Some(dmabuf), Some(client)) = (dmabuf, surface.client()) else {
+                return;
+            };
+            let Ok((blocker, source)) = dmabuf.generate_blocker(Interest::READ) else {
+                return;
+            };
+            let added = state.loop_handle.insert_source(source, move |_, _, state| {
+                if let Some(data) = client.get_data::<ClientState>() {
+                    let dh = state.display_handle.clone();
+                    data.compositor_state.blocker_cleared(state, &dh);
+                }
+                Ok(())
+            });
+            if added.is_ok() {
+                add_blocker(surface, blocker);
+            }
+        });
+    }
 
     fn new_subsurface(&mut self, surface: &WlSurface, _parent: &WlSurface) {
         if let Some(sref) = surface_ref_of_wl(surface)
@@ -1643,6 +1734,63 @@ impl XdgShellHandler for State {
 
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+}
+
+impl DmabufHandler for State {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        let ok = self.dmabuf.as_ref().is_some_and(|support| {
+            dmabuf_image(&dmabuf).is_some_and(|image| {
+                let format = dmabuf.format();
+                support
+                    .formats
+                    .contains(&(format.code as u32, format.modifier.into()))
+                    && (support.can_import)(&image)
+            })
+        });
+        if ok {
+            let _ = notifier.successful::<Self>();
+        } else {
+            notifier.failed();
+        }
+    }
+}
+
+enum Content {
+    Shm(shm::CopiedBuffer),
+    Dmabuf(DmabufImage, BufferLease),
+}
+
+/// Tek düzlemli, düz yönlü ve biçimi bilinen tamponu renderer'ın diline çevirir.
+fn dmabuf_image(dmabuf: &Dmabuf) -> Option<DmabufImage> {
+    if dmabuf.num_planes() != 1 || dmabuf.y_inverted() {
+        return None;
+    }
+    let format = dmabuf.format();
+    let &(_, pixel, alpha) = DRM_FORMATS
+        .iter()
+        .find(|(code, ..)| *code == format.code as u32)?;
+    let size = dmabuf.size();
+    Some(DmabufImage {
+        layout: PixelLayout {
+            width: u32::try_from(size.w).ok()?,
+            height: u32::try_from(size.h).ok()?,
+            stride: dmabuf.strides().next()?,
+            format: pixel,
+            alpha,
+        },
+        fd: Arc::new(dmabuf.handles().next()?.try_clone_to_owned().ok()?),
+        offset: dmabuf.offsets().next()?,
+        modifier: format.modifier.into(),
+    })
 }
 
 impl ShmHandler for State {
@@ -1805,6 +1953,7 @@ impl TabletSeatHandler for State {}
 
 delegate_compositor!(State);
 delegate_xdg_shell!(State);
+delegate_dmabuf!(State);
 delegate_xdg_decoration!(State);
 delegate_kde_decoration!(State);
 delegate_global_dispatch!(State: [WlShm: ()] => ShmState);

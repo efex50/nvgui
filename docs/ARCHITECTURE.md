@@ -46,7 +46,7 @@ Nvim 0.13.0 ile ölçüldü. Waypipe'ın ağ maliyeti henüz ölçülmedi.
 
 11. **Pluginler Lua'da kalır.** Grafik çizen plugin = Lua eklentisi + harici üretici süreç. İkisi arasında nvgui'nin yorumlamadığı iki yönlü `Message` vardır. Üreticiye `Viewport` gider; uzun belgede yalnızca görünen bölge çizilir. Typst önizlemesi bunun ilk gerçek kullanıcısıdır.
 
-Bilerek ertelenenler: DMA-BUF, ses ve video akışı, VFS (SFTP/HTTP), `ext_tabline/cmdline/messages`, tiled canvas, C ABI, DRM/KMS, tek uzak uygulamayı yerel split'e alma (Ek 4 §49).
+Bilerek ertelenenler: çok düzlemli DMA-BUF (NV12) ve açık eşzamanlama, ses ve video akışı, VFS (SFTP/HTTP), `ext_tabline/cmdline/messages`, tiled canvas, C ABI, DRM/KMS, tek uzak uygulamayı yerel split'e alma (Ek 4 §49).
 
 ## 4. Crate'ler
 

@@ -4,11 +4,12 @@
 //! - Her SurfaceId'nin kendi dinleme soketi vardır; PID ile eşleştirme yoktur.
 //! - `wl_shm` içeriği commit'te sahipli belleğe kopyalanır, hemen ardından
 //!   `wl_buffer.release` gönderilir.
+//! - DMA-BUF kopyalanmaz; `wl_buffer.release` renderer kareyi bırakınca (`BufferLease`) gider.
 //! - Frame callback release'ten bağımsızdır: yalnızca `FrameTick` ile ve yalnızca
 //!   görünür surface'lere gönderilir.
 
 use nvgui_core::{
-    frame::CpuFrame,
+    frame::{CpuFrame, DmabufFrame},
     geometry::{Point, Rect, Size},
     id::{ImageKey, PartId, SurfaceRef},
     input::{KeyEvent, PointerEvent},
@@ -51,6 +52,8 @@ pub enum WaylandCmd {
     /// Host klavye düzen grubu (XKB locked layout indeksi, ör. tr=0, us=1).
     LayoutGroup(u32),
     FrameTick,
+    /// Bırakılan tamponların `release` iletilerini hemen gönder.
+    Flush,
     /// xdg close -> süre dolarsa kendi başlattığımız sürece SIGTERM.
     Close(SurfaceRef),
     Shutdown,
@@ -63,6 +66,8 @@ pub enum WaylandEvent {
     Layout(SurfaceRef, Vec<(PartId, Rect)>),
     /// ImageKey başına tek bekleyen karelik kutuya konur.
     Frame(CpuFrame),
+    /// GPU belleğindeki kare; aynı tek karelik kutuyu paylaşır.
+    Dmabuf(DmabufFrame),
     Title(SurfaceRef, String),
     /// Fare altındaki uygulamanın istediği imleç adı (CSS); `None` gizli.
     Cursor(Option<&'static str>),

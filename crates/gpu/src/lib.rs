@@ -1,13 +1,20 @@
 //! wgpu kaynaklarının tek sahibi. Yalnızca `Scene`, `Grids` ve `CpuFrame` tüketir;
 //! Neovim veya Wayland tipi görmez. Ana/render thread'inde yaşar.
 
-use nvgui_core::{frame::CpuFrame, geometry::Size, grid::Grids, id::SurfaceRef, scene::Scene};
+use nvgui_core::{
+    frame::{CpuFrame, DmabufFrame},
+    geometry::Size,
+    grid::Grids,
+    id::SurfaceRef,
+    scene::Scene,
+};
 
 mod atlas;
 mod boxdraw;
 mod cells;
 mod colr;
 mod device;
+mod dmabuf;
 mod offscreen;
 mod quad;
 mod renderer;
@@ -38,6 +45,8 @@ pub enum GpuError {
 /// Aynı renderer pencereye (yerel) ve offscreen texture'a (headless) çizer.
 pub trait Renderer {
     fn upload(&mut self, frame: &CpuFrame) -> Result<(), GpuError>;
+    /// İstemcinin GPU belleğindeki kareyi CPU'ya uğramadan kopyalar.
+    fn upload_dmabuf(&mut self, frame: &DmabufFrame) -> Result<(), GpuError>;
     fn render(
         &mut self,
         scene: &Scene,

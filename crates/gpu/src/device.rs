@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
-use nvgui_core::geometry::Size;
+use nvgui_core::{frame::DmabufSupport, geometry::Size};
 
-use crate::GpuError;
+use crate::{GpuError, dmabuf};
 
 /// Renderer font ayarları (`font_px` fiziksel pikseldir).
 #[derive(Debug, Clone, PartialEq)]
@@ -66,6 +66,7 @@ pub(crate) struct GpuContext {
     pub(crate) queue: wgpu::Queue,
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) max_texture_dimension_2d: u32,
+    pub(crate) dmabuf: Option<DmabufSupport>,
     pub(crate) lost: Arc<AtomicBool>,
 }
 
@@ -195,6 +196,16 @@ impl GpuContext {
         }))
         .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
 
+        let dmabuf = if std::env::var_os("NVGUI_NO_DMABUF").is_some() {
+            None
+        } else {
+            dmabuf::query_support(&adapter, &device, max_texture_dimension_2d)
+        };
+        tracing::info!(
+            formats = dmabuf.as_ref().map_or(0, |d| d.formats.len()),
+            "DMA-BUF desteği"
+        );
+
         let lost = Arc::new(AtomicBool::new(false));
         let lost_flag = Arc::clone(&lost);
         device.set_device_lost_callback(move |reason, message| {
@@ -207,6 +218,7 @@ impl GpuContext {
             queue,
             format,
             max_texture_dimension_2d,
+            dmabuf,
             lost,
         })
     }

@@ -92,6 +92,7 @@ fn start_compositor(rt: &Path, keymap: Option<String>) -> WaylandHandle {
             height: 600,
         },
         keymap,
+        dmabuf: None,
     })
     .expect("compositor başlatılamadı")
 }

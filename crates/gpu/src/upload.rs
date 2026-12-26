@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
-use nvgui_core::frame::{AlphaMode, CpuFrame, PixelFormat, PixelLayout};
+use nvgui_core::frame::{AlphaMode, CpuFrame, DmabufFrame, PixelFormat, PixelLayout};
 use nvgui_core::geometry::{PixelRect, Size};
 use nvgui_core::id::{ImageKey, SurfaceRef};
 
-use crate::GpuError;
+use crate::{GpuError, dmabuf};
 
 pub(crate) struct CachedTexture {
     pub(crate) texture: wgpu::Texture,
@@ -29,6 +29,7 @@ impl CachedTexture {
 pub(crate) struct TextureCache {
     entries: HashMap<ImageKey, CachedTexture>,
     scratch: Vec<u8>,
+    fences: dmabuf::FenceThread,
 }
 
 impl TextureCache {
@@ -57,51 +58,10 @@ impl TextureCache {
             return Ok(());
         }
 
-        let needs_recreate = match self.entries.get(&frame.key) {
-            None => true,
-            Some(existing) => {
-                existing.layout.width != frame.layout.width
-                    || existing.layout.height != frame.layout.height
-                    || existing.layout.format != frame.layout.format
-            }
-        };
-
-        if needs_recreate {
-            let tex_format = wgpu_format(frame.layout.format);
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("nvgui surface image"),
-                size: wgpu::Extent3d {
-                    width: frame.layout.width,
-                    height: frame.layout.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: tex_format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nvgui surface image bg"),
-                layout: tex_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                ],
-            });
-
+        if self.ensure_texture(device, tex_bgl, sampler, frame.key, frame.layout, frame.seq) {
             write_region(
                 queue,
-                &texture,
+                &self.entries[&frame.key].texture,
                 &frame.pixels,
                 frame.layout,
                 PixelRect {
@@ -112,27 +72,10 @@ impl TextureCache {
                 },
                 &mut self.scratch,
             );
-
-            self.entries.insert(
-                frame.key,
-                CachedTexture {
-                    texture,
-                    bind_group,
-                    layout: frame.layout,
-                    seq: frame.seq,
-                },
-            );
             return Ok(());
         }
 
-        let entry = self
-            .entries
-            .get_mut(&frame.key)
-            .expect("entry checked above");
-        entry.seq = frame.seq;
-        entry.layout.alpha = frame.layout.alpha;
-        entry.layout.stride = frame.layout.stride;
-
+        let entry = self.entries.get(&frame.key).expect("ensure_texture ekledi");
         for &rect in &frame.damage {
             if let Some(clipped) = clip_damage(rect, frame.layout.width, frame.layout.height) {
                 write_region(
@@ -147,20 +90,110 @@ impl TextureCache {
         }
         Ok(())
     }
+
+    pub(crate) fn upload_dmabuf(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex_bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        max_dim: u32,
+        frame: &DmabufFrame,
+    ) -> Result<(), GpuError> {
+        let layout = frame.image.layout;
+        validate_geometry(layout, max_dim)?;
+        if self
+            .entries
+            .get(&frame.key)
+            .is_some_and(|e| frame.seq <= e.seq)
+        {
+            return Ok(());
+        }
+        if self.ensure_texture(device, tex_bgl, sampler, frame.key, layout, frame.seq) {
+            tracing::debug!(key = ?frame.key, ?layout, modifier = frame.image.modifier, "ilk DMA-BUF karesi");
+        }
+        dmabuf::copy_into(
+            device,
+            queue,
+            &mut self.fences,
+            &frame.image,
+            frame.lease.clone(),
+            &self.entries[&frame.key].texture,
+            max_dim,
+        )
+    }
+
+    /// Girdiyi yeni kareye hazırlar; texture yeniden yaratıldıysa `true`.
+    fn ensure_texture(
+        &mut self,
+        device: &wgpu::Device,
+        tex_bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        key: ImageKey,
+        layout: PixelLayout,
+        seq: u64,
+    ) -> bool {
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.layout.width == layout.width
+            && entry.layout.height == layout.height
+            && entry.layout.format == layout.format
+        {
+            entry.seq = seq;
+            entry.layout = layout;
+            return false;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nvgui surface image"),
+            size: wgpu::Extent3d {
+                width: layout.width,
+                height: layout.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu_format(layout.format),
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nvgui surface image bg"),
+            layout: tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        self.entries.insert(
+            key,
+            CachedTexture {
+                texture,
+                bind_group,
+                layout,
+                seq,
+            },
+        );
+        true
+    }
 }
 
-fn wgpu_format(format: PixelFormat) -> wgpu::TextureFormat {
+pub(crate) fn wgpu_format(format: PixelFormat) -> wgpu::TextureFormat {
     match format {
         PixelFormat::Rgba8 | PixelFormat::Rgbx8 => wgpu::TextureFormat::Rgba8Unorm,
         PixelFormat::Bgra8 | PixelFormat::Bgrx8 => wgpu::TextureFormat::Bgra8Unorm,
     }
 }
 
-pub(crate) fn validate_layout(
-    layout: PixelLayout,
-    pixel_len: usize,
-    max_dim: u32,
-) -> Result<(), GpuError> {
+/// Boyut ve stride'ı doğrular, `stride * height` döner.
+pub(crate) fn validate_geometry(layout: PixelLayout, max_dim: u32) -> Result<u64, GpuError> {
     if layout.width == 0 || layout.height == 0 {
         return Err(GpuError::InvalidLayout(
             "görüntü boyutu sıfır olamaz".to_owned(),
@@ -182,9 +215,18 @@ pub(crate) fn validate_layout(
             layout.stride
         )));
     }
-    let needed = u64::from(layout.stride)
+    u64::from(layout.stride)
         .checked_mul(u64::from(layout.height))
-        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| GpuError::InvalidLayout("stride * height taştı".to_owned()))
+}
+
+pub(crate) fn validate_layout(
+    layout: PixelLayout,
+    pixel_len: usize,
+    max_dim: u32,
+) -> Result<(), GpuError> {
+    let needed = usize::try_from(validate_geometry(layout, max_dim)?)
+        .ok()
         .ok_or_else(|| GpuError::InvalidLayout("stride * height taştı".to_owned()))?;
     if pixel_len < needed {
         return Err(GpuError::InvalidLayout(format!(

@@ -252,6 +252,7 @@ fn spawn_exec_failure_emits_failed_and_cleans_socket() {
             height: 600,
         },
         keymap: None,
+        dmabuf: None,
     })
     .expect("compositor başlatılamadı");
 
@@ -294,6 +295,7 @@ fn foot_map_configure_hide_and_close() {
             height: 720,
         },
         keymap: None,
+        dmabuf: None,
     })
     .expect("compositor başlatılamadı");
 
@@ -453,6 +455,7 @@ fn foot_keyboard_input_and_repeat_ignored() {
             height: 600,
         },
         keymap: None,
+        dmabuf: None,
     })
     .expect("compositor başlatılamadı");
 
@@ -575,6 +578,7 @@ fn two_surfaces_are_isolated() {
             height: 720,
         },
         keymap: None,
+        dmabuf: None,
     })
     .expect("compositor başlatılamadı");
 
@@ -673,6 +677,7 @@ fn close_escalates_to_sigterm_for_non_wayland_child() {
             height: 480,
         },
         keymap: None,
+        dmabuf: None,
     })
     .expect("compositor başlatılamadı");
 
@@ -742,6 +747,7 @@ fn compositor_panic_emits_failed_kills_children_and_marks_not_alive() {
                 height: 600,
             },
             keymap: None,
+            dmabuf: None,
         },
         Arc::clone(&trigger),
     )
@@ -840,6 +846,7 @@ fn compositor_panic_without_surfaces_wakes_and_marks_not_alive() {
                 height: 480,
             },
             keymap: None,
+            dmabuf: None,
         },
         Arc::clone(&trigger),
     )

@@ -237,6 +237,7 @@ impl Session {
             waker: Arc::clone(&config.waker),
             output_size: config.output_size,
             keymap: config.keymap,
+            dmabuf: renderer.dmabuf_support(),
         }) {
             Ok(wl) => wl,
             Err(err) => {
@@ -1310,15 +1311,25 @@ impl Session {
                 self.parts.insert(sref.id, part_rects);
                 self.mark_scene_dirty_or_rebuild();
             }
-            WaylandEvent::Frame(frame) => {
-                let sref = frame.key.owner;
+            frame @ (WaylandEvent::Frame(_) | WaylandEvent::Dmabuf(_)) => {
+                let (key, layout) = match &frame {
+                    WaylandEvent::Frame(f) => (f.key, f.layout),
+                    WaylandEvent::Dmabuf(f) => (f.key, f.image.layout),
+                    _ => return,
+                };
+                let sref = key.owner;
                 if !self.table.is_current(sref) {
                     return;
                 }
                 let Some(buf) = self.table.buf_for_surface(sref.id) else {
                     return;
                 };
-                if let Err(err) = self.renderer.upload(&frame) {
+                let uploaded = match &frame {
+                    WaylandEvent::Frame(f) => self.renderer.upload(f),
+                    WaylandEvent::Dmabuf(f) => self.renderer.upload_dmabuf(f),
+                    _ => return,
+                };
+                if let Err(err) = uploaded {
                     if matches!(err, GpuError::DeviceLost) {
                         tracing::error!("GPU aygıtı kayboldu");
                         self.device_lost = true;
@@ -1342,13 +1353,13 @@ impl Session {
                     return;
                 }
                 let size = Size {
-                    width: frame.layout.width,
-                    height: frame.layout.height,
+                    width: layout.width,
+                    height: layout.height,
                 };
-                self.image_sizes.insert(frame.key, size);
+                self.image_sizes.insert(key, size);
                 let visible = if let Some(meta) = self.wayland_meta.get_mut(&sref) {
                     meta.has_frame = true;
-                    if frame.key.part == PartId(0) {
+                    if key.part == PartId(0) {
                         meta.buf_size = Some(size);
                     }
                     meta.visible

@@ -15,11 +15,11 @@ use std::{
 
 use calloop::{
     EventLoop, Interest, Mode, PostAction,
-    channel::{Channel, Event as ChannelEvent},
+    channel::{Channel, Event as ChannelEvent, Sender},
     generic::Generic,
     timer::{TimeoutAction, Timer},
 };
-use nvgui_core::geometry::Size;
+use nvgui_core::{frame::DmabufSupport, geometry::Size};
 use smithay::reexports::wayland_server::Display;
 
 use crate::{
@@ -33,6 +33,8 @@ pub(crate) fn run_loop(
     runtime_dir: PathBuf,
     output_size: Size,
     keymap: Option<String>,
+    dmabuf: Option<DmabufSupport>,
+    cmd_tx: Sender<WaylandCmd>,
     events: Arc<EventQueue>,
     pending_callbacks: Arc<AtomicBool>,
     cmd_rx: Channel<WaylandCmd>,
@@ -49,11 +51,21 @@ pub(crate) fn run_loop(
     };
     let dh = display.handle();
 
+    let mut event_loop: EventLoop<'static, State> = match EventLoop::try_new() {
+        Ok(el) => el,
+        Err(err) => {
+            let _ = init_tx.send(Err(WaylandError::EventLoop(err.to_string())));
+            return;
+        }
+    };
     let mut state = match State::new(
         &dh,
         runtime_dir,
         output_size,
         keymap,
+        dmabuf,
+        event_loop.handle(),
+        cmd_tx,
         events,
         pending_callbacks,
     ) {
@@ -64,13 +76,6 @@ pub(crate) fn run_loop(
         }
     };
 
-    let mut event_loop: EventLoop<'_, State> = match EventLoop::try_new() {
-        Ok(el) => el,
-        Err(err) => {
-            let _ = init_tx.send(Err(WaylandError::EventLoop(err.to_string())));
-            return;
-        }
-    };
     let loop_handle = event_loop.handle();
     let loop_signal = event_loop.get_signal();
 
@@ -211,6 +216,8 @@ pub(crate) fn run_loop(
                         }
                         state.frame_tick();
                     }
+                    // Döngünün sonunda zaten gönderilir.
+                    WaylandCmd::Flush => {}
                     WaylandCmd::Close(sref) => {
                         state.close_surface(sref);
                         arm_timer = true;

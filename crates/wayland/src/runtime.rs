@@ -17,7 +17,7 @@ use std::{
 
 use calloop::channel;
 use nvgui_core::{
-    frame::CpuFrame,
+    frame::{CpuFrame, DmabufFrame, DmabufSupport},
     geometry::{PixelRect, Size},
     id::ImageKey,
 };
@@ -32,6 +32,8 @@ pub struct Config {
     pub output_size: Size,
     /// İsteğe bağlı XKB keymap metni (XKB_KEYMAP_FORMAT_TEXT_V1).
     pub keymap: Option<String>,
+    /// `None`: istemcilere yalnızca `wl_shm` sunulur.
+    pub dmabuf: Option<DmabufSupport>,
 }
 
 #[derive(Debug, Error)]
@@ -93,10 +95,15 @@ pub(crate) struct EventQueue {
     waker: Arc<dyn Fn() + Send + Sync>,
 }
 
+enum PendingFrame {
+    Cpu(CpuFrame),
+    Dmabuf(DmabufFrame),
+}
+
 #[derive(Default)]
 struct QueueInner {
     events: VecDeque<WaylandEvent>,
-    frames: HashMap<ImageKey, CpuFrame>,
+    frames: HashMap<ImageKey, PendingFrame>,
     frame_order: VecDeque<ImageKey>,
 }
 
@@ -109,17 +116,20 @@ impl EventQueue {
     }
 
     pub(crate) fn push(&self, event: WaylandEvent) {
+        // Atlanan karenin tamponu kilit bırakıldıktan sonra düşer.
+        let mut replaced = None;
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match event {
                 WaylandEvent::Frame(mut new_frame) => {
                     let key = new_frame.key;
-                    if let Some(old) = inner.frames.get_mut(&key) {
-                        let same_layout = old.layout.width == new_frame.layout.width
+                    if let Some(slot) = inner.frames.get_mut(&key) {
+                        if let PendingFrame::Cpu(old) = slot
+                            && old.layout.width == new_frame.layout.width
                             && old.layout.height == new_frame.layout.height
                             && old.layout.format == new_frame.layout.format
-                            && old.layout.alpha == new_frame.layout.alpha;
-                        if same_layout {
+                            && old.layout.alpha == new_frame.layout.alpha
+                        {
                             let mut merged = std::mem::take(&mut old.damage);
                             shm::merge_damage(
                                 &mut merged,
@@ -129,6 +139,7 @@ impl EventQueue {
                             );
                             new_frame.damage = merged;
                         } else {
+                            // Yerleşim değişti ya da atlanan kare DMA-BUF'tı: tümünü yükle.
                             new_frame.damage = vec![PixelRect {
                                 x: 0,
                                 y: 0,
@@ -136,15 +147,23 @@ impl EventQueue {
                                 height: new_frame.layout.height,
                             }];
                         }
-                        *old = new_frame;
+                        *slot = PendingFrame::Cpu(new_frame);
                     } else {
-                        inner.frames.insert(key, new_frame);
+                        inner.frames.insert(key, PendingFrame::Cpu(new_frame));
+                        inner.frame_order.push_back(key);
+                    }
+                }
+                WaylandEvent::Dmabuf(frame) => {
+                    let key = frame.key;
+                    replaced = inner.frames.insert(key, PendingFrame::Dmabuf(frame));
+                    if replaced.is_none() {
                         inner.frame_order.push_back(key);
                     }
                 }
                 other => inner.events.push_back(other),
             }
         }
+        drop(replaced);
         // Waker mutex dışında çağrılır; böylece içeriden `try_recv` deadlock yapmaz.
         (self.waker)();
     }
@@ -160,7 +179,10 @@ impl EventQueue {
         }
         while let Some(key) = inner.frame_order.pop_front() {
             if let Some(frame) = inner.frames.remove(&key) {
-                return Some(WaylandEvent::Frame(frame));
+                return Some(match frame {
+                    PendingFrame::Cpu(f) => WaylandEvent::Frame(f),
+                    PendingFrame::Dmabuf(f) => WaylandEvent::Dmabuf(f),
+                });
             }
         }
         None
@@ -227,6 +249,8 @@ fn start_inner(
     let initialized_for_thread = Arc::clone(&initialized);
     let output_size = config.output_size;
     let keymap = config.keymap;
+    let dmabuf = config.dmabuf;
+    let cmd_tx_for_state = cmd_tx.clone();
 
     let thread = thread::Builder::new()
         .name("nvgui-wayland".to_owned())
@@ -241,6 +265,8 @@ fn start_inner(
                     runtime_dir,
                     output_size,
                     keymap,
+                    dmabuf,
+                    cmd_tx_for_state,
                     events_for_thread,
                     pending_callbacks_for_thread,
                     cmd_rx,

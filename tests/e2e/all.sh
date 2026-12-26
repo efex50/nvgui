@@ -22,6 +22,7 @@ workspace.sh
 session.sh
 tty.sh
 remote.sh
+dmabuf.sh
 "
 
 # Argüman verilirse yalnızca o senaryolar: all.sh popup workspace

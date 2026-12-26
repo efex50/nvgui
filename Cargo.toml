@@ -26,6 +26,8 @@ crossbeam-channel = "0.5"
 rmpv = "1.3"
 rustix = { version = "1.1", features = ["net", "fs", "mm", "process"] }
 wgpu = "31.0.1"
+# wgpu-hal ile aynı sürüm olmalı.
+ash = { version = "0.38", default-features = false }
 cosmic-text = "0.19"
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "wayland-dlopen", "rwh_06"] }
 calloop = "0.14"

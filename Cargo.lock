@@ -2148,8 +2148,10 @@ dependencies = [
 name = "nvgui-gpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "cosmic-text",
  "nvgui-core",
+ "rustix 1.1.7",
  "skrifa 0.40.0",
  "thiserror 2.0.24",
  "tiny-skia",

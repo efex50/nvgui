@@ -75,6 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             height: 600,
         },
         keymap: None,
+        dmabuf: None,
     })?;
 
     let sref = SurfaceRef {
