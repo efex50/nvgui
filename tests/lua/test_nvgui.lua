@@ -608,7 +608,7 @@ test("commands: GUI bağlı değilken anlaşılır hata", function()
   assert_eq(#lifecycle.list(), 0, "bağlı değilken surface oluşmamalı")
 end)
 
-test("commands: open, run, canvas, triangle, list, close ve tamamlama", function()
+test("commands: open, run, canvas, triangle, typst, list, close ve tamamlama", function()
   reset_env()
   nvgui._attach(21, {})
 
@@ -676,7 +676,7 @@ test("commands: open, run, canvas, triangle, list, close ve tamamlama", function
 
   -- tamamlama
   local sub_all = commands.complete("", "Nvgui ", 6)
-  assert_eq(#sub_all, 6)
+  assert_eq(#sub_all, 7)
   local sub_tr = commands.complete("tr", "Nvgui tr", 8)
   assert_eq(#sub_tr, 1)
   assert_eq(sub_tr[1], "triangle")

@@ -1,11 +1,17 @@
 //! Başlatma, çalışma dizini doğrulaması, olay kuyruğu ve dış tutamaç.
 
 use std::{
+    any::Any,
     collections::{HashMap, VecDeque},
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -46,6 +52,7 @@ pub enum WaylandError {
 pub struct WaylandHandle {
     cmd_tx: channel::Sender<WaylandCmd>,
     events: Arc<EventQueue>,
+    alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -56,6 +63,11 @@ impl WaylandHandle {
 
     pub fn try_recv(&self) -> Option<WaylandEvent> {
         self.events.pop()
+    }
+
+    /// Compositor thread'i çalışıyorsa `true`; kapandıysa veya paniklediyse `false`.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 }
 
@@ -145,27 +157,90 @@ impl EventQueue {
     }
 }
 
+struct AliveGuard {
+    alive: Arc<AtomicBool>,
+    initialized: Arc<AtomicBool>,
+    waker: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        if self.initialized.load(Ordering::Acquire) {
+            (self.waker)();
+        }
+    }
+}
+
+pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "bilinmeyen panik".to_owned()
+    }
+}
+
 pub fn start(config: Config) -> Result<WaylandHandle, WaylandError> {
+    start_inner(
+        config,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn start_with_panic_trigger(
+    config: Config,
+    panic_on_tick: Arc<AtomicBool>,
+) -> Result<WaylandHandle, WaylandError> {
+    start_inner(config, Some(panic_on_tick))
+}
+
+fn start_inner(
+    config: Config,
+    #[cfg(test)] panic_on_tick: Option<Arc<AtomicBool>>,
+) -> Result<WaylandHandle, WaylandError> {
     let runtime_dir = ensure_runtime_dir(&config.runtime_dir)?;
+    let waker = Arc::clone(&config.waker);
     let events = Arc::new(EventQueue::new(config.waker));
     let (cmd_tx, cmd_rx) = channel::channel::<WaylandCmd>();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WaylandError>>(1);
+    let alive = Arc::new(AtomicBool::new(true));
+    let initialized = Arc::new(AtomicBool::new(false));
 
     let events_for_thread = Arc::clone(&events);
+    let alive_for_thread = Arc::clone(&alive);
+    let initialized_for_thread = Arc::clone(&initialized);
     let output_size = config.output_size;
     let keymap = config.keymap;
 
     let thread = thread::Builder::new()
         .name("nvgui-wayland".to_owned())
         .spawn(move || {
-            server::run_loop(
-                runtime_dir,
-                output_size,
-                keymap,
-                events_for_thread,
-                cmd_rx,
-                init_tx,
-            );
+            let _guard = AliveGuard {
+                alive: alive_for_thread,
+                initialized: Arc::clone(&initialized_for_thread),
+                waker,
+            };
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                server::run_loop(
+                    runtime_dir,
+                    output_size,
+                    keymap,
+                    events_for_thread,
+                    cmd_rx,
+                    init_tx,
+                    initialized_for_thread,
+                    #[cfg(test)]
+                    panic_on_tick,
+                );
+            }));
+            if let Err(payload) = res {
+                let msg = panic_message(payload);
+                tracing::error!(panic = %msg, "compositor thread'i beklenmedik şekilde panikledi");
+            }
         })
         .map_err(|e| WaylandError::SpawnThread(e.to_string()))?;
 
@@ -173,6 +248,7 @@ pub fn start(config: Config) -> Result<WaylandHandle, WaylandError> {
         Ok(Ok(())) => Ok(WaylandHandle {
             cmd_tx,
             events,
+            alive,
             thread: Some(thread),
         }),
         Ok(Err(err)) => {
