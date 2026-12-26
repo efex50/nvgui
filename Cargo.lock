@@ -2209,6 +2209,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvgui-pdf"
+version = "0.1.0"
+dependencies = [
+ "libloading",
+ "nvgui-core",
+ "nvgui-ipc",
+ "rmpv",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "nvgui-present"
 version = "0.1.0"
 dependencies = [
