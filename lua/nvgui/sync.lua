@@ -91,6 +91,7 @@ local function attach_response()
     protocol_version = state.protocol_version,
     uis = list_ui_chans(),
     surfaces = collect_surfaces(),
+    config = state.hooks.get_config and state.hooks.get_config() or nil,
   }
 end
 
@@ -110,6 +111,9 @@ function M.set_hooks(hooks)
   end
   if hooks.on_buf_wiped ~= nil then
     state.hooks.on_buf_wiped = hooks.on_buf_wiped
+  end
+  if hooks.get_config ~= nil then
+    state.hooks.get_config = hooks.get_config
   end
   if hooks.get_surfaces ~= nil then
     state.hooks.get_surfaces = hooks.get_surfaces

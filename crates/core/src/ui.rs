@@ -117,6 +117,14 @@ pub struct ModeInfo {
 }
 
 /// `lua/nvgui` köprüsünden gelen bildirimler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputConfig {
+    /// Neovim tuş gösterimiyle kaçış dizileri.
+    pub escape: Vec<String>,
+    pub escape_timeout_ms: u64,
+    pub click_to_focus: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LuaEvent {
     WinBuf {
@@ -155,4 +163,6 @@ pub enum LuaEvent {
     Focus {
         buf: BufId,
     },
+    /// `setup()` ayarlarının GUI'yi ilgilendiren kısmı.
+    Config(InputConfig),
 }

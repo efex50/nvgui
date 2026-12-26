@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use nvgui_core::build::{SceneInput, build_scene};
+use nvgui_core::escape::{default_sequences, parse_sequence};
 use nvgui_core::geometry::{Point, Rect, Size};
 use nvgui_core::grid::Grids;
 use nvgui_core::hit::{Hit, hit_test};
@@ -17,7 +18,7 @@ use nvgui_core::router::{BTN_LEFT, InputRouter, Route};
 use nvgui_core::scene::{Draw, Scene};
 use nvgui_core::surface::{SurfaceKind, SurfaceState};
 use nvgui_core::table::SurfaceTable;
-use nvgui_core::ui::{LuaEvent, UiOp};
+use nvgui_core::ui::{InputConfig, LuaEvent, UiOp};
 use nvgui_core::viewport::ViewportState;
 use nvgui_gpu::{
     GpuError, Offscreen, Options as GpuOptions, Renderer, WgpuRenderer, WindowSurface,
@@ -614,6 +615,12 @@ impl Session {
                 tracing::info!(?foreign, "bağlı diğer UI kanalları (takeover M4'te)");
             }
         }
+        if let Some(config) = map_get(map, "config")
+            .and_then(Value::as_map)
+            .and_then(|m| nvgui_nvim::parse_input_config(m))
+        {
+            self.apply_input_config(&config);
+        }
         let Some(surfaces) = map_get(map, "surfaces").and_then(Value::as_array) else {
             return;
         };
@@ -675,7 +682,25 @@ impl Session {
                 zoom,
             } => self.handle_lua_viewport(win, scroll_x, scroll_y, zoom),
             LuaEvent::Focus { buf } => self.handle_lua_focus(buf),
+            LuaEvent::Config(config) => self.apply_input_config(&config),
         }
+    }
+
+    fn apply_input_config(&mut self, config: &InputConfig) {
+        self.router.set_click_to_focus(config.click_to_focus);
+        let mut escapes = Vec::new();
+        for notation in &config.escape {
+            match parse_sequence(notation) {
+                Some(seq) => escapes.push(seq),
+                None => tracing::warn!(notation, "tanınmayan kaçış tuşu yok sayıldı"),
+            }
+        }
+        if escapes.is_empty() {
+            // Klavyeyle çıkış yolu hep kalsın.
+            escapes = default_sequences();
+        }
+        self.router
+            .set_escapes(escapes, Duration::from_millis(config.escape_timeout_ms));
     }
 
     fn handle_redraw(&mut self, ops: Vec<UiOp>) {
@@ -2056,6 +2081,8 @@ impl Engine for Session {
             SessionEvent::Timer => {
                 let now = Instant::now();
                 self.poll_processes(now);
+                let routes = self.router.tick(now);
+                self.apply_routes(routes);
                 if self.has_visible_wayland_callbacks()
                     && now >= self.last_frame_tick + self.frame_interval
                     && let Some(wl) = &self.wayland
@@ -2087,6 +2114,9 @@ impl Engine for Session {
             }
         }
         if let Some(d) = self.init_poll_at {
+            push(d);
+        }
+        if let Some(d) = self.router.escape_deadline() {
             push(d);
         }
         if self.has_visible_wayland_callbacks() {

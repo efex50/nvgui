@@ -83,7 +83,8 @@ local function reset_env()
 
   -- Varsayılan ayarlara dön.
   nvgui.setup({
-    escape = "<C-\\>",
+    escape = { "<C-\\>", "<Esc><Esc>" },
+    escape_timeout = 300,
     click_to_focus = true,
     keymaps = true,
     handlers = {},
@@ -606,6 +607,28 @@ test("commands: GUI bağlı değilken anlaşılır hata", function()
     assert_true(ui_notices[1].msg:find("bağlı değil") ~= nil, "anlaşılır hata mesajı: " .. ui_notices[1].msg)
   end
   assert_eq(#lifecycle.list(), 0, "bağlı değilken surface oluşmamalı")
+end)
+
+test("ayarlar GUI'ye iletilir: attach yanıtı ve sonradan setup()", function()
+  reset_env()
+  local snap = nvgui._attach(77)
+  assert_eq(snap.config.escape[2], "<Esc><Esc>")
+  assert_eq(snap.config.click_to_focus, true)
+  recorded = {}
+  nvgui.setup({ escape = "jk", escape_timeout = 200, click_to_focus = false })
+  local seen
+  for _, n in ipairs(recorded) do
+    if n.kind == "config" then
+      seen = n.payload
+    end
+  end
+  assert(seen, "config bildirimi bekleniyordu")
+  assert_eq(seen.escape[1], "jk")
+  assert_eq(#seen.escape, 1)
+  assert_eq(seen.escape_timeout, 200)
+  assert_eq(seen.click_to_focus, false)
+  assert(not pcall(nvgui.setup, { escape = {} }))
+  assert(not pcall(nvgui.setup, { escape_timeout = -1 }))
 end)
 
 test("commands: open, run, canvas, triangle, typst, list, close ve tamamlama", function()

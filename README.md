@@ -15,12 +15,20 @@ target/release/nvgui --clean belge.typ
 |---|---|
 | `:Nvgui typst` | Canlı typst önizlemesi (kaydetmeden güncellenir) |
 | `:Nvgui triangle` | RGBA üçgen, canvas testi |
-| `:Nvgui run <program>` | Wayland uygulamasını split'te açar; `i` ile içine gir, `Ctrl+\` ile çık |
+| `:Nvgui run <program>` | Wayland uygulamasını split'te açar; `i` ile içine gir, `Esc Esc` ya da `Ctrl+\` ile çık |
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — kararlar, sahiplik, protokoller
 - [docs/ROADMAP.md](docs/ROADMAP.md) — kilometre taşları ve iş paketleri
 - [AGENTS.md](AGENTS.md) — kod yazan ajanlar için kurallar
 - `../docs/` — bu tasarımın dayandığı beş özgün plan. Çelişkide `ARCHITECTURE.md` geçerlidir.
+
+Ayarlar (`init.lua`):
+
+```lua
+pcall(function()
+  require("nvgui").setup({ escape = { "<Esc><Esc>" }, escape_timeout = 300 })
+end)
+```
 
 ## Derleme
 

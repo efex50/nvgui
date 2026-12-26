@@ -2,7 +2,7 @@
 
 use nvgui_core::{
     id::{BufId, WinId},
-    ui::LuaEvent,
+    ui::{InputConfig, LuaEvent},
 };
 use rmpv::Value;
 
@@ -46,6 +46,7 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
         "focus" => LuaEvent::Focus {
             buf: BufId(get_i64(payload, "buf")?),
         },
+        "config" => LuaEvent::Config(parse_input_config(payload)?),
         other => {
             tracing::debug!(kind = other, "skipping unknown nvgui lua notification");
             return None;
@@ -53,6 +54,15 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
     };
 
     Some(ev)
+}
+
+/// `config` bildirimi ve `_attach` yanıtındaki `config` alanı aynı biçimdedir.
+pub fn parse_input_config(map: &[(Value, Value)]) -> Option<InputConfig> {
+    Some(InputConfig {
+        escape: get_argv(map, "escape")?,
+        escape_timeout_ms: get_u64(map, "escape_timeout")?,
+        click_to_focus: map_get(map, "click_to_focus")?.as_bool()?,
+    })
 }
 
 fn map_get<'a>(map: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {

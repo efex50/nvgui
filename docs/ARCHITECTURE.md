@@ -100,7 +100,7 @@ Aynı anda iki görünüm sunulmaz: ölçümde float konumları kaybolduğu içi
 
 ## 7. Girdi
 
-- Kaçış tuşu varsayılan `Ctrl+\`, ayarlanabilir. Uygulamaya iletilmez, bırakma olayı da süzülür.
+- Kaçış varsayılan `Esc Esc` ve `Ctrl+\`; `setup({ escape = {...}, escape_timeout = 300 })` ile değişir. Uygulamaya iletilmez, bırakma olayı da süzülür. Dizinin ilk tuşu en fazla `escape_timeout` ms tutulur; dizi tamamlanmazsa sırası bozulmadan uygulamaya gider.
 - Mod veya odak değişince ve bağlantı kopunca eski hedefin basılı tuşları bırakılır.
 - Düğme basılıyken fare, basıldığı hedefe kilitlidir.
 - Tuş olayı fiziksel kod, keysym ve metni ayrı taşır. Wayland seat'i host'un XKB keymap'ini kullanır; Türkçe düzen, AltGr ve ölü tuşlar buna bağlıdır. winit'in bu keymap'i verip vermediği M0'da doğrulanacak.

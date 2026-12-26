@@ -41,7 +41,8 @@ local function normalize_handlers(raw)
 end
 
 local config = {
-  escape = "<C-\\>",
+  escape = { "<C-\\>", "<Esc><Esc>" },
+  escape_timeout = 300,
   click_to_focus = true,
   keymaps = true,
   handlers = normalize_handlers(nil),
@@ -57,6 +58,29 @@ local function keymaps_enabled(kind)
   return true
 end
 
+--- `escape` tek bir gösterim ya da gösterim listesi olabilir.
+local function normalize_escape(raw)
+  local list = type(raw) == "string" and { raw } or raw
+  if type(list) ~= "table" or #list == 0 then
+    error("nvgui: escape bir tuş gösterimi ya da boş olmayan bir liste olmalı", 3)
+  end
+  for _, notation in ipairs(list) do
+    if type(notation) ~= "string" or notation == "" then
+      error("nvgui: escape içindeki her öğe tuş gösterimi olmalı", 3)
+    end
+  end
+  return vim.deepcopy(list)
+end
+
+--- GUI tarafında uygulanan ayarlar.
+local function gui_config()
+  return {
+    escape = vim.deepcopy(config.escape),
+    escape_timeout = config.escape_timeout,
+    click_to_focus = config.click_to_focus and true or false,
+  }
+end
+
 local function wire()
   sync.set_protocol_version(M.protocol_version)
   sync.set_hooks({
@@ -67,6 +91,7 @@ local function wire()
       canvas._on_buf_wiped(buf)
       lifecycle._on_buf_wiped(buf)
     end,
+    get_config = gui_config,
     get_surfaces = function()
       return lifecycle.get_surfaces()
     end,
@@ -89,7 +114,14 @@ function M.setup(opts)
   end
   opts = opts or {}
   if opts.escape ~= nil then
-    config.escape = opts.escape
+    config.escape = normalize_escape(opts.escape)
+  end
+  if opts.escape_timeout ~= nil then
+    local ms = sync.to_int(opts.escape_timeout)
+    if not ms or ms < 0 then
+      error("nvgui: escape_timeout milisaniye cinsinden, 0 veya büyük olmalı", 2)
+    end
+    config.escape_timeout = ms
   end
   if opts.click_to_focus ~= nil then
     config.click_to_focus = opts.click_to_focus
@@ -101,6 +133,7 @@ function M.setup(opts)
     config.handlers = normalize_handlers(opts.handlers)
   end
   wire()
+  sync.notify("config", gui_config())
   return M
 end
 

@@ -8,6 +8,7 @@ mkdir -p "$ROOT_OUT"
 
 SCENARIOS="
 foot.sh
+escape.sh
 apps.sh
 idle_cpu.sh
 modes.sh

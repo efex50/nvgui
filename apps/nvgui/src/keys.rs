@@ -1,6 +1,7 @@
 //! winit 0.30 girdi olaylarının platformdan bağımsız `nvgui_core::input` tiplerine çevrimi.
 
 use nvgui_core::input::{KeyEvent, Modifiers, PointerEvent};
+use nvgui_core::keysym::char_to_xkb_name;
 use winit::event::{ElementState, KeyEvent as WinitKeyEvent, MouseButton, MouseScrollDelta};
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -247,78 +248,4 @@ fn dead_key_xkb(ch: char) -> &'static str {
         '˝' => "dead_doubleacute",
         _ => "dead_circumflex",
     }
-}
-
-fn char_to_xkb_name(ch: char) -> String {
-    let known = match ch {
-        ' ' => "space",
-        '!' => "exclam",
-        '"' => "quotedbl",
-        '#' => "numbersign",
-        '$' => "dollar",
-        '%' => "percent",
-        '&' => "ampersand",
-        '\'' => "apostrophe",
-        '(' => "parenleft",
-        ')' => "parenright",
-        '*' => "asterisk",
-        '+' => "plus",
-        ',' => "comma",
-        '-' => "minus",
-        '.' => "period",
-        '/' => "slash",
-        ':' => "colon",
-        ';' => "semicolon",
-        '<' => "less",
-        '=' => "equal",
-        '>' => "greater",
-        '?' => "question",
-        '@' => "at",
-        '[' => "bracketleft",
-        '\\' => "backslash",
-        ']' => "bracketright",
-        '^' => "asciicircum",
-        '_' => "underscore",
-        '`' => "grave",
-        '{' => "braceleft",
-        '|' => "bar",
-        '}' => "braceright",
-        '~' => "asciitilde",
-        'ä' => "adiaeresis",
-        'Ä' => "Adiaeresis",
-        'ö' => "odiaeresis",
-        'Ö' => "Odiaeresis",
-        'ü' => "udiaeresis",
-        'Ü' => "Udiaeresis",
-        'ç' => "ccedilla",
-        'Ç' => "Ccedilla",
-        'ğ' => "gbreve",
-        'Ğ' => "Gbreve",
-        'ş' => "scedilla",
-        'Ş' => "Scedilla",
-        'ı' => "idotless",
-        'İ' => "Iabovedot",
-        'ß' => "ssharp",
-        '€' => "EuroSign",
-        '£' => "sterling",
-        '§' => "section",
-        '°' => "degree",
-        'â' => "acircumflex",
-        'Â' => "Acircumflex",
-        'ê' => "ecircumflex",
-        'Ê' => "Ecircumflex",
-        'î' => "icircumflex",
-        'Î' => "Icircumflex",
-        'ô' => "ocircumflex",
-        'Ô' => "Ocircumflex",
-        'û' => "ucircumflex",
-        'Û' => "Ucircumflex",
-        'é' => "eacute",
-        'É' => "Eacute",
-        'è' => "egrave",
-        'È' => "Egrave",
-        _ if ch.is_ascii_alphanumeric() => return ch.to_string(),
-        _ => return format!("U{:04X}", ch as u32),
-    };
-    known.to_owned()
 }

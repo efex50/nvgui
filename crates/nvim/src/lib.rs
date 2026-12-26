@@ -31,6 +31,6 @@ pub mod rpc;
 mod transport;
 
 pub use key::{MouseAction, MouseButton, nvim_key, nvim_mouse};
-pub use lua::parse_lua_notification;
+pub use lua::{parse_input_config, parse_lua_notification};
 pub use redraw::{RedrawParser, parse_redraw};
 pub use rpc::{NvimClient, NvimError};

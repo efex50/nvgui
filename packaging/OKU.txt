@@ -8,6 +8,6 @@ Kendi ayarlarınla:   bin/nvgui dosya
 
 :Nvgui typst       canlı önizleme (kaydetmeden güncellenir)
 :Nvgui triangle    RGBA üçgen
-:Nvgui run foot    Wayland uygulaması; i ile içine gir, Ctrl+\ ile çık
+:Nvgui run foot    Wayland uygulaması; i ile içine gir, Esc Esc (ya da Ctrl+\) ile çık
 
 Sorun olursa günlük:   NVGUI_LOG=debug bin/nvgui dosya 2> nvgui.log

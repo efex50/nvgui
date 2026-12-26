@@ -6,36 +6,13 @@ use crate::id::{GridId, ImageKey, SurfaceId};
 use crate::input::{InputMode, InputTarget, KeyEvent, Modifiers, PlatformEvent, PointerEvent};
 use crate::surface::SurfaceKind;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+pub use crate::escape::EscapeKey;
+use crate::escape::{DEFAULT_ESCAPE_TIMEOUT, EscapeSequence, default_sequences, is_modifier_key};
 
 /// Linux evdev `BTN_LEFT`.
 pub const BTN_LEFT: u32 = 0x110;
-
-/// Passthrough modundan Neovim moduna dönen kaçış tuşu (varsayılan `Ctrl+\`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EscapeKey {
-    pub keysym: String,
-    pub modifiers: Modifiers,
-}
-
-impl Default for EscapeKey {
-    fn default() -> Self {
-        Self {
-            keysym: "backslash".to_owned(),
-            modifiers: Modifiers {
-                ctrl: true,
-                shift: false,
-                alt: false,
-                logo: false,
-            },
-        }
-    }
-}
-
-impl EscapeKey {
-    pub fn matches(&self, key: &KeyEvent) -> bool {
-        key.keysym == self.keysym && key.modifiers == self.modifiers
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Route {
@@ -117,7 +94,11 @@ fn pointer_route(target: InputTarget, local: Point, event: PointerEvent) -> Rout
 pub struct InputRouter {
     mode: InputMode,
     keyboard_focus: Option<ImageKey>,
-    escape: EscapeKey,
+    escapes: Vec<EscapeSequence>,
+    escape_timeout: Duration,
+    /// Bir kaçış dizisinin başı olabilecek, henüz uygulamaya iletilmemiş tuş olayları.
+    held: Vec<KeyEvent>,
+    held_until: Option<Instant>,
     click_to_focus: bool,
     surface_kinds: HashMap<SurfaceId, SurfaceKind>,
     pressed_keys: Vec<PressedKey>,
@@ -137,7 +118,10 @@ impl InputRouter {
         Self {
             mode: InputMode::Neovim,
             keyboard_focus: None,
-            escape: EscapeKey::default(),
+            escapes: default_sequences(),
+            escape_timeout: DEFAULT_ESCAPE_TIMEOUT,
+            held: Vec::new(),
+            held_until: None,
             click_to_focus: true,
             surface_kinds: HashMap::new(),
             pressed_keys: Vec::new(),
@@ -148,16 +132,27 @@ impl InputRouter {
     }
 
     pub fn with_escape_key(mut self, escape: EscapeKey) -> Self {
-        self.escape = escape;
+        self.escapes = vec![vec![escape]];
         self
     }
 
-    pub fn set_escape_key(&mut self, escape: EscapeKey) {
-        self.escape = escape;
+    pub fn set_escapes(&mut self, escapes: Vec<EscapeSequence>, timeout: Duration) {
+        self.escapes = escapes;
+        self.escape_timeout = timeout;
     }
 
-    pub fn escape_key(&self) -> &EscapeKey {
-        &self.escape
+    /// Tutulan tuşların uygulamaya iletileceği an; `tick` bu anda çağrılmalı.
+    pub fn escape_deadline(&self) -> Option<Instant> {
+        self.held_until
+    }
+
+    /// Süresi dolan tutulmuş tuşları uygulamaya iletir.
+    pub fn tick(&mut self, now: Instant) -> Vec<Route> {
+        if self.held_until.is_some_and(|t| now >= t) {
+            self.flush_held()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn set_click_to_focus(&mut self, enabled: bool) {
@@ -208,6 +203,7 @@ impl InputRouter {
         }
 
         if self.keyboard_focus.is_some_and(|k| k.owner.id == surface) {
+            self.clear_held();
             self.keyboard_focus = None;
             routes.push(Route::KeyboardFocus(None));
             if self.mode == InputMode::Passthrough {
@@ -246,8 +242,21 @@ impl InputRouter {
     }
 
     pub fn handle(&mut self, event: &PlatformEvent, hit: Option<Hit>) -> Vec<Route> {
+        self.handle_at(event, hit, Instant::now())
+    }
+
+    pub fn handle_at(
+        &mut self,
+        event: &PlatformEvent,
+        hit: Option<Hit>,
+        now: Instant,
+    ) -> Vec<Route> {
         match event {
-            PlatformEvent::Key(key) => self.handle_key(key),
+            PlatformEvent::Key(key) => {
+                let mut routes = self.tick(now);
+                routes.extend(self.handle_key(key, now));
+                routes
+            }
             PlatformEvent::Pointer(pointer) => self.handle_pointer(*pointer, hit),
             PlatformEvent::Focus(false) => self.handle_focus_lost(),
             PlatformEvent::Focus(true) => Vec::new(),
@@ -290,7 +299,7 @@ impl InputRouter {
         if self.mode == new_mode && self.keyboard_focus == new_focus {
             return Vec::new();
         }
-        let mut routes = Vec::new();
+        let mut routes = self.flush_held();
         self.release_all_keys(&mut routes);
         if self.keyboard_focus != new_focus {
             self.keyboard_focus = new_focus;
@@ -304,7 +313,7 @@ impl InputRouter {
     }
 
     fn handle_focus_lost(&mut self) -> Vec<Route> {
-        let mut routes = Vec::new();
+        let mut routes = self.flush_held();
         self.release_all_keys(&mut routes);
         self.swallowed_escapes.clear();
         if let Some(grab) = self.pointer_grab.take() {
@@ -329,7 +338,110 @@ impl InputRouter {
             .any(|(evdev, keysym)| same_key(*evdev, keysym, key))
     }
 
-    fn handle_key(&mut self, key: &KeyEvent) -> Vec<Route> {
+    fn clear_held(&mut self) {
+        self.held.clear();
+        self.held_until = None;
+    }
+
+    fn flush_held(&mut self) -> Vec<Route> {
+        self.held_until = None;
+        let mut routes = Vec::new();
+        for key in std::mem::take(&mut self.held) {
+            if key.pressed {
+                routes.extend(self.forward_to_surface(&key));
+            } else {
+                routes.extend(self.forward_release(&key));
+            }
+        }
+        routes
+    }
+
+    fn forward_to_surface(&mut self, key: &KeyEvent) -> Option<Route> {
+        let target = self.keyboard_focus?;
+        self.record_pressed(key, KeyTarget::Surface(target));
+        Some(Route::SurfaceKey {
+            target,
+            key: key.clone(),
+        })
+    }
+
+    /// Bırakmayı tuşun basıldığı hedefe iletir.
+    fn forward_release(&mut self, key: &KeyEvent) -> Option<Route> {
+        let pos = self
+            .pressed_keys
+            .iter()
+            .position(|p| same_key(p.evdev, &p.keysym, key))?;
+        Some(match self.pressed_keys.swap_remove(pos).target {
+            KeyTarget::Neovim => Route::NvimInput(key.clone()),
+            KeyTarget::Surface(target) => Route::SurfaceKey {
+                target,
+                key: key.clone(),
+            },
+        })
+    }
+
+    fn is_held_down(&self, key: &KeyEvent) -> bool {
+        self.held
+            .iter()
+            .rfind(|h| same_key(h.evdev, &h.keysym, key))
+            .is_some_and(|h| h.pressed)
+    }
+
+    fn swallow_release(&mut self, key: &KeyEvent) {
+        if !self.is_swallowed_escape(key) {
+            self.swallowed_escapes.push((key.evdev, key.keysym.clone()));
+        }
+    }
+
+    fn passthrough_press(&mut self, key: &KeyEvent, now: Instant) -> Vec<Route> {
+        let mut routes = Vec::new();
+        loop {
+            let typed: Vec<&KeyEvent> = self.held.iter().filter(|h| h.pressed).collect();
+            let count = typed.len();
+            // Şimdiye kadar tutulan tuşlarla başlayan diziler.
+            let candidates: Vec<&EscapeSequence> = self
+                .escapes
+                .iter()
+                .filter(|seq| {
+                    seq.len() > count && seq.iter().zip(&typed).all(|(want, got)| want.matches(got))
+                })
+                .collect();
+            let matching = || candidates.iter().filter(|seq| seq[count].matches(key));
+
+            if matching().any(|seq| seq.len() == count + 1) {
+                let down: Vec<KeyEvent> = self
+                    .held
+                    .iter()
+                    .filter(|h| h.pressed && self.is_held_down(h))
+                    .cloned()
+                    .collect();
+                self.clear_held();
+                for pressed in down.iter().chain([key]) {
+                    self.swallow_release(pressed);
+                }
+                routes.extend(self.transition_focus_and_mode(InputMode::Neovim, None));
+                return routes;
+            }
+            if matching().next().is_some() {
+                self.held.push(key.clone());
+                self.held_until = Some(now + self.escape_timeout);
+                return routes;
+            }
+            // Dizinin sıradaki tuşu değiştirici istiyorsa (ör. <C-x><C-c>) Ctrl'e basmak bozmaz.
+            let modifier_expected = is_modifier_key(&key.keysym)
+                && candidates
+                    .iter()
+                    .any(|seq| seq[count].modifiers != Modifiers::default());
+            if self.held.is_empty() || modifier_expected {
+                routes.extend(self.forward_to_surface(key));
+                return routes;
+            }
+            // Dizi bozuldu: tutulanları sırayla ilet, bu tuşu baştan değerlendir.
+            routes.extend(self.flush_held());
+        }
+    }
+
+    fn handle_key(&mut self, key: &KeyEvent, now: Instant) -> Vec<Route> {
         if key.pressed {
             if key.repeat {
                 if self.is_swallowed_escape(key) || self.mode == InputMode::Passthrough {
@@ -344,20 +456,7 @@ impl InputRouter {
             }
 
             if self.mode == InputMode::Passthrough {
-                if self.escape.matches(key) {
-                    self.swallowed_escapes
-                        .retain(|(evdev, keysym)| !same_key(*evdev, keysym, key));
-                    self.swallowed_escapes.push((key.evdev, key.keysym.clone()));
-                    return self.transition_focus_and_mode(InputMode::Neovim, None);
-                }
-                let Some(target) = self.keyboard_focus else {
-                    return Vec::new();
-                };
-                self.record_pressed(key, KeyTarget::Surface(target));
-                return vec![Route::SurfaceKey {
-                    target,
-                    key: key.clone(),
-                }];
+                return self.passthrough_press(key, now);
             }
 
             self.record_pressed(key, KeyTarget::Neovim);
@@ -374,22 +473,11 @@ impl InputRouter {
             return Vec::new();
         }
 
-        if let Some(pos) = self
-            .pressed_keys
-            .iter()
-            .position(|p| same_key(p.evdev, &p.keysym, key))
-        {
-            let pressed = self.pressed_keys.swap_remove(pos);
-            return vec![match pressed.target {
-                KeyTarget::Neovim => Route::NvimInput(key.clone()),
-                KeyTarget::Surface(target) => Route::SurfaceKey {
-                    target,
-                    key: key.clone(),
-                },
-            }];
+        if self.is_held_down(key) {
+            self.held.push(key.clone());
+            return Vec::new();
         }
-
-        Vec::new()
+        self.forward_release(key).into_iter().collect()
     }
 
     fn record_pressed(&mut self, key: &KeyEvent, target: KeyTarget) {
@@ -904,5 +992,104 @@ mod tests {
                 event: PointerEvent::Leave,
             }]
         );
+    }
+
+    fn passthrough_router() -> (InputRouter, ImageKey) {
+        let mut router = InputRouter::new();
+        let surf = img_key(2);
+        router.set_keyboard_focus(Some(surf));
+        router.set_mode(InputMode::Passthrough);
+        (router, surf)
+    }
+
+    fn esc(pressed: bool) -> KeyEvent {
+        key_event(1, "Escape", Modifiers::default(), pressed, false)
+    }
+
+    fn press(router: &mut InputRouter, key: KeyEvent, now: Instant) -> Vec<Route> {
+        router.handle_at(&PlatformEvent::Key(key), None, now)
+    }
+
+    fn surface_keys(routes: &[Route]) -> Vec<(String, bool)> {
+        routes
+            .iter()
+            .filter_map(|r| match r {
+                Route::SurfaceKey { key, .. } => Some((key.keysym.clone(), key.pressed)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn double_escape_leaves_without_reaching_the_app() {
+        let (mut router, _) = passthrough_router();
+        let t = Instant::now();
+        assert!(press(&mut router, esc(true), t).is_empty());
+        assert!(press(&mut router, esc(false), t).is_empty());
+        let out = press(&mut router, esc(true), t + Duration::from_millis(100));
+        assert_eq!(
+            out,
+            vec![
+                Route::KeyboardFocus(None),
+                Route::ModeChanged(InputMode::Neovim)
+            ]
+        );
+        assert!(press(&mut router, esc(false), t).is_empty());
+        assert_eq!(router.escape_deadline(), None);
+        // Artık Neovim modunda: Esc Neovim'e gider.
+        assert_eq!(
+            press(&mut router, esc(true), t),
+            vec![Route::NvimInput(esc(true))]
+        );
+    }
+
+    #[test]
+    fn single_escape_is_delivered_after_timeout() {
+        let (mut router, _) = passthrough_router();
+        let t = Instant::now();
+        press(&mut router, esc(true), t);
+        press(&mut router, esc(false), t);
+        let deadline = router.escape_deadline().unwrap();
+        assert!(router.tick(deadline - Duration::from_millis(1)).is_empty());
+        let out = router.tick(deadline);
+        assert_eq!(
+            surface_keys(&out),
+            vec![("Escape".to_owned(), true), ("Escape".to_owned(), false)]
+        );
+        // Süre dolduktan sonraki Esc yeni bir dizidir.
+        assert!(press(&mut router, esc(true), deadline).is_empty());
+        assert_eq!(router.mode(), InputMode::Passthrough);
+    }
+
+    #[test]
+    fn another_key_flushes_held_escape_first() {
+        let (mut router, _) = passthrough_router();
+        let t = Instant::now();
+        press(&mut router, esc(true), t);
+        press(&mut router, esc(false), t);
+        // vim'de Esc ardından ':' : Shift, Esc'ten önce uygulamaya ulaşmamalı.
+        let shift = key_event(42, "Shift_L", Modifiers::default(), true, false);
+        let out = press(&mut router, shift, t);
+        assert_eq!(
+            surface_keys(&out),
+            vec![
+                ("Escape".to_owned(), true),
+                ("Escape".to_owned(), false),
+                ("Shift_L".to_owned(), true)
+            ]
+        );
+        assert_eq!(router.mode(), InputMode::Passthrough);
+    }
+
+    #[test]
+    fn held_escape_is_released_on_host_focus_loss() {
+        let (mut router, _) = passthrough_router();
+        press(&mut router, esc(true), Instant::now());
+        let out = router.handle(&PlatformEvent::Focus(false), None);
+        assert_eq!(
+            surface_keys(&out),
+            vec![("Escape".to_owned(), true), ("Escape".to_owned(), false)]
+        );
+        assert_eq!(router.escape_deadline(), None);
     }
 }
