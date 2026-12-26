@@ -180,12 +180,15 @@ end
 
 local function build_argv(self, sock_path)
   local argv = { self._cmd }
-  if self._kind == "audio" then
+  if self.kind == "audio" then
     argv[#argv + 1] = "--no-video"
     argv[#argv + 1] = "--idle"
     argv[#argv + 1] = "--no-terminal"
   else
     argv[#argv + 1] = "--force-window"
+    -- Boyutu Neovim penceresi belirler; mpv videoya göre büyütüp taşırmasın.
+    argv[#argv + 1] = "--auto-window-resize=no"
+    argv[#argv + 1] = "--keepaspect-window=no"
     argv[#argv + 1] = "--idle"
     argv[#argv + 1] = "--no-terminal"
     argv[#argv + 1] = "--osc=no"

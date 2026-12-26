@@ -20,6 +20,8 @@ Kalıcı oturum (pencereyi kapatsan da uygulamalar yaşar):
 
 Resim: bin/nvgui resim.png  ya da içeride  :Nvgui image dosya   (0 sığdır, 1 %100, +/- yakınlaştır)
 
+Müzik ve video (sudo dnf install mpv):  :Nvgui music <klasör>    :Nvgui video <dosya>
+
 Uzak oturum (iki tarafta waypipe, sunucuda bu klasör ~/opt/nvgui altında):
   bin/nvgui --connect ssh://sunucu/is
 

@@ -28,6 +28,8 @@ Kalıcı oturum: `nvgui --session is` pencereyi kapatsan da yaşar, aynı komut 
 
 Resimler: `:Nvgui image [dosya]` ya da resim dosyasını açmak yeterli (PNG, JPEG, WebP, GIF, BMP; SVG metin olarak açılır, komutla görüntülenir). `0` sığdırır, `1` %100, `+`/`-` ve `hjkl`/oklar gezdirir. Telescope önizlemesi: `require('telescope').load_extension('nvgui')`. Ayar: `image = { auto_open = true, telescope = true }`. Başka eklentiler `require('nvgui.image').attach(win, yol)` kullanır.
 
+Müzik ve video (`mpv` gerekir): `:Nvgui music <dosya|dizin|m3u>` düzenlenebilir bir çalma listesi açar; `dd`/`p` listeyi değiştirir, `:w liste.m3u` kaydeder, `q` ile pencere kapanınca müzik sürer. `:Nvgui music pause|next|prev|stop|volume N|seek N` her yerden çalışır; statusline için `require('nvgui.music').status()`. `:Nvgui video <dosya|url>`: `<Space>` duraklat, `h`/`l` 5 sn, `H`/`L` 60 sn, `j`/`k` ses, `[`/`]` hız, `a` ses izi, `v`/`J` altyazı, `c` bölüm, `f` tam ekran, `q` kapat. Ayar: `mpv = { cmd = "mpv", args = {}, pause_hidden = true }`.
+
 Uzak oturum: `nvgui --connect ssh://sunucu/is`. İki tarafta `waypipe`, sunucuda ayrıca nvgui (`~/opt/nvgui`, `PATH` ya da `--remote-nvgui <yol>`) gerekir. Uygulamalar sunucuda çalışır; bağlantı koparsa kendiliğinden yeniden bağlanır, pencereyi kapatmak oturumu bitirmez. Ses taşınmaz.
 
 Ayarlar (`init.lua`):
