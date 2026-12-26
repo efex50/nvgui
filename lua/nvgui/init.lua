@@ -129,6 +129,10 @@ function M._on_message(buf, data)
   return canvas._on_message(buf, data)
 end
 
+function M._on_viewport(win, scroll_x, scroll_y, zoom)
+  return canvas._on_viewport(win, scroll_x, scroll_y, zoom)
+end
+
 function M.canvas(opts)
   return canvas.new(opts)
 end

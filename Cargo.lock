@@ -1049,6 +1049,7 @@ dependencies = [
  "nvgui-session",
  "tracing",
  "tracing-subscriber",
+ "wayland-client",
  "winit",
 ]
 
@@ -1120,7 +1121,10 @@ dependencies = [
  "nvgui-ipc",
  "nvgui-nvim",
  "nvgui-wayland",
+ "rmpv",
+ "rustix 1.1.7",
  "tracing",
+ "wgpu",
 ]
 
 [[package]]

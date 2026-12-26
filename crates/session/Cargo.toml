@@ -18,3 +18,6 @@ nvgui-wayland.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 crossbeam-channel.workspace = true
+rmpv.workspace = true
+rustix.workspace = true
+wgpu.workspace = true

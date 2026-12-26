@@ -53,6 +53,27 @@ impl ViewportState {
             scroll: vp.scroll,
         }
     }
+
+    /// Kaydırmayı `[0, content - window / zoom]` aralığına kırpar.
+    /// `content` veya `window` boşsa ya da içerik pencereye sığıyorsa kaydırma `0` olur.
+    pub fn clamped_to(self, content: Size, window: Size) -> Self {
+        let vp = self.normalized();
+        if content.width == 0 || content.height == 0 || window.width == 0 || window.height == 0 {
+            return Self {
+                scroll: Point::default(),
+                zoom: vp.zoom,
+            };
+        }
+        let max_x = (content.width as f32 - window.width as f32 / vp.zoom).max(0.0);
+        let max_y = (content.height as f32 - window.height as f32 / vp.zoom).max(0.0);
+        Self {
+            scroll: Point {
+                x: vp.scroll.x.clamp(0.0, max_x),
+                y: vp.scroll.y.clamp(0.0, max_y),
+            },
+            zoom: vp.zoom,
+        }
+    }
 }
 
 /// İçeriği en-boy oranını koruyarak `container` içine sığdırıp ortalayan dönüşüm.
@@ -152,5 +173,49 @@ mod tests {
         );
         assert_eq!(tall.scale, 0.5);
         assert_eq!(tall.origin, Point { x: 150.0, y: 0.0 });
+    }
+
+    #[test]
+    fn clamped_to_bounds_scroll_by_content_minus_window_over_zoom() {
+        let content = Size {
+            width: 800,
+            height: 600,
+        };
+        let window = Size {
+            width: 400,
+            height: 400,
+        };
+
+        let vp = ViewportState::new(Point { x: -20.0, y: 900.0 }, 1.0);
+        assert_eq!(
+            vp.clamped_to(content, window),
+            ViewportState {
+                scroll: Point { x: 0.0, y: 200.0 },
+                zoom: 1.0,
+            }
+        );
+
+        let zoomed = ViewportState::new(Point { x: 700.0, y: 500.0 }, 2.0);
+        assert_eq!(
+            zoomed.clamped_to(content, window),
+            ViewportState {
+                scroll: Point { x: 600.0, y: 400.0 },
+                zoom: 2.0,
+            }
+        );
+
+        let small = ViewportState::new(Point { x: 50.0, y: 50.0 }, 0.5);
+        assert_eq!(
+            small.clamped_to(content, window),
+            ViewportState {
+                scroll: Point { x: 0.0, y: 0.0 },
+                zoom: 0.5,
+            }
+        );
+
+        assert_eq!(
+            vp.clamped_to(Size::default(), window).scroll,
+            Point::default()
+        );
     }
 }

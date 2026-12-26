@@ -111,6 +111,23 @@ local function set_viewport(buf, win, scroll_x, scroll_y, zoom)
   return true
 end
 
+local function scroll_at_mouse(obj, dx, dy)
+  local ok, pos = pcall(vim.fn.getmousepos)
+  if ok and type(pos) == "table" then
+    local w = sync.to_int(pos.winid)
+    if w and w > 0 and vim.api.nvim_win_is_valid(w) then
+      local b = vim.api.nvim_win_get_buf(w)
+      local entry = lifecycle.get(b)
+      if entry and entry.kind == "canvas" then
+        local vp = get_or_init_vp(b, w)
+        set_viewport(b, w, vp.scroll_x + dx, vp.scroll_y + dy, vp.zoom)
+        return
+      end
+    end
+  end
+  obj:pan(dx, dy)
+end
+
 local function install_keymaps(obj)
   if not keymaps_enabled_fn() then
     return
@@ -158,16 +175,16 @@ local function install_keymaps(obj)
     obj:reset()
   end, "nvgui canvas: sıfırla")
   map("<ScrollWheelUp>", function()
-    obj:pan(0, -PAN_STEP * vim.v.count1)
+    scroll_at_mouse(obj, 0, -PAN_STEP * vim.v.count1)
   end, "nvgui canvas: teker yukarı")
   map("<ScrollWheelDown>", function()
-    obj:pan(0, PAN_STEP * vim.v.count1)
+    scroll_at_mouse(obj, 0, PAN_STEP * vim.v.count1)
   end, "nvgui canvas: teker aşağı")
   map("<ScrollWheelLeft>", function()
-    obj:pan(-PAN_STEP * vim.v.count1, 0)
+    scroll_at_mouse(obj, -PAN_STEP * vim.v.count1, 0)
   end, "nvgui canvas: teker sola")
   map("<ScrollWheelRight>", function()
-    obj:pan(PAN_STEP * vim.v.count1, 0)
+    scroll_at_mouse(obj, PAN_STEP * vim.v.count1, 0)
   end, "nvgui canvas: teker sağa")
 end
 
@@ -313,6 +330,28 @@ function M._on_message(buf, data)
   end
   lifecycle.emit(entry.buf, "message", data)
   return true
+end
+
+--- GUI tarafından kırpılmış viewport değeri geri bildirildiğinde çağrılır.
+function M._on_viewport(win, scroll_x, scroll_y, zoom)
+  local id = sync.to_int(win)
+  if not id or not is_finite(scroll_x) or not is_finite(scroll_y) or not is_finite(zoom) or zoom <= 0 then
+    return false
+  end
+  for _, map in pairs(viewports) do
+    if map[id] ~= nil then
+      map[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
+      return true
+    end
+  end
+  if vim.api.nvim_win_is_valid(id) then
+    local buf = vim.api.nvim_win_get_buf(id)
+    if lifecycle.get(buf) then
+      ensure_buf_viewports(buf)[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
+      return true
+    end
+  end
+  return false
 end
 
 function M._on_win_closed(win)

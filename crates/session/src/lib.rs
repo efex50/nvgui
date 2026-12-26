@@ -8,6 +8,16 @@ use nvgui_nvim::NvimEvent;
 use nvgui_wayland::WaylandEvent;
 use std::time::Instant;
 
+mod canvas;
+mod session;
+
+#[cfg(test)]
+mod tests;
+
+pub use nvgui_gpu::{GpuError, Offscreen};
+pub use nvgui_nvim::Endpoint;
+pub use session::{Session, SessionConfig, Waker};
+
 #[derive(Debug)]
 pub enum SessionEvent {
     Nvim(NvimEvent),
