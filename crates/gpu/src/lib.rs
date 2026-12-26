@@ -3,6 +3,23 @@
 
 use nvgui_core::{frame::CpuFrame, geometry::Size, grid::Grids, id::SurfaceRef, scene::Scene};
 
+mod atlas;
+mod boxdraw;
+mod cells;
+mod device;
+mod offscreen;
+mod quad;
+mod renderer;
+mod text;
+mod upload;
+
+#[cfg(test)]
+mod tests;
+
+pub use device::{Options, SurfaceFrame, WindowSurface};
+pub use offscreen::Offscreen;
+pub use renderer::WgpuRenderer;
+
 #[derive(Debug, thiserror::Error)]
 pub enum GpuError {
     #[error("uygun GPU adaptörü yok: {0}")]
@@ -12,6 +29,8 @@ pub enum GpuError {
     /// Tek surface'i Failed yapar, oturumu kapatmaz.
     #[error("texture sınırı aşıldı: {0:?}")]
     TooLarge(Size),
+    #[error("geçersiz piksel yerleşimi: {0}")]
+    InvalidLayout(String),
 }
 
 /// Aynı renderer pencereye (yerel) ve offscreen texture'a (headless) çizer.
