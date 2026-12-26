@@ -2,7 +2,20 @@
 
 Neovim'i çalışma alanı yöneticisi olarak kullanan GUI. Wayland uygulamaları (PDF, video, tarayıcı) ve piksel canvas'ları Neovim split'lerinin içinde, buffer olarak yaşar. Rust, wgpu ve Smithay ile yazılır.
 
-**Durum:** tasarım ve derlenen iskelet. Tipler ve arayüzler var, davranış yok.
+**Durum:** M0, M1 ve M2 kabul testlerini geçti. Kalıcı oturum, uzaktan kullanım (M4–M5) ve M3 henüz yok.
+
+## Deneme
+
+```sh
+scripts/host cargo build --release -p nvgui -p nvgui-typst -p nvgui-canvas-triangle
+target/release/nvgui --clean belge.typ
+```
+
+| Komut | İş |
+|---|---|
+| `:Nvgui typst` | Canlı typst önizlemesi (kaydetmeden güncellenir) |
+| `:Nvgui triangle` | RGBA üçgen, canvas testi |
+| `:Nvgui run <program>` | Wayland uygulamasını split'te açar; `i` ile içine gir, `Ctrl+\` ile çık |
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — kararlar, sahiplik, protokoller
 - [docs/ROADMAP.md](docs/ROADMAP.md) — kilometre taşları ve iş paketleri
@@ -15,4 +28,10 @@ Neovim'i çalışma alanı yöneticisi olarak kullanan GUI. Wayland uygulamalar�
 scripts/dev cargo test --workspace   # podman, ek kurulum gerekmez
 ```
 
-Host'ta derlemek için `libxkbcommon-devel` gerekir (Fedora). Onsuz kütüphaneler derlenir ama compositor içeren binary linklenmez.
+Host'ta `scripts/host cargo ...` kullanın; `libxkbcommon-devel` kurulu değilse link için geçici bir bağ üretir.
+
+Gerçek pencere kabul testleri (ekransız Sway, podman içinde):
+
+```sh
+scripts/dev cargo build --workspace && scripts/dev tests/e2e/all.sh
+```
