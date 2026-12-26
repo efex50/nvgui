@@ -43,6 +43,7 @@ nvim_cmd "$SOCK" "set splitright"
 
 # 1) PDF'te ikinci sayfaya geç, pencereyi kapat, aç: aynı sayfa.
 two_pages "$OUT/iki.pdf"
+nvim_lua "$SOCK" "require('nvgui').setup({ handlers = { pdf = { 'zathura' } } })"
 nvim_cmd "$SOCK" "Nvgui open $OUT/iki.pdf"
 wait_for 10 python3 "$E2E_DIR/nvim_rpc.py" "$SOCK" wait_lua "return require('nvgui').list()[1].state == 'Ready'"
 sleep 0.6

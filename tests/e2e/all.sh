@@ -25,6 +25,7 @@ remote.sh
 dmabuf.sh
 image.sh
 media.sh
+pdf.sh
 "
 
 # Argüman verilirse yalnızca o senaryolar: all.sh popup workspace

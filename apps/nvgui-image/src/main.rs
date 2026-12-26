@@ -405,6 +405,8 @@ fn run_live(args: &Args) -> Result<(), String> {
 
     let mut deferred_iter = deferred_events.into_iter();
     loop {
+        // Sonucu almadan ÖNCE okunur: iş ikisinin arasında biterse kısa bekleyip yeniden bakarız.
+        let decoding = worker.has_pending();
         if let Some(outcome) = worker.try_recv_latest() {
             match outcome.result {
                 Ok(loaded) => {
@@ -485,7 +487,7 @@ fn run_live(args: &Args) -> Result<(), String> {
         let event = if let Some(ev) = deferred_iter.next() {
             Some(ev)
         } else {
-            let wait = if worker.has_pending() || (dirty && visible) {
+            let wait = if decoding || (dirty && visible) {
                 Some(POLL_DECODE)
             } else if visible
                 && let Some(deadline) = active.as_ref().and_then(ActiveMedia::next_deadline)

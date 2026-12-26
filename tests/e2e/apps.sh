@@ -41,6 +41,7 @@ wait_for_nvgui_win
 nvim_cmd "$SOCK" "set splitright"
 
 # 1) zathura ile PDF aç.
+nvim_lua "$SOCK" "require('nvgui').setup({ handlers = { pdf = { 'zathura' } } })"
 nvim_cmd "$SOCK" "Nvgui open $PDF"
 wait_for 10 python3 "$E2E_DIR/nvim_rpc.py" "$SOCK" wait_lua "
 local l = require('nvgui').list()

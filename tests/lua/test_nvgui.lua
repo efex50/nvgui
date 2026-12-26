@@ -631,25 +631,64 @@ test("ayarlar GUI'ye iletilir: attach yanıtı ve sonradan setup()", function()
   assert(not pcall(nvgui.setup, { escape_timeout = -1 }))
 end)
 
+test("open: türü uzantıdan ve içerikten seçer", function()
+  reset_env()
+  nvgui.setup({ handlers = {} })
+  local open = require("nvgui.open")
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir)
+  local function file(name, data)
+    local f = assert(io.open(dir .. "/" .. name, "wb"))
+    f:write(data)
+    f:close()
+    return dir .. "/" .. name
+  end
+  assert_eq(open.kind(dir), "directory")
+  assert_eq(open.kind(file("a.PNG", "x")), "image")
+  assert_eq(open.kind(file("uzantisiz", "\137PNG\r\n\26\n\0")), "image")
+  assert_eq(open.kind(file("belge", "%PDF-1.7\n\0")), "pdf")
+  assert_eq(open.kind(file("a.mkv", "")), "video")
+  assert_eq(open.kind(file("a.flac", "")), "music")
+  assert_eq(open.kind(file("kod.ts", "const a = 1\n")), "text")
+  assert_eq(open.kind(file("yayin.ts", "G\0\1")), "video")
+  assert_eq(open.kind(file("arsiv", "ab\0c")), "binary")
+  assert_eq(open.kind(file("bos", "")), "text")
+
+  -- Metin GUI olmadan da açılır; ters tırnak kabukta çalışmaz, `%` ve `#` açılmaz.
+  local odd = file("a `touch " .. "x`%#.txt", "merhaba\n")
+  vim.cmd("Show " .. odd)
+  assert_eq(vim.api.nvim_buf_get_name(0), odd)
+  assert_eq(vim.api.nvim_buf_get_lines(0, 0, 1, false)[1], "merhaba")
+
+  -- Resim GUI ister; bağlıyken geçerli pencerede görüntüleyici açar.
+  ui_notices = {}
+  vim.cmd("Show " .. dir .. "/uzantisiz")
+  assert_true(ui_notices[1].msg:find("bağlı değil") ~= nil)
+  nvgui._attach(21, {})
+  recorded = {}
+  vim.cmd("Show " .. dir .. "/uzantisiz")
+  assert_eq(filter_events("create_canvas")[1].payload.argv[1]:match("[^/]+$"), "nvgui-image")
+  ui_notices = {}
+  vim.cmd("Show " .. dir .. "/yok.png")
+  assert_true(ui_notices[1].msg:find("dosya yok") ~= nil)
+
+  -- Bilinmeyen ikili dosya ve web adresi sistem uygulamasına gider.
+  local opened, orig = {}, vim.ui.open
+  vim.ui.open = function(t)
+    opened[#opened + 1] = t
+  end
+  vim.cmd("Show " .. dir .. "/arsiv")
+  vim.cmd("Show https://example.org/a")
+  vim.ui.open = orig
+  assert_eq(opened[1], dir .. "/arsiv")
+  assert_eq(opened[2], "https://example.org/a")
+
+  vim.fn.delete(dir, "rf")
+end)
+
 test("commands: open, run, canvas, triangle, typst, list, close ve tamamlama", function()
   reset_env()
   nvgui._attach(21, {})
-
-  -- varsayılan pdf -> zathura
-  vim.cmd("Nvgui open sample.pdf")
-  local sp = filter_events("spawn_wayland")
-  assert_eq(#sp, 1)
-  assert_eq(sp[1].payload.argv[1], "zathura")
-  assert_true(sp[1].payload.argv[2]:match("sample%.pdf$") ~= nil)
-
-  -- varsayılan video -> mpv --vo=wlshm
-  recorded = {}
-  vim.cmd("Nvgui open clip.mp4")
-  sp = filter_events("spawn_wayland")
-  assert_eq(#sp, 1)
-  assert_eq(sp[1].payload.argv[1], "mpv")
-  assert_eq(sp[1].payload.argv[2], "--vo=wlshm")
-  assert_true(sp[1].payload.argv[3]:match("clip%.mp4$") ~= nil)
 
   -- özel handler + varsayılanı kapatma
   nvgui.setup({
@@ -669,9 +708,7 @@ test("commands: open, run, canvas, triangle, typst, list, close ve tamamlama", f
   vim.cmd("Nvgui open notes.txt")
   assert_eq(filter_events("spawn_wayland")[1].payload.argv[1], "viewer")
 
-  ui_notices = {}
-  vim.cmd("Nvgui open disabled.pdf")
-  assert_true(#ui_notices >= 1 and ui_notices[1].level == vim.log.levels.ERROR)
+  local sp
 
   -- run, canvas, triangle
   recorded = {}

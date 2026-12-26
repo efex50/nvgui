@@ -51,6 +51,13 @@ see() { # <ad> <renk> <x0> <x1> <en az> : görünene kadar bekler
 }
 producers() { pgrep -xc nvgui-image || true; }
 
+# 0) `:Show` türü kendisi bulur: uzantısız PNG resim, metin dosyası düzenleyici olur.
+cp "$IMG/b_yesil.png" "$OUT/uzantisiz"
+vkbd type ":Show $OUT/uzantisiz"; vkbd key enter
+see ac_resim green 0 1280 60000
+nvim_cmd "$SOCK" "Show $IMG/f_metin.txt"
+python3 "$E2E_DIR/nvim_rpc.py" "$SOCK" wait_lua "return vim.fn.getline(1) == 'duz metin' and vim.bo.buftype == ''"
+
 # 1) Renk, dosya değiştirme, EXIF yönü, SVG.
 nvim_cmd "$SOCK" "Nvgui image a_kirmizi.png"
 see img_red red 0 1280 60000

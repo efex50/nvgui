@@ -2,14 +2,16 @@
 # Dağıtım zip'i üretir: target/dist/nvgui-linux-x86_64.zip
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd); cd "$root"
+scripts/fetch-pdfium
 podman build -q -t nvgui-dist -f containers/Containerfile.dist containers
 podman run --rm --security-opt label=disable -v "$root:/work" \
   -v nvgui-cargo-dist:/usr/local/cargo/registry -v nvgui-target-dist:/target -e CARGO_TARGET_DIR=/target \
   nvgui-dist sh -euc '
-    cargo build --locked --release -p nvgui -p nvgui-present -p nvgui-canvas-triangle -p nvgui-typst -p nvgui-image --features nvgui-typst/vendored-tls
-    d=/work/target/dist; rm -rf $d; mkdir -p $d/nvgui/bin $d/nvgui/share/nvgui
-    for b in nvgui nvgui-present nvgui-typst nvgui-image nvgui-canvas-triangle; do strip -o $d/nvgui/bin/$b /target/release/$b; done
+    cargo build --locked --release -p nvgui -p nvgui-present -p nvgui-canvas-triangle -p nvgui-typst -p nvgui-image -p nvgui-pdf --features nvgui-typst/vendored-tls
+    d=/work/target/dist; rm -rf $d; mkdir -p $d/nvgui/bin $d/nvgui/lib $d/nvgui/share/nvgui
+    for b in nvgui nvgui-present nvgui-typst nvgui-image nvgui-pdf nvgui-canvas-triangle; do strip -o $d/nvgui/bin/$b /target/release/$b; done
     cp -r lua plugin $d/nvgui/share/nvgui/; cp packaging/* $d/nvgui/
+    cp target/pdfium/lib/libpdfium.so $d/nvgui/lib/; mkdir -p $d/nvgui/share/licenses/pdfium; cp -r target/pdfium/LICENSE target/pdfium/licenses $d/nvgui/share/licenses/pdfium/
     echo "en yüksek glibc: $(objdump -T $d/nvgui/bin/* | grep -o "GLIBC_2[.0-9]*" | sort -Vu | tail -1)"
     ! ldd $d/nvgui/bin/* | grep -E "libssl|libcrypto|not found"'
 cd target/dist && python3 -c 'import shutil; shutil.make_archive("nvgui-linux-x86_64", "zip", ".", "nvgui")'

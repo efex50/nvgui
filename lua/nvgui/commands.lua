@@ -3,6 +3,7 @@ local canvas = require("nvgui.canvas")
 local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
 local music = require("nvgui.music")
+local open = require("nvgui.open")
 local sync = require("nvgui.sync")
 local typst = require("nvgui.typst")
 local video = require("nvgui.video")
@@ -12,10 +13,6 @@ local M = {}
 
 local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "music", "video", "list", "close" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
-
-local get_config_fn = function()
-  return { handlers = {} }
-end
 
 local function notify_err(msg)
   vim.notify("nvgui: " .. msg, vim.log.levels.ERROR)
@@ -37,77 +34,12 @@ local function slice_from(list, start_idx)
   return out
 end
 
-local function copy_list(list)
-  local out = {}
-  for i = 1, #list do
-    out[i] = list[i]
-  end
-  return out
-end
-
 local function safe_getcompletion(arg_lead, kind)
   local ok, items = pcall(vim.fn.getcompletion, arg_lead, kind)
   if ok and type(items) == "table" then
     return items
   end
   return {}
-end
-
-local function resolve_handler(path)
-  local cfg = get_config_fn()
-  local handlers = (cfg and cfg.handlers) or {}
-  local ext = vim.fn.fnamemodify(path, ":e"):lower()
-  if ext == "" then
-    return nil, ext
-  end
-  local handler = handlers[ext]
-  if not handler then
-    return nil, ext
-  end
-  return handler, ext
-end
-
-function M.open(raw_path, opts)
-  if not ensure_attached() then
-    return nil
-  end
-  if type(raw_path) ~= "string" or raw_path == "" then
-    notify_err("kullanım: :Nvgui open <dosya>")
-    return nil
-  end
-
-  local path = vim.fn.fnamemodify(vim.fn.expand(raw_path), ":p")
-  local handler, ext = resolve_handler(path)
-  if not handler then
-    local label = ext ~= "" and ext or "(uzantı yok)"
-    notify_err("desteklenmeyen dosya uzantısı: " .. label)
-    return nil
-  end
-
-  local name = vim.fn.fnamemodify(path, ":t")
-  local placement = opts and opts.placement or nil
-  local focus = opts and opts.focus or nil
-
-  if type(handler) == "function" then
-    local ok, res = pcall(handler, path)
-    if not ok then
-      notify_err("handler hatası (" .. ext .. "): " .. tostring(res))
-      return nil
-    end
-    if type(res) == "table" and #res > 0 then
-      return wayland.spawn({ argv = res, name = name, placement = placement, focus = focus })
-    end
-    return res
-  elseif type(handler) == "string" then
-    return wayland.spawn({ argv = { handler, path }, name = name, placement = placement, focus = focus })
-  elseif type(handler) == "table" then
-    local argv = copy_list(handler)
-    argv[#argv + 1] = path
-    return wayland.spawn({ argv = argv, name = name, placement = placement, focus = focus })
-  end
-
-  notify_err("geçersiz handler tanımı: " .. ext)
-  return nil
 end
 
 function M.execute(fargs)
@@ -119,12 +51,7 @@ function M.execute(fargs)
   local sub = fargs[1]
 
   if sub == "open" then
-    if #fargs < 2 then
-      notify_err("kullanım: :Nvgui open <dosya>")
-      return
-    end
-    local path = #fargs == 2 and fargs[2] or table.concat(fargs, " ", 2)
-    return M.open(path)
+    return open.open(table.concat(fargs, " ", 2))
   elseif sub == "run" then
     if not ensure_attached() then
       return
@@ -273,9 +200,7 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
 end
 
 function M.setup(get_config)
-  if type(get_config) == "function" then
-    get_config_fn = get_config
-  end
+  open.setup(get_config)
   vim.api.nvim_create_user_command("Nvgui", function(opts)
     local ok, err = pcall(M.execute, opts.fargs)
     if not ok then

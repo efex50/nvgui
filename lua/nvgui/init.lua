@@ -4,6 +4,7 @@ local commands = require("nvgui.commands")
 local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
 local mpv = require("nvgui.mpv")
+local open = require("nvgui.open")
 local sync = require("nvgui.sync")
 local wayland = require("nvgui.wayland")
 
@@ -11,32 +12,19 @@ local M = {}
 
 M.protocol_version = 1
 
-local DEFAULT_HANDLERS = {
-  pdf = { "zathura" },
-  mp4 = { "mpv", "--vo=wlshm" },
-  mkv = { "mpv", "--vo=wlshm" },
-  webm = { "mpv", "--vo=wlshm" },
-  avi = { "mpv", "--vo=wlshm" },
-  mov = { "mpv", "--vo=wlshm" },
-  m4v = { "mpv", "--vo=wlshm" },
-  ogv = { "mpv", "--vo=wlshm" },
-  flv = { "mpv", "--vo=wlshm" },
-  wmv = { "mpv", "--vo=wlshm" },
-}
-
+--- Uzantı -> harici Wayland uygulaması. Burada olmayanları `nvgui.open` türüne göre açar; `false` düz metin açar.
 local function normalize_handlers(raw)
-  local out = vim.deepcopy(DEFAULT_HANDLERS)
+  local out = {}
   if type(raw) ~= "table" then
     return out
   end
   for k, v in pairs(raw) do
     if type(k) == "string" then
       local ext = k:lower():gsub("^%.", "")
-      if v == false then
-        out[ext] = nil
-      else
-        out[ext] = type(v) == "table" and vim.deepcopy(v) or v
+      if v ~= false and type(v) ~= "string" and type(v) ~= "table" and type(v) ~= "function" then
+        error("nvgui: handlers." .. ext .. " komut, liste, fonksiyon ya da false olmalı", 3)
       end
+      out[ext] = type(v) == "table" and vim.deepcopy(v) or v
     end
   end
   return out
@@ -240,7 +228,7 @@ function M.spawn(opts)
 end
 
 function M.open(path, opts)
-  return commands.open(path, opts)
+  return open.open(path, opts)
 end
 
 function M.list()
