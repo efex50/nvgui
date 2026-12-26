@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,7 +20,7 @@ use nvgui_core::{
 
 use crate::{
     Config, SpawnSpec, WaylandCmd, WaylandEvent, WaylandHandle,
-    runtime::{EventQueue, ensure_runtime_dir},
+    runtime::{EventQueue, ensure_runtime_dir, start_with_panic_trigger},
     shm, start,
 };
 
@@ -327,6 +327,7 @@ fn foot_map_configure_hide_and_close() {
             match ev {
                 WaylandEvent::Mapped(s) if s == sr => mapped = true,
                 WaylandEvent::Layout(s, parts) if s == sr && !parts.is_empty() => {
+                    assert_eq!(parts.len(), 1, "CSD başlık alt yüzeyi olmamalı: {parts:?}");
                     assert_eq!(parts[0].0, PartId(0));
                     got_layout = true;
                 }
@@ -346,31 +347,52 @@ fn foot_map_configure_hide_and_close() {
     }
     assert!(mapped, "foot Mapped olmadı");
     assert!(got_layout, "foot Layout gelmedi");
-    assert!(initial_size.is_some(), "foot ilk kare gelmedi");
+    let init = initial_size.expect("foot ilk kare gelmedi");
+    assert_eq!(
+        init,
+        Size {
+            width: 640,
+            height: 400,
+        },
+        "ServerSide decoration ile ilk foot kök görüntüsü tam 640x400 olmalı"
+    );
 
-    // Configure sonrası boyut değişmeli (foot CSD başlık çubuğu ~26px olduğundan p0 yüksekliği
-    // tam pencere yüksekliğinden küçük olabilir; toplam yerleşim genişliği/yüksekliği target'a uyar).
-    let init = initial_size.expect("ilk boyut");
+    // ServerSide decoration ile Configure sonrası kök görüntü tam istenen boyutta olmalı.
     let target = Size {
         width: 800,
         height: 500,
     };
     handle.send(WaylandCmd::Configure(sr, target));
-    let resized = recv_until(&handle, Duration::from_secs(5), |ev| {
-        matches!(
-            ev,
-            WaylandEvent::Frame(f)
-                if f.key.owner == sr
-                    && f.key.part == PartId(0)
-                    && f.layout.width == target.width
-                    && f.layout.height != init.height
-                    && f.layout.height <= target.height
-                    && f.layout.height + 64 >= target.height
-        )
+    let mut saw_exact_layout = false;
+    let resized = recv_until(&handle, Duration::from_secs(5), |ev| match ev {
+        WaylandEvent::Layout(s, parts) if *s == sr && !parts.is_empty() => {
+            assert_eq!(parts.len(), 1, "CSD alt yüzeyi olmamalı: {parts:?}");
+            let r = parts[0].1;
+            if parts[0].0 == PartId(0)
+                && r.x == 0.0
+                && r.y == 0.0
+                && r.width == target.width as f32
+                && r.height == target.height as f32
+            {
+                saw_exact_layout = true;
+            }
+            false
+        }
+        WaylandEvent::Frame(f) => {
+            f.key.owner == sr
+                && f.key.part == PartId(0)
+                && f.layout.width == target.width
+                && f.layout.height == target.height
+        }
+        _ => false,
     });
     assert!(
         resized.is_some(),
-        "Configure sonrası 800x500 civarı p0 kare gelmedi"
+        "Configure sonrası tam 800x500 p0 karesi gelmedi (init={init:?})"
+    );
+    assert!(
+        saw_exact_layout,
+        "Configure sonrası 800x500 kök Layout gelmedi"
     );
 
     // Gizliyken FrameTick yeni callback göndermemeli; resize sonrası bile yeni kare gelmemeli.
@@ -622,8 +644,7 @@ fn two_surfaces_are_isolated() {
                 if f.key.owner == s2
                     && f.key.part == PartId(0)
                     && f.layout.width == 520
-                    && f.layout.height <= 360
-                    && f.layout.height + 64 >= 360
+                    && f.layout.height == 360
         )
     });
     assert!(
@@ -684,4 +705,155 @@ fn close_escalates_to_sigterm_for_non_wayland_child() {
         "SIGTERM çok erken gönderildi: {elapsed:?}"
     );
     assert!(!rt.join("s30-0.sock").exists());
+}
+
+fn process_is_dead_or_zombie(pid: i32) -> bool {
+    let raw = rustix::process::Pid::from_raw(pid).expect("geçerli pid");
+    if rustix::process::test_kill_process(raw) == Err(rustix::io::Errno::SRCH) {
+        return true;
+    }
+    let stat_path = format!("/proc/{pid}/stat");
+    fs::read_to_string(stat_path)
+        .map(|s| {
+            s.rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+        .unwrap_or(true)
+}
+
+#[test]
+fn compositor_panic_emits_failed_kills_children_and_marks_not_alive() {
+    let tmp = TempDir::new("panic");
+    let rt = tmp.path().join("run");
+    let pid1_file = tmp.path().join("p1.pid");
+    let pid2_file = tmp.path().join("p2.pid");
+    let trigger = Arc::new(AtomicBool::new(false));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+
+    let handle = start_with_panic_trigger(
+        Config {
+            runtime_dir: rt.clone(),
+            waker: Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            output_size: Size {
+                width: 800,
+                height: 600,
+            },
+            keymap: None,
+        },
+        Arc::clone(&trigger),
+    )
+    .expect("compositor başlatılamadı");
+    assert!(handle.is_alive());
+
+    let s1 = sref(40, 0);
+    let s2 = sref(41, 1);
+    for (sr, pf) in [(s1, &pid1_file), (s2, &pid2_file)] {
+        let cmd = format!("echo $$ > '{}'; exec sleep 30", pf.display());
+        handle.send(WaylandCmd::Spawn(
+            sr,
+            SpawnSpec {
+                argv: vec!["sh".to_owned(), "-c".to_owned(), cmd],
+                cwd: String::new(),
+                env: Vec::new(),
+                size: Size {
+                    width: 320,
+                    height: 240,
+                },
+            },
+        ));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && (!pid1_file.exists() || !pid2_file.exists()) {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let pid1: i32 = fs::read_to_string(&pid1_file)
+        .expect("p1.pid yazılmadı")
+        .trim()
+        .parse()
+        .expect("p1.pid sayı olmalı");
+    let pid2: i32 = fs::read_to_string(&pid2_file)
+        .expect("p2.pid yazılmadı")
+        .trim()
+        .parse()
+        .expect("p2.pid sayı olmalı");
+    assert!(rt.join("s40-0.sock").exists());
+    assert!(rt.join("s41-1.sock").exists());
+
+    // Panik tetikle.
+    trigger.store(true, Ordering::Release);
+    handle.send(WaylandCmd::FrameTick);
+
+    let mut failed = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && (handle.is_alive() || failed.len() < 2) {
+        while let Some(ev) = handle.try_recv() {
+            if let WaylandEvent::Failed(sr, msg) = ev {
+                assert!(
+                    msg.contains("test compositor paniği"),
+                    "beklenmeyen hata mesajı: {msg}"
+                );
+                failed.insert(sr);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(!handle.is_alive(), "panik sonrası is_alive() false olmalı");
+    assert!(failed.contains(&s1), "s1 için Failed gelmedi");
+    assert!(failed.contains(&s2), "s2 için Failed gelmedi");
+    assert!(wakes.load(Ordering::Relaxed) >= 2, "waker tetiklenmeli");
+    assert!(!rt.join("s40-0.sock").exists(), "s40 soketi silinmemiş");
+    assert!(!rt.join("s41-1.sock").exists(), "s41 soketi silinmemiş");
+    assert!(
+        process_is_dead_or_zombie(pid1),
+        "çocuk süreç {pid1} hâlâ canlı"
+    );
+    assert!(
+        process_is_dead_or_zombie(pid2),
+        "çocuk süreç {pid2} hâlâ canlı"
+    );
+
+    // Panik sonrası gönderim ve Drop ana süreci düşürmemeli.
+    handle.send(WaylandCmd::FrameTick);
+    drop(handle);
+}
+
+#[test]
+fn compositor_panic_without_surfaces_wakes_and_marks_not_alive() {
+    let tmp = TempDir::new("panic-empty");
+    let trigger = Arc::new(AtomicBool::new(false));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+
+    let handle = start_with_panic_trigger(
+        Config {
+            runtime_dir: tmp.path().join("run"),
+            waker: Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            output_size: Size {
+                width: 640,
+                height: 480,
+            },
+            keymap: None,
+        },
+        Arc::clone(&trigger),
+    )
+    .expect("compositor başlatılamadı");
+    assert!(handle.is_alive());
+
+    trigger.store(true, Ordering::Release);
+    handle.send(WaylandCmd::FrameTick);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && handle.is_alive() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!handle.is_alive());
+    assert!(wakes.load(Ordering::Relaxed) >= 1);
+    drop(handle);
 }

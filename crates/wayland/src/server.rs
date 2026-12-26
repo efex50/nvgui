@@ -3,8 +3,13 @@
 use std::{
     io,
     os::fd::AsFd,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Instant,
 };
 
@@ -19,10 +24,11 @@ use smithay::reexports::wayland_server::Display;
 
 use crate::{
     WaylandCmd,
-    runtime::{EventQueue, WaylandError},
+    runtime::{EventQueue, WaylandError, panic_message},
     state::{ClientState, State},
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_loop(
     runtime_dir: PathBuf,
     output_size: Size,
@@ -30,6 +36,8 @@ pub(crate) fn run_loop(
     events: Arc<EventQueue>,
     cmd_rx: Channel<WaylandCmd>,
     init_tx: mpsc::SyncSender<Result<(), WaylandError>>,
+    initialized: Arc<AtomicBool>,
+    #[cfg(test)] panic_on_tick: Option<Arc<AtomicBool>>,
 ) {
     let mut display: Display<State> = match Display::new() {
         Ok(d) => d,
@@ -97,148 +105,165 @@ pub(crate) fn run_loop(
     let timer_fired_cb = std::rc::Rc::clone(&timer_fired);
     let mut timer_token = None;
 
+    initialized.store(true, Ordering::Release);
     let _ = init_tx.send(Ok(()));
 
-    loop {
-        if let Err(err) = event_loop.dispatch(None, &mut state) {
-            tracing::error!(error = %err, "calloop dispatch hatası");
-            break;
-        }
+    let loop_res = catch_unwind(AssertUnwindSafe(|| {
+        loop {
+            if let Err(err) = event_loop.dispatch(None, &mut state) {
+                tracing::error!(error = %err, "calloop dispatch hatası");
+                break;
+            }
 
-        // 1) Bekleyen komutları işle.
-        cmd_queue.append(&mut *cmd_slot.borrow_mut());
-        let mut arm_timer = false;
-        for cmd in cmd_queue.drain(..) {
-            match cmd {
-                WaylandCmd::Spawn(sref, spec) => {
-                    if let Some(listener) = state.spawn_surface(sref, spec) {
-                        let mut dh_clone = dh.clone();
-                        let res = loop_handle.insert_source(
-                            Generic::new(listener, Interest::READ, Mode::Level),
-                            move |_, listener, _state| {
-                                loop {
-                                    match listener.accept() {
-                                        Ok((stream, _)) => {
-                                            if let Err(err) = dh_clone.insert_client(
-                                                stream,
-                                                Arc::new(ClientState::new(sref)),
-                                            ) {
+            // 1) Bekleyen komutları işle.
+            cmd_queue.append(&mut *cmd_slot.borrow_mut());
+            let mut arm_timer = false;
+            for cmd in cmd_queue.drain(..) {
+                match cmd {
+                    WaylandCmd::Spawn(sref, spec) => {
+                        if let Some(listener) = state.spawn_surface(sref, spec) {
+                            let mut dh_clone = dh.clone();
+                            let res = loop_handle.insert_source(
+                                Generic::new(listener, Interest::READ, Mode::Level),
+                                move |_, listener, _state| {
+                                    loop {
+                                        match listener.accept() {
+                                            Ok((stream, _)) => {
+                                                if let Err(err) = dh_clone.insert_client(
+                                                    stream,
+                                                    Arc::new(ClientState::new(sref)),
+                                                ) {
+                                                    tracing::warn!(
+                                                        surface = ?sref,
+                                                        error = %err,
+                                                        "istemci eklenemedi"
+                                                    );
+                                                }
+                                            }
+                                            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                                                break;
+                                            }
+                                            Err(err) => {
                                                 tracing::warn!(
                                                     surface = ?sref,
                                                     error = %err,
-                                                    "istemci eklenemedi"
+                                                    "accept hatası"
                                                 );
+                                                break;
                                             }
                                         }
-                                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                                            break;
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                surface = ?sref,
-                                                error = %err,
-                                                "accept hatası"
-                                            );
-                                            break;
-                                        }
                                     }
-                                }
-                                Ok(PostAction::Continue)
-                            },
-                        );
-                        match res {
-                            Ok(token) => {
-                                if let Some(record) = state.surfaces.get_mut(&sref) {
-                                    record.listener_token = Some(token);
-                                }
-                                arm_timer = true;
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    surface = ?sref,
-                                    error = %err,
-                                    "soket calloop'a eklenemedi"
-                                );
-                                if let Some(mut record) = state.surfaces.remove(&sref) {
-                                    if let Some(mut proc) = record.process.take() {
-                                        proc.terminate_blocking();
+                                    Ok(PostAction::Continue)
+                                },
+                            );
+                            match res {
+                                Ok(token) => {
+                                    if let Some(record) = state.surfaces.get_mut(&sref) {
+                                        record.listener_token = Some(token);
                                     }
-                                    let _ = std::fs::remove_file(&record.socket_path);
+                                    arm_timer = true;
                                 }
-                                state.events.push(crate::WaylandEvent::Failed(
-                                    sref,
-                                    format!("soket izlenemedi: {err}"),
-                                ));
+                                Err(err) => {
+                                    tracing::warn!(
+                                        surface = ?sref,
+                                        error = %err,
+                                        "soket calloop'a eklenemedi"
+                                    );
+                                    if let Some(mut record) = state.surfaces.remove(&sref) {
+                                        if let Some(mut proc) = record.process.take() {
+                                            proc.terminate_blocking();
+                                        }
+                                        let _ = std::fs::remove_file(&record.socket_path);
+                                    }
+                                    state.events.push(crate::WaylandEvent::Failed(
+                                        sref,
+                                        format!("soket izlenemedi: {err}"),
+                                    ));
+                                }
                             }
                         }
                     }
-                }
-                WaylandCmd::Configure(sref, size) => state.configure_surface(sref, size),
-                WaylandCmd::Visible(sref, visible) => state.set_visible(sref, visible),
-                WaylandCmd::KeyboardFocus(target) => state.set_keyboard_focus(target),
-                WaylandCmd::Key(ev) => state.handle_key(ev),
-                WaylandCmd::Pointer {
-                    target,
-                    local,
-                    event,
-                } => state.handle_pointer(target, local, event),
-                WaylandCmd::Keymap(km) => state.set_keymap(km),
-                WaylandCmd::FrameTick => state.frame_tick(),
-                WaylandCmd::Close(sref) => {
-                    state.close_surface(sref);
-                    arm_timer = true;
-                }
-                WaylandCmd::Shutdown => {
-                    needs_shutdown = true;
+                    WaylandCmd::Configure(sref, size) => state.configure_surface(sref, size),
+                    WaylandCmd::Visible(sref, visible) => state.set_visible(sref, visible),
+                    WaylandCmd::KeyboardFocus(target) => state.set_keyboard_focus(target),
+                    WaylandCmd::Key(ev) => state.handle_key(ev),
+                    WaylandCmd::Pointer {
+                        target,
+                        local,
+                        event,
+                    } => state.handle_pointer(target, local, event),
+                    WaylandCmd::Keymap(km) => state.set_keymap(km),
+                    WaylandCmd::FrameTick => {
+                        #[cfg(test)]
+                        if let Some(trigger) = &panic_on_tick
+                            && trigger.load(Ordering::Acquire)
+                        {
+                            panic!("test compositor paniği");
+                        }
+                        state.frame_tick();
+                    }
+                    WaylandCmd::Close(sref) => {
+                        state.close_surface(sref);
+                        arm_timer = true;
+                    }
+                    WaylandCmd::Shutdown => {
+                        needs_shutdown = true;
+                    }
                 }
             }
-        }
 
-        // 2) Wayland istemcilerini işle.
-        if let Err(err) = display.dispatch_clients(&mut state) {
-            tracing::warn!(error = %err, "display dispatch hatası");
-        }
+            // 2) Wayland istemcilerini işle.
+            if let Err(err) = display.dispatch_clients(&mut state) {
+                tracing::warn!(error = %err, "display dispatch hatası");
+            }
 
-        // 3) Çocuk süreçleri topla / Close zaman aşımlarını işlet.
-        if arm_timer || timer_fired.replace(false) {
-            if let Some(token) = timer_token.take() {
+            // 3) Çocuk süreçleri topla / Close zaman aşımlarını işlet.
+            if arm_timer || timer_fired.replace(false) {
+                if let Some(token) = timer_token.take() {
+                    loop_handle.remove(token);
+                }
+                if let Some(next_at) = state.tick_processes() {
+                    let dur = next_at.saturating_duration_since(Instant::now());
+                    let flag = std::rc::Rc::clone(&timer_fired_cb);
+                    match loop_handle.insert_source(Timer::from_duration(dur), move |_, _, _| {
+                        flag.set(true);
+                        TimeoutAction::Drop
+                    }) {
+                        Ok(token) => timer_token = Some(token),
+                        Err(err) => tracing::warn!(error = %err, "zamanlayıcı eklenemedi"),
+                    }
+                }
+            }
+
+            // 4) Kapanan yüzeylerin dinleme soketlerini calloop'tan kaldır.
+            for token in state.pending_listener_removals.drain(..) {
                 loop_handle.remove(token);
             }
-            if let Some(next_at) = state.tick_processes() {
-                let dur = next_at.saturating_duration_since(Instant::now());
-                let flag = std::rc::Rc::clone(&timer_fired_cb);
-                match loop_handle.insert_source(Timer::from_duration(dur), move |_, _, _| {
-                    flag.set(true);
-                    TimeoutAction::Drop
-                }) {
-                    Ok(token) => timer_token = Some(token),
-                    Err(err) => tracing::warn!(error = %err, "zamanlayıcı eklenemedi"),
-                }
+
+            if let Err(err) = display.flush_clients() {
+                tracing::warn!(error = %err, "display flush hatası");
+            }
+
+            if needs_shutdown {
+                loop_signal.stop();
+                break;
             }
         }
 
-        // 4) Kapanan yüzeylerin dinleme soketlerini calloop'tan kaldır.
+        state.shutdown_all();
         for token in state.pending_listener_removals.drain(..) {
             loop_handle.remove(token);
         }
-
-        if let Err(err) = display.flush_clients() {
-            tracing::warn!(error = %err, "display flush hatası");
+        if let Some(token) = timer_token.take() {
+            loop_handle.remove(token);
         }
+        loop_handle.remove(cmd_token);
+        loop_handle.remove(display_token);
+    }));
 
-        if needs_shutdown {
-            loop_signal.stop();
-            break;
-        }
+    if let Err(payload) = loop_res {
+        let msg = panic_message(payload);
+        tracing::error!(panic = %msg, "compositor thread'i panikledi");
+        state.fail_all_and_terminate(format!("compositor panikledi: {msg}"));
     }
-
-    state.shutdown_all();
-    for token in state.pending_listener_removals.drain(..) {
-        loop_handle.remove(token);
-    }
-    if let Some(token) = timer_token.take() {
-        loop_handle.remove(token);
-    }
-    loop_handle.remove(cmd_token);
-    loop_handle.remove(display_token);
 }

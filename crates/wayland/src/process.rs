@@ -120,19 +120,29 @@ impl ChildProcess {
 
     /// Yalnızca compositor `Shutdown` sırasında çağrılır; süreç ve süreç grubu bırakılmaz.
     pub(crate) fn terminate_blocking(&mut self) {
-        if let Ok(Some(_)) = self.child.try_wait() {
-            return;
-        }
-        send_group_signal(self.pid, Signal::TERM);
-        let deadline = Instant::now() + SHUTDOWN_GRACE;
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
+        Self::terminate_all_blocking(std::slice::from_mut(self));
+    }
+
+    /// Birden çok çocuk süreci paralel olarak SIGTERM -> kısa bekleme -> SIGKILL ile sonlandırır.
+    pub(crate) fn terminate_all_blocking(procs: &mut [Self]) {
+        let mut alive = Vec::new();
+        for proc in procs.iter_mut() {
+            if !matches!(proc.child.try_wait(), Ok(Some(_))) {
+                send_group_signal(proc.pid, Signal::TERM);
+                alive.push(proc);
             }
-            thread::sleep(Duration::from_millis(20));
         }
-        send_group_signal(self.pid, Signal::KILL);
-        let _ = self.child.wait();
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        while !alive.is_empty() && Instant::now() < deadline {
+            alive.retain_mut(|proc| !matches!(proc.child.try_wait(), Ok(Some(_))));
+            if !alive.is_empty() {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        for proc in alive {
+            send_group_signal(proc.pid, Signal::KILL);
+            let _ = proc.child.wait();
+        }
     }
 }
 

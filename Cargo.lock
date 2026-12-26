@@ -1134,6 +1134,8 @@ dependencies = [
  "smithay",
  "thiserror 2.0.24",
  "tracing",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

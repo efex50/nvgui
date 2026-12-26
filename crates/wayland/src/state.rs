@@ -19,7 +19,7 @@ use nvgui_core::{
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
     delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_output,
-    delegate_seat, delegate_shm, delegate_viewporter, delegate_xdg_shell,
+    delegate_seat, delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
@@ -27,12 +27,20 @@ use smithay::{
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_protocols::xdg::{
+            decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
+            shell::server::xdg_toplevel,
+        },
         wayland_server::{
-            Client, DisplayHandle, Resource,
+            Client, DataInit, Dispatch, DisplayHandle, Resource, WEnum,
             backend::{ClientData, ClientId, DisconnectReason, ObjectId},
+            delegate_dispatch, delegate_global_dispatch,
             protocol::{
-                wl_buffer::WlBuffer, wl_callback::WlCallback, wl_seat::WlSeat,
+                wl_buffer::WlBuffer,
+                wl_callback::WlCallback,
+                wl_seat::WlSeat,
+                wl_shm::{self, WlShm},
+                wl_shm_pool::{self, WlShmPool},
                 wl_surface::WlSurface,
             },
         },
@@ -56,8 +64,9 @@ use smithay::{
         shell::xdg::{
             PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface,
             XdgPopupSurfaceData, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
+            decoration::{XdgDecorationHandler, XdgDecorationState},
         },
-        shm::{ShmHandler, ShmState},
+        shm::{ShmBufferUserData, ShmHandler, ShmPoolUserData, ShmState, wl_bytes_per_pixel},
         tablet_manager::TabletSeatHandler,
         viewporter::{ViewportCachedState, ViewporterState, ensure_viewport_valid},
     },
@@ -206,6 +215,7 @@ struct PointerLock {
 pub(crate) struct State {
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
+    _xdg_decoration_state: XdgDecorationState,
     shm_state: ShmState,
     _output_manager_state: OutputManagerState,
     output: Output,
@@ -238,6 +248,7 @@ impl State {
     ) -> Result<Self, WaylandError> {
         let compositor_state = CompositorState::new::<Self>(dh);
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(dh);
         let shm_state = ShmState::new::<Self>(dh, []);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
 
@@ -279,6 +290,7 @@ impl State {
         let mut state = Self {
             compositor_state,
             xdg_shell_state,
+            _xdg_decoration_state: xdg_decoration_state,
             shm_state,
             _output_manager_state: output_manager_state,
             output,
@@ -649,14 +661,33 @@ impl State {
 
     pub(crate) fn shutdown_all(&mut self) {
         self.release_pressed_keys();
+        let mut procs = Vec::new();
         for (_, mut record) in self.surfaces.drain() {
             record.cleanup_socket(&mut self.pending_listener_removals);
-            if let Some(mut proc) = record.process.take() {
-                proc.terminate_blocking();
+            if let Some(proc) = record.process.take() {
+                procs.push(proc);
+            }
+        }
+        ChildProcess::terminate_all_blocking(&mut procs);
+        self.pointer_lock = None;
+        self.pressed_buttons.clear();
+    }
+
+    /// Panik kurtarma yolunda çağrılır; Smithay nesnelerine (keyboard/display) dokunmaz.
+    pub(crate) fn fail_all_and_terminate(&mut self, reason: String) {
+        let drained: Vec<(SurfaceRef, SurfaceRecord)> = self.surfaces.drain().collect();
+        let mut procs = Vec::new();
+        for (sref, mut record) in drained {
+            let _ = fs::remove_file(&record.socket_path);
+            self.events.push(WaylandEvent::Failed(sref, reason.clone()));
+            if let Some(proc) = record.process.take() {
+                procs.push(proc);
             }
         }
         self.pointer_lock = None;
         self.pressed_buttons.clear();
+        self.pending_listener_removals.clear();
+        ChildProcess::terminate_all_blocking(&mut procs);
     }
 
     fn now_ms(&self) -> u32 {
@@ -939,6 +970,7 @@ impl State {
         } else {
             toplevel.with_pending_state(|s| {
                 s.size = None;
+                s.decoration_mode = Some(DecorationMode::ServerSide);
                 s.states.set(xdg_toplevel::State::Activated);
             });
         }
@@ -982,6 +1014,7 @@ fn apply_root_toplevel_state(toplevel: &ToplevelSurface, size: Size) {
                 i32::try_from(size.height).unwrap_or(i32::MAX),
             ))
         });
+        s.decoration_mode = Some(DecorationMode::ServerSide);
         s.states.set(xdg_toplevel::State::Activated);
         s.states.set(xdg_toplevel::State::Maximized);
         s.states.set(xdg_toplevel::State::TiledTop);
@@ -1418,11 +1451,117 @@ impl DataDeviceHandler for State {
     }
 }
 
+impl XdgDecorationHandler for State {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        enforce_server_side_decoration(&toplevel);
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
+        enforce_server_side_decoration(&toplevel);
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        enforce_server_side_decoration(&toplevel);
+    }
+}
+
+fn enforce_server_side_decoration(toplevel: &ToplevelSurface) {
+    toplevel.with_pending_state(|s| {
+        s.decoration_mode = Some(DecorationMode::ServerSide);
+    });
+    if toplevel.is_initial_configure_sent() {
+        toplevel.send_configure();
+    }
+}
+
+// Smithay 0.7.1 `wl_shm_pool.resize` size <= 0 durumunda `post_error` sonrası `return`
+// unuttuğu için `NonZeroUsize::try_from(0).unwrap()` ile panikler. İsteği Smithay'e
+// ulaşmadan doğrula; kalan `wl_shm` nesneleri doğrudan `ShmState`'e delege edilir.
+impl Dispatch<WlShmPool, ShmPoolUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        pool: &WlShmPool,
+        request: wl_shm_pool::Request,
+        data: &ShmPoolUserData,
+        dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match &request {
+            wl_shm_pool::Request::Resize { size } if *size <= 0 => {
+                pool.post_error(wl_shm::Error::InvalidFd, "invalid wl_shm_pool size");
+                return;
+            }
+            wl_shm_pool::Request::CreateBuffer {
+                offset,
+                width,
+                height,
+                stride,
+                format,
+                ..
+            } => {
+                if let Some((code, msg)) =
+                    validate_create_buffer(*offset, *width, *height, *stride, *format)
+                {
+                    pool.post_error(code, msg);
+                    return;
+                }
+            }
+            _ => {}
+        }
+
+        <ShmState as Dispatch<WlShmPool, ShmPoolUserData, Self>>::request(
+            state, client, pool, request, data, dh, data_init,
+        );
+    }
+}
+
+fn validate_create_buffer(
+    offset: i32,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: WEnum<wl_shm::Format>,
+) -> Option<(wl_shm::Error, &'static str)> {
+    if offset < 0 {
+        return Some((wl_shm::Error::InvalidStride, "offset must not be negative"));
+    }
+    if width <= 0 || height <= 0 {
+        return Some((wl_shm::Error::InvalidStride, "invalid width or height"));
+    }
+    if stride <= 0 {
+        return Some((wl_shm::Error::InvalidStride, "invalid stride"));
+    }
+    let bpp = wl_bytes_per_pixel(format);
+    if bpp <= 0 {
+        return match format {
+            WEnum::Unknown(_) => Some((wl_shm::Error::InvalidFormat, "unknown format")),
+            WEnum::Value(_) => Some((wl_shm::Error::InvalidStride, "invalid format bpp")),
+        };
+    }
+    let Some(row_bytes) = width.checked_mul(bpp) else {
+        return Some((wl_shm::Error::InvalidStride, "width overflows stride"));
+    };
+    if stride < row_bytes {
+        return Some((wl_shm::Error::InvalidStride, "stride smaller than width"));
+    }
+    let Some(total) = stride.checked_mul(height) else {
+        return Some((wl_shm::Error::InvalidStride, "buffer size overflow"));
+    };
+    if offset.checked_add(total).is_none() {
+        return Some((wl_shm::Error::InvalidStride, "buffer offset overflow"));
+    }
+    None
+}
+
 impl TabletSeatHandler for State {}
 
 delegate_compositor!(State);
 delegate_xdg_shell!(State);
-delegate_shm!(State);
+delegate_xdg_decoration!(State);
+delegate_global_dispatch!(State: [WlShm: ()] => ShmState);
+delegate_dispatch!(State: [WlShm: ()] => ShmState);
+delegate_dispatch!(State: [WlBuffer: ShmBufferUserData] => ShmState);
 delegate_output!(State);
 delegate_seat!(State);
 delegate_data_device!(State);
