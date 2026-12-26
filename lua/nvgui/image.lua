@@ -150,7 +150,7 @@ local function apply_winbar(session)
     session.winbar_active = true
   end
   pcall(function()
-    vim.wo[session.win].winbar = format_winbar(session)
+    vim.wo[session.win][0].winbar = format_winbar(session)
   end)
 end
 
@@ -161,7 +161,7 @@ local function restore_winbar(session)
   session.winbar_active = false
   if session.win and vim.api.nvim_win_is_valid(session.win) then
     pcall(function()
-      vim.wo[session.win].winbar = session.orig_winbar or ""
+      vim.wo[session.win][0].winbar = session.orig_winbar or ""
     end)
   end
 end

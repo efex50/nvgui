@@ -2,13 +2,16 @@
 local canvas = require("nvgui.canvas")
 local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
+local music = require("nvgui.music")
 local sync = require("nvgui.sync")
 local typst = require("nvgui.typst")
+local video = require("nvgui.video")
 local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "list", "close" }
+local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "music", "video", "list", "close" }
+local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local get_config_fn = function()
   return { handlers = {} }
@@ -109,7 +112,7 @@ end
 
 function M.execute(fargs)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|list|close> ...")
+    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|music|video|list|close> ...")
     return
   end
 
@@ -159,13 +162,17 @@ function M.execute(fargs)
     local path = nil
     if #fargs >= 2 then
       local raw = #fargs == 2 and fargs[2] or table.concat(fargs, " ", 2)
-      if raw == "%" or vim.startswith(raw, "~") or vim.startswith(raw, "%:") then
-        path = vim.fn.expand(raw)
-      else
-        path = raw
-      end
+      -- `%` geçerli dosyadır; `~` image.open içinde açılır.
+      path = raw ~= "%" and raw or nil
     end
     return image.open(path)
+  elseif sub == "music" then
+    return music.command(slice_from(fargs, 2))
+  elseif sub == "video" then
+    if not ensure_attached() then
+      return
+    end
+    return video.open(slice_from(fargs, 2))
   elseif sub == "list" then
     local items = lifecycle.list()
     if #items == 0 then
@@ -228,8 +235,23 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
   end
 
   local sub = tokens[2]
-  if sub == "open" or sub == "image" then
+  if sub == "open" or sub == "image" or sub == "video" then
     return safe_getcompletion(arg_lead, "file")
+  elseif sub == "music" then
+    local matches = {}
+    if arg_index == 3 then
+      for i = 1, #MUSIC_SUBCOMMANDS do
+        local mcmd = MUSIC_SUBCOMMANDS[i]
+        if vim.startswith(mcmd, arg_lead) then
+          matches[#matches + 1] = mcmd
+        end
+      end
+    end
+    local files = safe_getcompletion(arg_lead, "file")
+    for i = 1, #files do
+      matches[#matches + 1] = files[i]
+    end
+    return matches
   elseif sub == "run" or sub == "canvas" then
     if arg_index == 3 then
       return safe_getcompletion(arg_lead, "shellcmd")
@@ -262,7 +284,7 @@ function M.setup(get_config)
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, list, close)",
+    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, music, video, list, close)",
   })
 end
 
