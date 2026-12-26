@@ -2,7 +2,7 @@
 
 Her kilometre taşı kabul ölçütü geçmeden sonraki başlamaz. Tablo satırları ayrı ajanlara verilebilir; dosyalar çakışmaz. `Cargo.toml`, `Cargo.lock`, `lib.rs` ve `crates/core` tipleri yalnızca entegratörde değişir.
 
-**Durum (2026-12-26):** M0–M5 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. DMA-BUF tamam (tek düzlemli RGB; `NVGUI_NO_DMABUF=1` kapatır). Sıradaki E1. E2 (müzik ve video) en sonda.
+**Durum (2026-12-26):** M0–M5 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. DMA-BUF tamam (tek düzlemli RGB; `NVGUI_NO_DMABUF=1` kapatır). Sıradaki E1. Ardından E2 (müzik ve video), en son E3 (PDF).
 
 ## M0 — Wayland fizibilitesi (geçiş kapısı)
 
@@ -92,7 +92,7 @@ M2'nin canvas'ını kullanır, M3'e bağlı değildir. Typst önizlemesiyle ayn�
 
 ## E2 — Müzik çalar ve video oynatıcı
 
-En sona kalır. Haruna gibi mpv üzerine kurulu bir arayüzdür, ama nvgui içinde: oynatma mpv'de, kitaplık, liste ve tuşlar Neovim'de. M3'e ve akıcı video için DMA-BUF'a bağlıdır.
+E1'den sonra gelir. Haruna gibi mpv üzerine kurulu bir arayüzdür, ama nvgui içinde: oynatma mpv'de, kitaplık, liste ve tuşlar Neovim'de. M3'e ve akıcı video için DMA-BUF'a bağlıdır.
 
 | Paket | Dosyalar |
 |---|---|
@@ -104,6 +104,18 @@ En sona kalır. Haruna gibi mpv üzerine kurulu bir arayüzdür, ama nvgui için
 - Buffer gizlenince video duraklar (ayarla), müzik sürer.
 
 **Kabul:** Müzik, penceresi kapalıyken çalmayı sürdürür ve komutla denetlenir. Video split'te oynar; duraklatma, sarma, ses, altyazı ve tam ekran Neovim tuşlarıyla çalışır. 1080p60 videoda kare atlaması ölçülür ve mpv'nin tek başına çalışmasıyla karşılaştırılır. mpv çökünce Neovim oturumu yaşar.
+
+## E3 — PDF görüntüleyici
+
+En sona kalır. Typst önizlemesi ve E1 ile aynı kalıp: Lua eklentisi ve ayrı üretici süreç. Motor PDFium'dur (metin, arama, bağlantı ve şifre desteği hazır, bozuk dosyalarda sağlam); `.so` pakete eklenir ve küçük bir arayüzün arkasında durur, ileride hayro ile değiştirilebilir.
+
+| Paket | Dosyalar |
+|---|---|
+| Üretici: sayfa çizimi, metin, arama, bağlantı, içindekiler | `apps/nvgui-pdf/` |
+| Lua API, `:Nvgui pdf`, arama ve içindekiler tuşları | `lua/nvgui/pdf.lua` |
+| Telescope önizlemesi | `lua/telescope/_extensions/nvgui.lua` |
+
+**Kabul:** Yüzlerce sayfalık PDF'te yalnızca görünen sayfalar çizilir, yakınlaşınca metin nettir. Arama, içindekilerden atlama, bağlantı ve metin kopyalama çalışır; kalınan sayfa hatırlanır. Şifreli dosya parola sorar. Bozuk dosya yalnızca hata metni gösterir. SyncTeX ikinci adımdır.
 
 ## Riskler
 
