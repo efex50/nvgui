@@ -1,0 +1,158 @@
+//! Neovim UI olaylarının ayrıştırılmış hali. Üreten `nvgui-nvim`, tüketen `grid`.
+
+use crate::id::{BufId, GridId, WinId};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cell {
+    /// Geniş karakterin ikinci hücresi boş dizedir.
+    pub text: String,
+    /// `grid_line` içindeki "öncekiyle aynı" kısaltması ayrıştırıcıda çözülmüştür.
+    pub hl: u64,
+    pub repeat: u32,
+}
+
+/// Sahneyi etkileyen redraw olayları. Tanınmayan olay hata değildir, atlanır.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiOp {
+    GridResize {
+        grid: GridId,
+        width: u32,
+        height: u32,
+    },
+    GridLine {
+        grid: GridId,
+        row: u32,
+        col: u32,
+        cells: Vec<Cell>,
+    },
+    GridScroll {
+        grid: GridId,
+        top: u32,
+        bottom: u32,
+        left: u32,
+        right: u32,
+        rows: i32,
+    },
+    GridClear(GridId),
+    GridDestroy(GridId),
+    CursorGoto {
+        grid: GridId,
+        row: u32,
+        col: u32,
+    },
+    WinPos {
+        grid: GridId,
+        win: WinId,
+        row: u32,
+        col: u32,
+        width: u32,
+        height: u32,
+    },
+    /// row/col: nvim 0.12+ `screen_row`/`screen_col`; yoksa anchor'dan hesaplanan değer.
+    WinFloatPos {
+        grid: GridId,
+        win: WinId,
+        row: u32,
+        col: u32,
+        z: i32,
+        order: u64,
+        mouse: bool,
+    },
+    MsgSetPos {
+        grid: GridId,
+        row: u32,
+        z: i32,
+        order: u64,
+    },
+    WinHide(GridId),
+    WinClose(GridId),
+    DefaultColors {
+        fg: u32,
+        bg: u32,
+        sp: u32,
+    },
+    HlAttr {
+        id: u64,
+        attr: HlAttr,
+    },
+    ModeInfo(Vec<ModeInfo>),
+    ModeChange {
+        name: String,
+        index: u32,
+    },
+    BusyStart,
+    BusyStop,
+    SetTitle(String),
+    /// Sahne yalnızca burada yayımlanır.
+    Flush,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HlAttr {
+    pub fg: Option<u32>,
+    pub bg: Option<u32>,
+    pub sp: Option<u32>,
+    pub reverse: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub undercurl: bool,
+    pub strikethrough: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModeInfo {
+    pub shape: CursorShape,
+    /// Hücrenin yüzdesi; 0 ise tam hücre.
+    pub percentage: u32,
+    pub attr_id: u64,
+}
+
+/// `lua/nvgui` köprüsünden gelen bildirimler.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LuaEvent {
+    WinBuf {
+        win: WinId,
+        buf: BufId,
+    },
+    WinClosed(WinId),
+    BufWiped(BufId),
+    UiEnter {
+        chan: u64,
+    },
+    UiLeave {
+        chan: u64,
+    },
+    SpawnWayland {
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+    },
+    CreateCanvas {
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+    },
+    /// Lua eklentisi -> canvas üreticisi; içerik eklentiye aittir.
+    CanvasMessage {
+        buf: BufId,
+        data: Vec<u8>,
+    },
+    Viewport {
+        win: WinId,
+        scroll_x: f32,
+        scroll_y: f32,
+        zoom: f32,
+    },
+    Focus {
+        buf: BufId,
+    },
+}

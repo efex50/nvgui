@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+nvgui-core = { path = "crates/core" }
+nvgui-ipc = { path = "crates/ipc" }
+nvgui-nvim = { path = "crates/nvim" }
+nvgui-gpu = { path = "crates/gpu" }
+nvgui-wayland = { path = "crates/wayland" }
+nvgui-session = { path = "crates/session" }
+
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+crossbeam-channel = "0.5"
+rmpv = "1.3"
+rustix = { version = "1.1", features = ["net", "fs", "mm", "process"] }
+memmap2 = "0.9"
+wgpu = "31.0.1"
+cosmic-text = "0.19"
+winit = { version = "0.30.13", default-features = false, features = ["wayland", "wayland-dlopen", "rwh_06"] }
+calloop = "0.14"
+smithay = { version = "0.7.1", default-features = false, features = ["wayland_frontend", "desktop"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

@@ -1,0 +1,17 @@
+[package]
+name = "nvgui-ipc"
+description = "Canvas ve presenter soket protokolu, memfd ve SCM_RIGHTS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nvgui-core.workspace = true
+thiserror.workspace = true
+rmpv.workspace = true
+rustix.workspace = true
+memmap2.workspace = true

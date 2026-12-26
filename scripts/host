@@ -1,0 +1,11 @@
+#!/bin/sh
+# Host'ta cargo: libxkbcommon-devel yoksa yalnızca link için .so bağı üretir.
+# Kullanım: scripts/host cargo test -p nvgui-wayland
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+lib=$root/target/hostlibs
+if ! pkg-config --exists xkbcommon 2>/dev/null && [ -e /usr/lib64/libxkbcommon.so.0 ]; then
+  mkdir -p "$lib" && ln -sf /usr/lib64/libxkbcommon.so.0 "$lib/libxkbcommon.so"
+  export LIBRARY_PATH="$lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+fi
+exec "$@"

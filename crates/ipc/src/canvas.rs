@@ -1,0 +1,79 @@
+//! Canvas üreticisi <-> oturum. Üretici `NVGUI_CANVAS_SOCKET` ile bağlanır.
+//!
+//! Sunucu memfd'leri oluşturur, F_SEAL_SHRINK | F_SEAL_GROW uygular ve FD'yi verir.
+//! Mühür boyut değişimini (SIGBUS) engeller, eşzamanlı yazmayı engellemez; onu lease korur.
+
+use nvgui_core::{
+    frame::PixelLayout,
+    geometry::{PixelRect, Size},
+    id::SurfaceRef,
+};
+
+/// Bir tampon slotunun geçici sahipliği.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lease {
+    pub owner: SurfaceRef,
+    pub slot: u32,
+    pub seq: u64,
+}
+
+/// İçerik pikseli cinsinden kaydırma; `size` pencerenin fiziksel pikseli.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub zoom: f32,
+    pub size: Size,
+}
+
+/// Mesaj gövdesi sınırı; aşan bağlantı kapatılır.
+pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub enum ToServer {
+    Hello {
+        version: u32,
+    },
+    Configure {
+        layout: PixelLayout,
+        slots: u32,
+    },
+    Present {
+        lease: Lease,
+        damage: Vec<PixelRect>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum ToProducer {
+    Welcome {
+        version: u32,
+        surface: SurfaceRef,
+    },
+    /// `slots` adet FD bu mesajla birlikte gelir.
+    Buffers {
+        layout: PixelLayout,
+        slots: u32,
+    },
+    /// Slot üreticiye geçti. İlk teslimde ve GPU'ya kopyadan ya da kare atlandıktan sonra gelir.
+    Release {
+        lease: Lease,
+    },
+    Resized {
+        size: Size,
+        scale: f64,
+    },
+    Visible(bool),
+    /// Lua eklentisi -> üretici, ör. kaydedilmemiş buffer metni.
+    Message(Vec<u8>),
+    /// Görünen bölge; yalnızca odaktaki pencere için, son değer geçerli olacak şekilde
+    /// birleştirilerek gönderilir. Üretici net çizmek için bunu kullanır.
+    Viewport(Viewport),
+    /// Surface içinde normalize (0..1) tıklama.
+    Click {
+        u: f32,
+        v: f32,
+        button: u32,
+    },
+    Closed,
+}

@@ -1,0 +1,15 @@
+[package]
+name = "nvgui-present"
+description = "Kalici oturumun birlesik goruntusunu Wayland penceresinde sunan ince istemci"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nvgui-core.workspace = true
+nvgui-ipc.workspace = true
+anyhow.workspace = true

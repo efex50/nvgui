@@ -1,0 +1,60 @@
+//! Gömülü Smithay compositor'u. Kendi calloop thread'inde çalışır ve bütün Wayland
+//! nesnelerinin tek sahibidir; dışarıya yalnızca aşağıdaki tipler çıkar.
+//!
+//! - Her SurfaceId'nin kendi dinleme soketi vardır; PID ile eşleştirme yoktur.
+//! - `wl_shm` içeriği commit'te sahipli belleğe kopyalanır, hemen ardından
+//!   `wl_buffer.release` gönderilir.
+//! - Frame callback release'ten bağımsızdır: yalnızca `FrameTick` ile ve yalnızca
+//!   görünür surface'lere gönderilir.
+
+use nvgui_core::{
+    frame::CpuFrame,
+    geometry::{Point, Rect, Size},
+    id::{ImageKey, PartId, SurfaceRef},
+    input::{KeyEvent, PointerEvent},
+};
+
+#[derive(Debug, Clone)]
+pub struct SpawnSpec {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub size: Size,
+}
+
+#[derive(Debug, Clone)]
+pub enum WaylandCmd {
+    Spawn(SurfaceRef, SpawnSpec),
+    Configure(SurfaceRef, Size),
+    Visible(SurfaceRef, bool),
+    /// `None` odağı kaldırır; compositor basılı tuşları bırakır.
+    KeyboardFocus(Option<ImageKey>),
+    Key(KeyEvent),
+    /// `local` hedefin kendi koordinatındadır.
+    Pointer {
+        target: ImageKey,
+        local: Point,
+        event: PointerEvent,
+    },
+    /// Host keymap'i (XKB metni).
+    Keymap(String),
+    FrameTick,
+    /// xdg close -> süre dolarsa kendi başlattığımız sürece SIGTERM.
+    Close(SurfaceRef),
+    Shutdown,
+}
+
+#[derive(Debug, Clone)]
+pub enum WaylandEvent {
+    Mapped(SurfaceRef),
+    /// Kök, alt yüzey ve popup yerleşimi (köke göre, alttan üste).
+    Layout(SurfaceRef, Vec<(PartId, Rect)>),
+    /// ImageKey başına tek bekleyen karelik kutuya konur.
+    Frame(CpuFrame),
+    Title(SurfaceRef, String),
+    Exited {
+        surface: SurfaceRef,
+        code: Option<i32>,
+    },
+    Failed(SurfaceRef, String),
+}
