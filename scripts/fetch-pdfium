@@ -1,0 +1,12 @@
+#!/bin/sh
+# Sabitlenmiş PDFium'u (V8'siz) indirir, sağlamasını denetler: target/pdfium/lib/libpdfium.so
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd); d=$root/target/pdfium
+ver=chromium/8230
+sum=c6574db9540041abed514ec5ab51a764a281b9c36bee764b81397ac39ead63a8
+[ "$(cat "$d/.sum" 2>/dev/null)" = "$sum" ] && [ -f "$d/lib/libpdfium.so" ] && exit 0
+tmp=$d.tmp; rm -rf "$tmp"; mkdir -p "$tmp"
+curl -fsSL -o "$tmp/p.tgz" "https://github.com/bblanchon/pdfium-binaries/releases/download/$ver/pdfium-linux-x64.tgz"
+echo "$sum  $tmp/p.tgz" | sha256sum -c --quiet
+tar xzf "$tmp/p.tgz" -C "$tmp"; rm "$tmp/p.tgz"; echo "$sum" > "$tmp/.sum"
+rm -rf "$d"; mv "$tmp" "$d"
