@@ -18,4 +18,7 @@ Kalıcı oturum (pencereyi kapatsan da uygulamalar yaşar):
   bin/nvgui --session is --tty    aynı oturum terminalde; :detach ile grafik görünüm döner
   bin/nvgui --list-sessions       açık oturumlar; oturumu :qa bitirir
 
+Uzak oturum (iki tarafta waypipe, sunucuda bu klasör ~/opt/nvgui altında):
+  bin/nvgui --connect ssh://sunucu/is
+
 Sorun olursa günlük:   NVGUI_LOG=debug bin/nvgui dosya 2> nvgui.log

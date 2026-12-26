@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use nvgui_session::Endpoint;
 
+use crate::connect::{Target, parse_target};
+
 pub const USAGE: &str = "\
 Kullanım: nvgui [SEÇENEKLER] [dosyalar...]
 
@@ -17,6 +19,9 @@ Seçenekler:
                       Oturum yoksa başlatılır, varsa ona bağlanılır.
   --tty               --session ile: oturumu bu terminalde aç (nvim --remote-ui)
   --headless          --session ile: oturum sunucusunu ön planda çalıştır
+  --start             --session ile: oturumu arka planda başlat, pencere açma
+  --connect <url>     Uzak oturum: ssh://[kullanıcı@]sunucu[:port]/oturum
+  --remote-nvgui <y>  --connect ile: sunucudaki nvgui'nin yolu
   --list-sessions     Çalışan oturumları listele
   --help, -h          Bu yardım metnini göster
 ";
@@ -34,6 +39,7 @@ pub enum SessionMode {
     Window,
     Tty,
     Headless,
+    Start,
     List,
 }
 
@@ -49,8 +55,15 @@ pub struct SessionArgs {
     pub lua_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ConnectArgs {
+    pub target: Target,
+    pub remote_nvgui: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum ParseOutcome {
+    Connect(ConnectArgs),
     Run(CliArgs),
     Session(SessionArgs),
     Help,
@@ -66,6 +79,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
     let mut positional_only = false;
     let mut session: Option<String> = None;
     let mut mode = SessionMode::Window;
+    let mut connect: Option<Target> = None;
+    let mut remote_nvgui: Option<String> = None;
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -83,13 +98,24 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         if let Some(m) = match arg.as_str() {
             "--tty" => Some(SessionMode::Tty),
             "--headless" => Some(SessionMode::Headless),
+            "--start" => Some(SessionMode::Start),
             "--list-sessions" => Some(SessionMode::List),
             _ => None,
         } {
             if mode != SessionMode::Window {
-                anyhow::bail!("--tty, --headless ve --list-sessions birlikte kullanılamaz");
+                anyhow::bail!(
+                    "--tty, --headless, --start ve --list-sessions birlikte kullanılamaz"
+                );
             }
             mode = m;
+            continue;
+        }
+        if let Some(val) = take_value(&arg, "--connect", &mut args)? {
+            connect = Some(parse_target(&val)?);
+            continue;
+        }
+        if let Some(val) = take_value(&arg, "--remote-nvgui", &mut args)? {
+            remote_nvgui = Some(val);
             continue;
         }
         if let Some(val) = take_value(&arg, "--session", &mut args)? {
@@ -138,6 +164,24 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         files.push(arg);
     }
 
+    if let Some(target) = connect {
+        if session.is_some()
+            || mode != SessionMode::Window
+            || server.is_some()
+            || clean
+            || !files.is_empty()
+        {
+            anyhow::bail!("--connect yalnızca --remote-nvgui ile birlikte kullanılabilir");
+        }
+        return Ok(ParseOutcome::Connect(ConnectArgs {
+            target,
+            remote_nvgui,
+        }));
+    }
+    if remote_nvgui.is_some() {
+        anyhow::bail!("--remote-nvgui için --connect gerekli");
+    }
+
     if session.is_some() || mode != SessionMode::Window {
         if server.is_some() {
             anyhow::bail!("--server ile --session birlikte kullanılamaz");
@@ -145,7 +189,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         let name = match session {
             Some(name) => name,
             None if mode == SessionMode::List => String::new(),
-            None => anyhow::bail!("--tty ve --headless için --session <ad> gerekli"),
+            None => anyhow::bail!("--tty, --headless ve --start için --session <ad> gerekli"),
         };
         return Ok(ParseOutcome::Session(SessionArgs {
             mode,

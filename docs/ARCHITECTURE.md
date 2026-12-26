@@ -101,6 +101,8 @@ Terminal bağlıyken grafik pencere bunu yazıyla söyler ve girdi almaz. Kalıc
 
 **Kalıcı oturum:** `~/.local/state/nvgui/sessions/<ad>/` (0700; `$XDG_RUNTIME_DIR` çıkışta silindiği için kullanılmaz) içinde `lock`, `present.sock`, `nvim.sock`, `log`. Son bağlanan pencere kazanır, eskisi `Refused` alır; böylece donmuş bir bağlantı oturumu kilitlemez. Presenter kareyi kopyalar kopyalamaz slotu, gösterince `FrameDone` yollar; aynı anda tek kare yoldadır. Hasar, önceki kareyle satır karşılaştırmasından çıkar. Pencere yokken çizim ve frame callback yoktur.
 
+**Uzak oturum:** `--connect` önce ssh ile sunucuda waypipe ve nvgui'yi arar, oturumu waypipe ortamının dışında başlatır (`--start`), sonra aynı ControlMaster üzerinden `waypipe --no-gpu ssh … nvgui --session` çalıştırır. waypipe'ın ekranına yalnızca `nvgui-present` bağlanır. Canlılık denetimi 5 sn × 2; kopunca 1–15 sn aralıkla yeniden denenir. 40 ms gidiş dönüşte tuş→ekran ortancası 97 ms, tuş başına ~2,5 KiB ölçüldü (debug derleme, 1280x800).
+
 Aynı anda iki görünüm sunulmaz: ölçümde float konumları kaybolduğu için güvenilir yapılamıyor.
 
 ## 7. Girdi

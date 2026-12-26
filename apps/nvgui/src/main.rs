@@ -1,6 +1,7 @@
 //! `nvgui`: yerel Wayland/winit penceresinde `Session`'ı çalıştıran giriş noktası.
 
 mod cli;
+mod connect;
 mod headless;
 mod launch;
 
@@ -336,8 +337,13 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(ParseOutcome::Run(args)) => args,
-        Ok(ParseOutcome::Session(args)) => {
-            return match launch::run(args) {
+        Ok(outcome @ (ParseOutcome::Session(_) | ParseOutcome::Connect(_))) => {
+            let result = match outcome {
+                ParseOutcome::Session(args) => launch::run(args),
+                ParseOutcome::Connect(args) => connect::run(&args),
+                _ => unreachable!(),
+            };
+            return match result {
                 Ok(code) => code,
                 Err(err) => {
                     eprintln!("nvgui: {err:#}");

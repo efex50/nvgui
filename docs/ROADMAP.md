@@ -2,7 +2,7 @@
 
 Her kilometre taşı kabul ölçütü geçmeden sonraki başlamaz. Tablo satırları ayrı ajanlara verilebilir; dosyalar çakışmaz. `Cargo.toml`, `Cargo.lock`, `lib.rs` ve `crates/core` tipleri yalnızca entegratörde değişir.
 
-**Durum (2026-12-26):** M0–M4 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. Sıradaki M5. E1 (resim görüntüleyici) ve E2 (müzik ve video) en sonda.
+**Durum (2026-12-26):** M0–M5 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. Sıradaki DMA-BUF. E1 (resim görüntüleyici) ve E2 (müzik ve video) en sonda.
 
 ## M0 — Wayland fizibilitesi (geçiş kapısı)
 
@@ -65,8 +65,8 @@ En riskli parça önce, Neovim olmadan.
 
 | Paket | Dosyalar |
 |---|---|
-| SSH, waypipe başlatma, hata bildirimi | `apps/nvgui/src/{ssh,connect}.rs` |
-| Kopma ve ölçek testleri | `tests/remote/` |
+| SSH, waypipe başlatma, hata bildirimi | `apps/nvgui/src/connect.rs` |
+| Kopma, donma ve gecikme testleri | `tests/e2e/{remote.sh,cut_proxy.py,latency.py}` |
 
 **Kabul:** `nvgui --connect ssh://efeserver/dev` çalışır. SSH tuş basılıyken kesilip bağlanınca tuş takılı kalmaz, süreçler değişmez, ilk kare tamdır.
 

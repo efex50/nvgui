@@ -93,6 +93,9 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
     } else {
         start_server(&args, &paths)?;
     }
+    if args.mode == SessionMode::Start {
+        return Ok(ExitCode::SUCCESS);
+    }
     let err = match args.mode {
         SessionMode::Tty => Command::new(&args.nvim_prog)
             .arg("--server")
