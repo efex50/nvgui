@@ -1,0 +1,335 @@
+//! `rpcnotify(chan, "nvgui", kind, payload_map)` bildirimlerini `LuaEvent`'e çevirir.
+
+use nvgui_core::{
+    id::{BufId, WinId},
+    ui::LuaEvent,
+};
+use rmpv::Value;
+
+pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
+    let kind = params.first()?.as_str()?;
+    let payload = params.get(1)?.as_map()?;
+
+    let ev = match kind {
+        "win_buf" => LuaEvent::WinBuf {
+            win: WinId(get_i64(payload, "win")?),
+            buf: BufId(get_i64(payload, "buf")?),
+        },
+        "win_closed" => LuaEvent::WinClosed(WinId(get_i64(payload, "win")?)),
+        "buf_wiped" => LuaEvent::BufWiped(BufId(get_i64(payload, "buf")?)),
+        "ui_enter" => LuaEvent::UiEnter {
+            chan: get_u64(payload, "chan")?,
+        },
+        "ui_leave" => LuaEvent::UiLeave {
+            chan: get_u64(payload, "chan")?,
+        },
+        "spawn_wayland" => LuaEvent::SpawnWayland {
+            buf: BufId(get_i64(payload, "buf")?),
+            argv: get_argv(payload, "argv")?,
+            cwd: get_string(payload, "cwd")?,
+        },
+        "create_canvas" => LuaEvent::CreateCanvas {
+            buf: BufId(get_i64(payload, "buf")?),
+            argv: get_argv(payload, "argv")?,
+            cwd: get_string(payload, "cwd")?,
+        },
+        "canvas_message" => LuaEvent::CanvasMessage {
+            buf: BufId(get_i64(payload, "buf")?),
+            data: get_bytes(payload, "data")?,
+        },
+        "viewport" => LuaEvent::Viewport {
+            win: WinId(get_i64(payload, "win")?),
+            scroll_x: get_f32(payload, "scroll_x")?,
+            scroll_y: get_f32(payload, "scroll_y")?,
+            zoom: get_f32(payload, "zoom")?,
+        },
+        "focus" => LuaEvent::Focus {
+            buf: BufId(get_i64(payload, "buf")?),
+        },
+        other => {
+            tracing::debug!(kind = other, "skipping unknown nvgui lua notification");
+            return None;
+        }
+    };
+
+    Some(ev)
+}
+
+fn map_get<'a>(map: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
+    map.iter()
+        .find(|(k, _)| k.as_str() == Some(key))
+        .map(|(_, v)| v)
+}
+
+fn get_i64(map: &[(Value, Value)], key: &str) -> Option<i64> {
+    as_i64(map_get(map, key)?)
+}
+
+fn get_u64(map: &[(Value, Value)], key: &str) -> Option<u64> {
+    as_u64(map_get(map, key)?)
+}
+
+fn get_f32(map: &[(Value, Value)], key: &str) -> Option<f32> {
+    as_f32(map_get(map, key)?)
+}
+
+fn get_string(map: &[(Value, Value)], key: &str) -> Option<String> {
+    map_get(map, key)?.as_str().map(str::to_owned)
+}
+
+fn get_bytes(map: &[(Value, Value)], key: &str) -> Option<Vec<u8>> {
+    match map_get(map, key)? {
+        Value::Binary(b) => Some(b.clone()),
+        Value::String(s) => Some(s.as_bytes().to_vec()),
+        _ => None,
+    }
+}
+
+fn get_argv(map: &[(Value, Value)], key: &str) -> Option<Vec<String>> {
+    match map_get(map, key)? {
+        Value::Array(items) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+        // LuaJIT encodes an empty table `{}` as an empty msgpack map.
+        Value::Map(entries) if entries.is_empty() => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+fn as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(i) => i.as_i64(),
+        Value::F32(f) => float_to_i64(f64::from(*f)),
+        Value::F64(f) => float_to_i64(*f),
+        _ => None,
+    }
+}
+
+fn float_to_i64(f: f64) -> Option<i64> {
+    // 2^63 is exact in f64; i64::MAX rounds up to 2^63, so compare strictly below it.
+    if f.is_finite()
+        && f.fract() == 0.0
+        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+    {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+fn as_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Integer(i) => i.as_u64(),
+        Value::F32(f) => float_to_u64(f64::from(*f)),
+        Value::F64(f) => float_to_u64(*f),
+        _ => None,
+    }
+}
+
+fn float_to_u64(f: f64) -> Option<u64> {
+    if f.is_finite() && f.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(&f) {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+fn as_f32(v: &Value) -> Option<f32> {
+    let f = match v {
+        Value::Integer(i) => i
+            .as_i64()
+            .map(|n| n as f32)
+            .or_else(|| i.as_u64().map(|n| n as f32))?,
+        Value::F32(f) => *f,
+        Value::F64(f) => *f as f32,
+        _ => return None,
+    };
+    f.is_finite().then_some(f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: Vec<(&str, Value)>) -> Value {
+        Value::Map(
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Value::from(k), v))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn parses_all_kinds_with_int_and_float_numbers() {
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("win_buf"),
+                map(vec![
+                    ("win", Value::from(1000.0)),
+                    ("buf", Value::from(3u64))
+                ]),
+            ]),
+            Some(LuaEvent::WinBuf {
+                win: WinId(1000),
+                buf: BufId(3),
+            })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("win_closed"),
+                map(vec![("win", Value::from(1001i64))]),
+            ]),
+            Some(LuaEvent::WinClosed(WinId(1001)))
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("buf_wiped"),
+                map(vec![("buf", Value::from(4.0f32))]),
+            ]),
+            Some(LuaEvent::BufWiped(BufId(4)))
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("ui_enter"),
+                map(vec![("chan", Value::from(2.0))]),
+            ]),
+            Some(LuaEvent::UiEnter { chan: 2 })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("ui_leave"),
+                map(vec![("chan", Value::from(5u64))]),
+            ]),
+            Some(LuaEvent::UiLeave { chan: 5 })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("spawn_wayland"),
+                map(vec![
+                    ("buf", Value::from(7i64)),
+                    (
+                        "argv",
+                        Value::from(vec![Value::from("mpv"), Value::from("a.mp4")])
+                    ),
+                    ("cwd", Value::from("/tmp")),
+                ]),
+            ]),
+            Some(LuaEvent::SpawnWayland {
+                buf: BufId(7),
+                argv: vec!["mpv".into(), "a.mp4".into()],
+                cwd: "/tmp".into(),
+            })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("create_canvas"),
+                map(vec![
+                    ("buf", Value::from(8i64)),
+                    ("argv", Value::Map(vec![])),
+                    ("cwd", Value::from(".")),
+                ]),
+            ]),
+            Some(LuaEvent::CreateCanvas {
+                buf: BufId(8),
+                argv: vec![],
+                cwd: ".".into(),
+            })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("canvas_message"),
+                map(vec![
+                    ("buf", Value::from(8i64)),
+                    ("data", Value::from("hi"))
+                ]),
+            ]),
+            Some(LuaEvent::CanvasMessage {
+                buf: BufId(8),
+                data: b"hi".to_vec(),
+            })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("canvas_message"),
+                map(vec![
+                    ("buf", Value::from(8i64)),
+                    ("data", Value::Binary(vec![0, 1, 255])),
+                ]),
+            ]),
+            Some(LuaEvent::CanvasMessage {
+                buf: BufId(8),
+                data: vec![0, 1, 255],
+            })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("viewport"),
+                map(vec![
+                    ("win", Value::from(1000i64)),
+                    ("scroll_x", Value::from(10i64)),
+                    ("scroll_y", Value::from(20.5f64)),
+                    ("zoom", Value::from(1.25f32)),
+                ]),
+            ]),
+            Some(LuaEvent::Viewport {
+                win: WinId(1000),
+                scroll_x: 10.0,
+                scroll_y: 20.5,
+                zoom: 1.25,
+            })
+        );
+        assert_eq!(
+            parse_lua_notification(&[Value::from("focus"), map(vec![("buf", Value::from(9i64))]),]),
+            Some(LuaEvent::Focus { buf: BufId(9) })
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_payloads() {
+        assert_eq!(parse_lua_notification(&[]), None);
+        assert_eq!(parse_lua_notification(&[Value::from("win_buf")]), None);
+        assert_eq!(
+            parse_lua_notification(&[Value::from("unknown"), map(vec![])]),
+            None
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("win_buf"),
+                map(vec![("win", Value::from(1.5)), ("buf", Value::from(2i64))]),
+            ]),
+            None
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("ui_enter"),
+                map(vec![("chan", Value::from(-1i64))]),
+            ]),
+            None
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("viewport"),
+                map(vec![
+                    ("win", Value::from(1i64)),
+                    ("scroll_x", Value::from(f64::NAN)),
+                    ("scroll_y", Value::from(0.0)),
+                    ("zoom", Value::from(1.0)),
+                ]),
+            ]),
+            None
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("spawn_wayland"),
+                map(vec![
+                    ("buf", Value::from(1i64)),
+                    ("argv", Value::from(vec![Value::from(42i64)])),
+                    ("cwd", Value::from("/")),
+                ]),
+            ]),
+            None
+        );
+    }
+}

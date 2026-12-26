@@ -14,6 +14,16 @@ use nvgui_core::{
     input::{KeyEvent, PointerEvent},
 };
 
+mod process;
+mod runtime;
+mod server;
+mod shm;
+mod state;
+#[cfg(test)]
+mod tests;
+
+pub use runtime::{Config, WaylandError, WaylandHandle, start};
+
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
     pub argv: Vec<String>,

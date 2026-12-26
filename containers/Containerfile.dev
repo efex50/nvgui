@@ -8,4 +8,6 @@ RUN dnf -y install --setopt=install_weak_deps=False \
       neovim weston foot cage sway grim wtype waypipe mpv zathura zathura-pdf-poppler \
       dejavu-sans-mono-fonts python3-msgpack openssh-clients \
     && dnf clean all
+# sway'in cap_sys_nice işareti yetkisiz konteynerde exec'i engeller; test için gerekmez.
+RUN setcap -r /usr/bin/sway
 WORKDIR /work
