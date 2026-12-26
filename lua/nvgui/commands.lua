@@ -3,6 +3,7 @@ local canvas = require("nvgui.canvas")
 local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
 local music = require("nvgui.music")
+local pdf = require("nvgui.pdf")
 local sync = require("nvgui.sync")
 local typst = require("nvgui.typst")
 local video = require("nvgui.video")
@@ -10,7 +11,7 @@ local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "music", "video", "list", "close" }
+local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local get_config_fn = function()
@@ -112,7 +113,7 @@ end
 
 function M.execute(fargs)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|music|video|list|close> ...")
+    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|pdf|music|video|list|close> ...")
     return
   end
 
@@ -166,6 +167,17 @@ function M.execute(fargs)
       path = raw ~= "%" and raw or nil
     end
     return image.open(path)
+  elseif sub == "pdf" then
+    if not ensure_attached() then
+      return
+    end
+    local path = nil
+    if #fargs >= 2 then
+      local raw = #fargs == 2 and fargs[2] or table.concat(fargs, " ", 2)
+      -- `%` geçerli dosyadır; `~` ve göreli yol pdf.open içinde fnamemodify ile açılır.
+      path = raw ~= "%" and raw or nil
+    end
+    return pdf.open(path)
   elseif sub == "music" then
     return music.command(slice_from(fargs, 2))
   elseif sub == "video" then
@@ -235,7 +247,7 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
   end
 
   local sub = tokens[2]
-  if sub == "open" or sub == "image" or sub == "video" then
+  if sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
     return safe_getcompletion(arg_lead, "file")
   elseif sub == "music" then
     local matches = {}
@@ -284,7 +296,7 @@ function M.setup(get_config)
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, music, video, list, close)",
+    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, pdf, music, video, list, close)",
   })
 end
 
