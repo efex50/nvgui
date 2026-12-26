@@ -64,6 +64,8 @@ pub enum WaylandEvent {
     /// ImageKey başına tek bekleyen karelik kutuya konur.
     Frame(CpuFrame),
     Title(SurfaceRef, String),
+    /// Fare altındaki uygulamanın istediği imleç adı (CSS); `None` gizli.
+    Cursor(Option<&'static str>),
     Exited {
         surface: SurfaceRef,
         code: Option<i32>,

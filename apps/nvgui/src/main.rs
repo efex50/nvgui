@@ -99,6 +99,15 @@ impl App {
         {
             window.set_title(&title);
         }
+        if let (Some(window), Some(session)) = (&self.window, &mut self.session)
+            && let Some(cursor) = session.take_cursor_update()
+        {
+            window.set_cursor_visible(cursor.is_some());
+            if let Some(name) = cursor {
+                let icon: winit::window::CursorIcon = name.parse().unwrap_or_default();
+                window.set_cursor(icon);
+            }
+        }
     }
 
     fn can_draw(&self) -> bool {

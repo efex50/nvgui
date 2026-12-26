@@ -2,7 +2,7 @@
 
 Neovim'i çalışma alanı yöneticisi olarak kullanan GUI. Wayland uygulamaları (PDF, video, tarayıcı) ve piksel canvas'ları Neovim split'lerinin içinde, buffer olarak yaşar. Rust, wgpu ve Smithay ile yazılır.
 
-**Durum:** M0, M1 ve M2 kabul testlerini geçti. Kalıcı oturum, uzaktan kullanım (M4–M5) ve M3 henüz yok.
+**Durum:** M0–M3 kabul testlerini geçti. Kalıcı oturum ve uzaktan kullanım (M4–M5) henüz yok.
 
 ## Deneme
 

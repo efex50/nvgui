@@ -168,6 +168,7 @@ pub struct Session {
     router: InputRouter,
     /// Sürüklenen canvas'ın Neovim penceresi.
     canvas_drag_win: Option<WinId>,
+    cursor_update: Option<Option<&'static str>>,
     parts: HashMap<SurfaceId, Vec<(PartId, Rect)>>,
     image_sizes: HashMap<ImageKey, Size>,
     canvas_meta: HashMap<SurfaceRef, CanvasMeta>,
@@ -283,6 +284,7 @@ impl Session {
             pending_mappings: Vec::new(),
             router: InputRouter::new(),
             canvas_drag_win: None,
+            cursor_update: None,
             parts: HashMap::new(),
             image_sizes: HashMap::new(),
             canvas_meta: HashMap::new(),
@@ -351,6 +353,11 @@ impl Session {
         } else {
             None
         }
+    }
+
+    /// Host'a uygulanacak yeni imleç: `Some(None)` gizle, `Some(Some(ad))` CSS adı.
+    pub fn take_cursor_update(&mut self) -> Option<Option<&'static str>> {
+        self.cursor_update.take()
     }
 
     pub fn cell_size(&self) -> Size {
@@ -1265,6 +1272,7 @@ impl Session {
                 }
                 tracing::debug!(?sref, %title, "wayland başlık değişti");
             }
+            WaylandEvent::Cursor(name) => self.cursor_update = Some(name),
             WaylandEvent::Exited { surface, code } => {
                 if !self.table.is_current(surface) {
                     return;
@@ -1835,6 +1843,11 @@ impl Session {
                     local,
                     event,
                 } => {
+                    if matches!(event, PointerEvent::Button { pressed: true, .. })
+                        && self.router.keyboard_focus() == Some(target)
+                    {
+                        self.focus_window_under_pointer();
+                    }
                     if let Some(wl) = &self.wayland {
                         wl.send(WaylandCmd::Pointer {
                             target,
@@ -1937,21 +1950,26 @@ impl Session {
     }
 
     fn handle_canvas_press(&mut self, target: ImageKey) {
-        self.canvas_drag_win = None;
-        if let Some(hit) = self.grid_hit_at(self.last_pointer_pos)
-            && let InputTarget::Grid(grid) = hit.target
-            && let Some(placement) = self.published_grids.placements.get(&grid)
-            && let Some(win) = placement.win
-        {
-            if self.table.buf_for_win(win) == self.table.buf_for_surface(target.owner.id) {
-                self.canvas_drag_win = Some(win);
-            }
-            self.table.focus_window(win);
-            if let Some(nvim) = &self.nvim {
-                let _ = nvim.notify("nvim_set_current_win", vec![Value::from(win.0)]);
-            }
-            self.sync_surfaces();
+        let win = self.focus_window_under_pointer();
+        self.canvas_drag_win = win
+            .filter(|w| self.table.buf_for_win(*w) == self.table.buf_for_surface(target.owner.id));
+    }
+
+    /// Tıklanan surface'in penceresini Neovim'de etkin yapar; çıkışta kullanıcı orada kalır.
+    fn focus_window_under_pointer(&mut self) -> Option<WinId> {
+        let hit = self.grid_hit_at(self.last_pointer_pos)?;
+        let InputTarget::Grid(grid) = hit.target else {
+            return None;
+        };
+        let win = self.published_grids.placements.get(&grid)?.win?;
+        self.table.focus_window(win);
+        if let Some(nvim) = &self.nvim {
+            // Insert modundan surface'e geçilirse proxy buffer insert'te kalmasın.
+            let _ = nvim.notify("nvim_command", vec![Value::from("stopinsert")]);
+            let _ = nvim.notify("nvim_set_current_win", vec![Value::from(win.0)]);
         }
+        self.sync_surfaces();
+        Some(win)
     }
 
     fn handle_canvas_drag(&mut self, target: ImageKey, delta: Point) {

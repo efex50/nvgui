@@ -17,7 +17,14 @@ triangle.sh
 typst.sh
 pan.sh
 keymap.sh
+popup.sh
+workspace.sh
 "
+
+# Argüman verilirse yalnızca o senaryolar: all.sh popup workspace
+if [ "$#" -gt 0 ]; then
+  SCENARIOS="$(printf '%s.sh\n' "$@")"
+fi
 
 PASS=0
 FAIL=0

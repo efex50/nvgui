@@ -130,6 +130,10 @@ pub(crate) struct SurfaceRecord {
     parts: HashMap<ObjectId, PartState>,
     toplevels: Vec<ToplevelSurface>,
     popups: Vec<PopupSurface>,
+    /// `xdg_popup.grab` isteyen açık popup'lar, alttan üste.
+    grabs: Vec<PopupSurface>,
+    /// Klavyeyi alacak toplevel (ana pencere ya da son açılan/tıklanan diyalog).
+    active_toplevel: Option<ObjectId>,
     pending_callbacks: Vec<WlCallback>,
     last_layout: Vec<(PartId, Rect)>,
 }
@@ -149,6 +153,8 @@ impl SurfaceRecord {
             parts: HashMap::new(),
             toplevels: Vec::new(),
             popups: Vec::new(),
+            grabs: Vec::new(),
+            active_toplevel: None,
             pending_callbacks: Vec::new(),
             last_layout: Vec::new(),
         }
@@ -186,7 +192,53 @@ impl SurfaceRecord {
             .retain(|t| t.wl_surface().id() != *id && t.alive());
         self.popups
             .retain(|p| p.wl_surface().id() != *id && p.alive());
+        self.grabs
+            .retain(|p| p.wl_surface().id() != *id && p.alive());
         self.parts.remove(id);
+        if self.active_toplevel.as_ref() == Some(id) {
+            self.active_toplevel = None;
+        }
+    }
+
+    fn is_mapped_toplevel(&self, id: &ObjectId) -> bool {
+        self.toplevels
+            .iter()
+            .any(|t| t.wl_surface().id() == *id && t.alive())
+            && self.parts.get(id).is_some_and(|p| p.buffer_size.is_some())
+    }
+
+    /// Klavyenin gideceği yüzey: en üstteki yakalayan popup, yoksa etkin toplevel.
+    fn keyboard_surface(&self) -> Option<WlSurface> {
+        if let Some(popup) = self.grabs.iter().rev().find(|p| p.alive()) {
+            return Some(popup.wl_surface().clone());
+        }
+        let active = self
+            .active_toplevel
+            .as_ref()
+            .filter(|id| self.is_mapped_toplevel(id))
+            .and_then(|id| self.toplevels.iter().find(|t| t.wl_surface().id() == *id));
+        active
+            .or_else(|| {
+                self.toplevels
+                    .iter()
+                    .rev()
+                    .find(|t| self.is_mapped_toplevel(&t.wl_surface().id()))
+            })
+            .or_else(|| self.toplevels.iter().find(|t| t.alive()))
+            .map(|t| t.wl_surface().clone())
+    }
+
+    /// Bir parçanın (alt yüzey, popup) ait olduğu toplevel.
+    fn toplevel_of(&self, wl: &WlSurface) -> Option<ObjectId> {
+        let root = root_of_surface(wl);
+        if let Some(popup) = self
+            .popups
+            .iter()
+            .find(|p| p.wl_surface().id() == root.id())
+        {
+            return popup_root_toplevel(popup, &self.popups);
+        }
+        Some(root.id())
     }
 
     fn cleanup_socket(&mut self, removals: &mut Vec<RegistrationToken>) {
@@ -228,7 +280,6 @@ pub(crate) struct State {
     _cursor_shape_state: CursorShapeManagerState,
 
     pub(crate) runtime_dir: PathBuf,
-    output_size: Size,
     pub(crate) events: Arc<EventQueue>,
     pending_callbacks_flag: Arc<std::sync::atomic::AtomicBool>,
     start_time: Instant,
@@ -237,6 +288,9 @@ pub(crate) struct State {
 
     pressed_buttons: HashSet<u32>,
     pointer_lock: Option<PointerLock>,
+    /// Oturumun klavyeyi verdiği surface; içindeki yüzeyi compositor seçer.
+    keyboard_owner: Option<SurfaceRef>,
+    cursor: Option<&'static str>,
     host_layout_group: u32,
 }
 
@@ -305,7 +359,6 @@ impl State {
             _viewporter_state: viewporter_state,
             _cursor_shape_state: cursor_shape_state,
             runtime_dir,
-            output_size,
             events,
             pending_callbacks_flag,
             start_time: Instant::now(),
@@ -313,6 +366,8 @@ impl State {
             pending_listener_removals: Vec::new(),
             pressed_buttons: HashSet::new(),
             pointer_lock: None,
+            keyboard_owner: None,
+            cursor: Some("default"),
             host_layout_group: 0,
         };
 
@@ -427,15 +482,56 @@ impl State {
     }
 
     pub(crate) fn set_keyboard_focus(&mut self, target: Option<ImageKey>) {
-        let new_surface = target.and_then(|key| self.find_part_surface(key));
-        let keyboard = self.keyboard.clone();
-        let current = keyboard.current_focus();
-        if current == new_surface {
-            return;
+        let owner = target.map(|k| k.owner);
+        // Başka yere geçilince açık menüler kapanır.
+        let others: Vec<SurfaceRef> = self
+            .surfaces
+            .iter()
+            .filter(|(sref, r)| Some(**sref) != owner && !r.grabs.is_empty())
+            .map(|(sref, _)| *sref)
+            .collect();
+        for sref in others {
+            self.dismiss_grabs(sref);
         }
-        self.release_pressed_keys();
-        let serial = next_serial();
-        keyboard.set_focus(self, new_surface, serial);
+        if let Some(key) = target {
+            let clicked = self.find_part_surface(key);
+            if let Some(record) = self.surfaces.get_mut(&key.owner)
+                && let Some(wl) = clicked
+                && let Some(id) = record.toplevel_of(&wl)
+                // PartId(0) "uygulamaya gir" demektir; açık diyaloğu etkisizleştirmez.
+                && (key.part != PartId(0) || record.active_toplevel.is_none())
+            {
+                record.active_toplevel = Some(id);
+            }
+        }
+        if self.keyboard_owner != owner {
+            self.release_pressed_keys();
+        }
+        self.keyboard_owner = owner;
+        self.refresh_keyboard_focus();
+    }
+
+    /// Odaklı surface içinde menü/diyalog açılıp kapandıkça klavyeyi doğru yüzeye verir.
+    fn refresh_keyboard_focus(&mut self) {
+        let wanted = self
+            .keyboard_owner
+            .and_then(|sref| self.surfaces.get(&sref))
+            .and_then(SurfaceRecord::keyboard_surface);
+        let keyboard = self.keyboard.clone();
+        if keyboard.current_focus() != wanted {
+            keyboard.set_focus(self, wanted, next_serial());
+        }
+    }
+
+    fn dismiss_grabs(&mut self, sref: SurfaceRef) {
+        let Some(record) = self.surfaces.get_mut(&sref) else {
+            return;
+        };
+        for popup in std::mem::take(&mut record.grabs).into_iter().rev() {
+            if popup.alive() {
+                popup.send_popup_done();
+            }
+        }
     }
 
     pub(crate) fn handle_key(&mut self, event: KeyEvent) {
@@ -835,6 +931,9 @@ impl State {
             self.release_pressed_keys();
             keyboard.set_focus(self, None, next_serial());
         }
+        if self.keyboard_owner == Some(sref) {
+            self.keyboard_owner = None;
+        }
     }
 
     fn process_commit_node(&mut self, sref: SurfaceRef, wl_surface: &WlSurface) {
@@ -902,6 +1001,7 @@ impl State {
                 {
                     part.buffer_size = None;
                 }
+                self.refresh_keyboard_focus();
             }
             None => {}
         }
@@ -963,8 +1063,14 @@ impl State {
                 record.mapped = true;
             }
             let size_changed = prev_size != part.buffer_size;
+            if is_toplevel && prev_size.is_none() {
+                record.active_toplevel = Some(wl_surface.id());
+            }
             (part_id, seq, first_map, size_changed)
         };
+        if is_toplevel {
+            self.refresh_keyboard_focus();
+        }
 
         self.output.enter(wl_surface);
 
@@ -1025,6 +1131,7 @@ impl State {
         } else {
             toplevel.with_pending_state(|s| {
                 s.size = None;
+                s.bounds = logical_size(desired);
                 s.decoration_mode = Some(DecorationMode::ServerSide);
                 s.states.set(xdg_toplevel::State::Activated);
             });
@@ -1049,6 +1156,63 @@ impl State {
         }
     }
 
+    /// Popup'ı split'in içinde tutacak yer; sonuç üst yüzeyin pencere geometrisine göredir.
+    fn popup_geometry(
+        &self,
+        popup: &PopupSurface,
+        positioner: &PositionerState,
+    ) -> smithay::utils::Rectangle<i32, Logical> {
+        let bounds = popup.get_parent_surface().and_then(|parent| {
+            let record = self.surfaces.get(&surface_ref_of_wl(&parent)?)?;
+            let part = record.parts.get(&parent.id())?;
+            let (_, rect) = record
+                .last_layout
+                .iter()
+                .find(|(id, _)| *id == part.part_id)?;
+            let geo = surface_window_geometry(&parent, part)?;
+            let size = logical_size(record.desired_size)?;
+            let x = rect.x.round() as i32 + geo.loc.x;
+            let y = rect.y.round() as i32 + geo.loc.y;
+            Some(smithay::utils::Rectangle::new((-x, -y).into(), size))
+        });
+        match bounds {
+            Some(bounds) => positioner.get_unconstrained_geometry(bounds),
+            None => positioner.get_geometry(),
+        }
+    }
+
+    /// Ana pencere kapandıysa kalan pencereyi split'e yayar (açılış ekranından sonraki pencere).
+    fn promote_root_toplevel(&mut self, sref: SurfaceRef) {
+        let Some(record) = self.surfaces.get_mut(&sref) else {
+            return;
+        };
+        let alive = |id: &ObjectId, r: &SurfaceRecord| {
+            r.toplevels
+                .iter()
+                .any(|t| t.alive() && t.wl_surface().id() == *id)
+        };
+        if record
+            .root_toplevel
+            .as_ref()
+            .is_some_and(|id| alive(id, record))
+        {
+            return;
+        }
+        let next = record
+            .toplevels
+            .iter()
+            .find(|t| t.alive() && t.parent().is_none())
+            .or_else(|| record.toplevels.iter().find(|t| t.alive()))
+            .cloned();
+        record.root_toplevel = next.as_ref().map(|t| t.wl_surface().id());
+        if let Some(toplevel) = next {
+            apply_root_toplevel_state(&toplevel, record.desired_size);
+            if toplevel.is_initial_configure_sent() {
+                toplevel.send_configure();
+            }
+        }
+    }
+
     fn emit_layout_if_changed(&mut self, sref: SurfaceRef) {
         let Some(record) = self.surfaces.get_mut(&sref) else {
             return;
@@ -1063,12 +1227,7 @@ impl State {
 
 fn apply_root_toplevel_state(toplevel: &ToplevelSurface, size: Size) {
     toplevel.with_pending_state(|s| {
-        s.size = (size.width > 0 && size.height > 0).then(|| {
-            SmSize::from((
-                i32::try_from(size.width).unwrap_or(i32::MAX),
-                i32::try_from(size.height).unwrap_or(i32::MAX),
-            ))
-        });
+        s.size = logical_size(size);
         s.decoration_mode = Some(DecorationMode::ServerSide);
         s.states.set(xdg_toplevel::State::Activated);
         s.states.set(xdg_toplevel::State::Maximized);
@@ -1077,6 +1236,15 @@ fn apply_root_toplevel_state(toplevel: &ToplevelSurface, size: Size) {
         s.states.set(xdg_toplevel::State::TiledLeft);
         s.states.set(xdg_toplevel::State::TiledRight);
     });
+}
+
+fn logical_size(size: Size) -> Option<SmSize<i32, Logical>> {
+    (size.width > 0 && size.height > 0).then(|| {
+        SmSize::from((
+            i32::try_from(size.width).unwrap_or(i32::MAX),
+            i32::try_from(size.height).unwrap_or(i32::MAX),
+        ))
+    })
 }
 
 fn compute_layout(record: &SurfaceRecord) -> Vec<(PartId, Rect)> {
@@ -1391,12 +1559,7 @@ impl XdgShellHandler for State {
         let Some(sref) = surface_ref_of_wl(surface.wl_surface()) else {
             return;
         };
-        let target_w = i32::try_from(self.output_size.width.max(1)).unwrap_or(1920);
-        let target_h = i32::try_from(self.output_size.height.max(1)).unwrap_or(1080);
-        let geo = positioner.get_unconstrained_geometry(smithay::utils::Rectangle::new(
-            (0, 0).into(),
-            (target_w, target_h).into(),
-        ));
+        let geo = self.popup_geometry(&surface, &positioner);
         surface.with_pending_state(|s| {
             s.positioner = positioner;
             s.geometry = geo;
@@ -1407,7 +1570,15 @@ impl XdgShellHandler for State {
         }
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, _seat: WlSeat, _serial: Serial) {
+        let Some(sref) = surface_ref_of_wl(surface.wl_surface()) else {
+            return;
+        };
+        if let Some(record) = self.surfaces.get_mut(&sref) {
+            record.grabs.push(surface);
+            self.refresh_keyboard_focus();
+        }
+    }
 
     fn reposition_request(
         &mut self,
@@ -1415,12 +1586,7 @@ impl XdgShellHandler for State {
         positioner: PositionerState,
         token: u32,
     ) {
-        let target_w = i32::try_from(self.output_size.width.max(1)).unwrap_or(1920);
-        let target_h = i32::try_from(self.output_size.height.max(1)).unwrap_or(1080);
-        let geo = positioner.get_unconstrained_geometry(smithay::utils::Rectangle::new(
-            (0, 0).into(),
-            (target_w, target_h).into(),
-        ));
+        let geo = self.popup_geometry(&surface, &positioner);
         surface.with_pending_state(|s| {
             s.positioner = positioner;
             s.geometry = geo;
@@ -1438,6 +1604,8 @@ impl XdgShellHandler for State {
         if let Some(record) = self.surfaces.get_mut(&sref) {
             record.remove_surface(&surface.wl_surface().id());
         }
+        self.promote_root_toplevel(sref);
+        self.refresh_keyboard_focus();
         self.emit_layout_if_changed(sref);
     }
 
@@ -1448,6 +1616,7 @@ impl XdgShellHandler for State {
         if let Some(record) = self.surfaces.get_mut(&sref) {
             record.remove_surface(&surface.wl_surface().id());
         }
+        self.refresh_keyboard_focus();
         self.emit_layout_if_changed(sref);
     }
 
@@ -1490,7 +1659,18 @@ impl SeatHandler for State {
 
     fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        let name = match image {
+            CursorImageStatus::Hidden => None,
+            CursorImageStatus::Named(icon) => Some(icon.name()),
+            // İstemcinin çizdiği imleç resmi taşınmaz; host'un oku kalır.
+            CursorImageStatus::Surface(_) => Some("default"),
+        };
+        if self.cursor != name {
+            self.cursor = name;
+            self.events.push(WaylandEvent::Cursor(name));
+        }
+    }
 }
 
 impl SelectionHandler for State {

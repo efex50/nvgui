@@ -7,7 +7,7 @@ RUN dnf -y install --setopt=install_weak_deps=False \
       mesa-vulkan-drivers vulkan-loader vulkan-tools \
       neovim weston foot cage sway grim wtype waypipe openssl-devel procps-ng mpv zathura zathura-pdf-poppler \
       dejavu-sans-mono-fonts google-noto-sans-cjk-fonts google-noto-color-emoji-fonts ripgrep \
-      python3-msgpack openssh-clients \
+      python3-msgpack openssh-clients openssh-server python3-gobject gtk3 \
     && dnf clean all
 # Telescope kabul testi için plenary.nvim + telescope.nvim.
 RUN mkdir -p /opt/nvim-plugins \
