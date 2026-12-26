@@ -73,6 +73,9 @@ end
 vim.api.nvim_set_current_win(cv_win)
 "
 vkbd type ++++
+sleep 0.3
+# Zoom ekranın ortasını korur; netliği metin üzerinde ölçmek için başa dön.
+vkbd type gg
 sleep 0.6
 shot typst_zoom
 EDGE2="$(python3 "$E2E_DIR/ppm_check.py" edge_energy "$OUT/typst_zoom.ppm" 680 40 1240 600)"
