@@ -23,3 +23,14 @@ pub enum NvimEvent {
     Reply(RequestId, Result<rmpv::Value, rmpv::Value>),
     Closed,
 }
+
+pub mod key;
+pub mod lua;
+pub mod redraw;
+pub mod rpc;
+mod transport;
+
+pub use key::{MouseAction, MouseButton, nvim_key, nvim_mouse};
+pub use lua::parse_lua_notification;
+pub use redraw::{RedrawParser, parse_redraw};
+pub use rpc::{NvimClient, NvimError};
