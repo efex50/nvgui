@@ -65,19 +65,7 @@ scripts/dev cargo build --workspace && scripts/dev tests/e2e/all.sh
 
 ## Fedora paketi
 
-`scripts/rpm https://<makine>.<tailnet>.ts.net/nvgui` Fedora 44 ve 45 için imzalı RPM üretir ve `~/.local/share/nvgui-repo` altındaki dnf deposunu günceller. Bağımlılıklar Fedora'nın kendi depolarından gelir. Depoyu sunan makinede bir kez:
-
-```sh
-cp rpm/nvgui-repo.service ~/.config/systemd/user/ && systemctl --user enable --now nvgui-repo   # yalnızca 127.0.0.1:8471
-sudo tailscale serve --bg --set-path /nvgui http://127.0.0.1:8471                               # yalnızca tailnet
-```
-
-Kuran makinede:
-
-```sh
-sudo dnf config-manager addrepo --from-repofile=https://<makine>.<tailnet>.ts.net/nvgui/nvgui.repo
-sudo dnf install nvgui
-```
+`scripts/rpm` Fedora 44 ve 45 için `target/rpm` altında RPM üretir: `sudo dnf install ./target/rpm/nvgui-*.fc44.x86_64.rpm`. Neovim, mpv, ffmpeg ve waypipe Fedora'nın depolarından gelir.
 
 ## Lisans
 

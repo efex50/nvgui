@@ -9,7 +9,7 @@ Name:           nvgui
 Version:        %{nvgui_version}
 Release:        %{nvgui_release}%{?dist}
 Summary:        Wayland uygulamalarını bölmelere gömen Neovim arayüzü
-# lib/libpdfium.so ayrı lisanslıdır: %{_libdir}/nvgui/share/licenses/pdfium
+# lib/libpdfium.so ayrı lisanslıdır: nvgui/share/licenses/pdfium
 License:        GPL-3.0-or-later AND BSD-3-Clause AND Apache-2.0
 URL:            https://github.com/efex50/nvgui
 ExclusiveArch:  x86_64
