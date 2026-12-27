@@ -63,6 +63,22 @@ Gerçek pencere kabul testleri (ekransız Sway, podman içinde):
 scripts/dev cargo build --workspace && scripts/dev tests/e2e/all.sh
 ```
 
+## Fedora paketi
+
+`scripts/rpm https://<makine>.<tailnet>.ts.net/nvgui` Fedora 44 ve 45 için imzalı RPM üretir ve `~/.local/share/nvgui-repo` altındaki dnf deposunu günceller. Bağımlılıklar Fedora'nın kendi depolarından gelir. Depoyu sunan makinede bir kez:
+
+```sh
+cp rpm/nvgui-repo.service ~/.config/systemd/user/ && systemctl --user enable --now nvgui-repo   # yalnızca 127.0.0.1:8471
+sudo tailscale serve --bg --set-path /nvgui http://127.0.0.1:8471                               # yalnızca tailnet
+```
+
+Kuran makinede:
+
+```sh
+sudo dnf config-manager addrepo --from-repofile=https://<makine>.<tailnet>.ts.net/nvgui/nvgui.repo
+sudo dnf install nvgui
+```
+
 ## Lisans
 
 [GPL-3.0-or-later](LICENSE). Pakette gelen PDFium kendi lisansıyla dağıtılır (`share/licenses/pdfium`).

@@ -19,6 +19,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
+use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
 /// Masaüstü pencereyi ilk kareden sonra yerleştirir. Boyut oturmadan bağlanılırsa
@@ -205,6 +206,8 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let attrs = Window::default_attributes()
+            // Masaüstü, simgeyi `nvgui.desktop` ile bu ad üzerinden eşler.
+            .with_name("nvgui", "nvgui")
             .with_title("nvgui")
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
         let window = match event_loop.create_window(attrs) {

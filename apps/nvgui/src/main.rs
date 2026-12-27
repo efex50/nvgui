@@ -16,6 +16,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowId};
 
 use crate::cli::{CliArgs, ParseOutcome};
@@ -135,6 +136,8 @@ impl ApplicationHandler<UserEvent> for App {
         };
 
         let attrs = Window::default_attributes()
+            // Masaüstü, simgeyi `nvgui.desktop` ile bu ad üzerinden eşler.
+            .with_name("nvgui", "nvgui")
             .with_title("nvgui")
             .with_inner_size(LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
         let window = match event_loop.create_window(attrs) {

@@ -1,0 +1,14 @@
+# Yalnızca bu makineden erişilir; ağa `tailscale serve` açar.
+[Unit]
+Description=nvgui dnf deposu
+
+[Service]
+ExecStart=/usr/bin/caddy file-server --listen 127.0.0.1:8471 --root %h/.local/share/nvgui-repo/www
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

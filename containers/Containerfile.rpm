@@ -1,0 +1,4 @@
+# RPM paketleme, imzalama ve depo dizini üretimi. scripts/rpm kullanır.
+ARG FEDORA=45
+FROM registry.fedoraproject.org/fedora:${FEDORA}
+RUN dnf -y install --setopt=install_weak_deps=False rpm-build rpm-sign gnupg2 createrepo_c && dnf clean all

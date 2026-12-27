@@ -1,0 +1,55 @@
+# scripts/dist çıktısını paketler; burada derleme yapılmaz. scripts/rpm çağırır.
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+%global _build_id_links none
+# Paketteki PDFium yalnızca nvgui içindir; başka pakete sağlanmaz.
+%global __provides_exclude_from ^%{_libdir}/nvgui/.*$
+
+Name:           nvgui
+Version:        %{nvgui_version}
+Release:        %{nvgui_release}%{?dist}
+Summary:        Wayland uygulamalarını bölmelere gömen Neovim arayüzü
+# lib/libpdfium.so ayrı lisanslıdır: %{_libdir}/nvgui/share/licenses/pdfium
+License:        GPL-3.0-or-later AND BSD-3-Clause AND Apache-2.0
+URL:            https://github.com/efex50/nvgui
+ExclusiveArch:  x86_64
+
+Requires:       neovim >= 0.13
+# Bu kütüphaneler çalışırken yüklenir; rpm bunları kendisi göremez.
+Requires:       libvulkan.so.1()(64bit)
+Requires:       libwayland-client.so.0()(64bit)
+Requires:       libxkbcommon.so.0()(64bit)
+Requires:       xkeyboard-config
+# Dosya adıyla istenir: ffmpeg-free de RPM Fusion'ın ffmpeg'i de olur.
+Requires:       /usr/bin/ffmpeg
+Requires:       /usr/bin/ffprobe
+Requires:       mpv
+Requires:       waypipe
+Requires:       openssh-clients
+Requires:       tar
+Requires:       hicolor-icon-theme
+Recommends:     mesa-vulkan-drivers
+
+%description
+Neovim için GPU ile çizen grafik arayüz. Wayland uygulamalarını, resim, PDF, Typst,
+video ve müziği Neovim bölmelerinde gösterir; ssh üzerinden uzak oturum açar.
+
+%install
+install -d %{buildroot}%{_libdir}/nvgui %{buildroot}%{_bindir}
+cp -r %{nvgui_dist}/bin %{nvgui_dist}/lib %{nvgui_dist}/share %{buildroot}%{_libdir}/nvgui/
+ln -s ../%{_lib}/nvgui/bin/nvgui %{buildroot}%{_bindir}/nvgui
+install -Dm644 %{nvgui_src}/rpm/nvgui.desktop %{buildroot}%{_datadir}/applications/nvgui.desktop
+install -Dm644 %{nvgui_src}/rpm/nvgui.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/nvgui.svg
+install -Dm644 %{nvgui_dist}/LICENSE %{buildroot}%{_licensedir}/nvgui/LICENSE
+install -Dm644 %{nvgui_src}/README.md %{buildroot}%{_docdir}/nvgui/README.md
+find %{buildroot} -type d -exec chmod 755 {} +
+find %{buildroot} -type f -exec chmod 644 {} +
+chmod 755 %{buildroot}%{_libdir}/nvgui/bin/* %{buildroot}%{_libdir}/nvgui/lib/*.so
+
+%files
+%license %{_licensedir}/nvgui/LICENSE
+%doc %{_docdir}/nvgui/README.md
+%{_bindir}/nvgui
+%{_libdir}/nvgui
+%{_datadir}/applications/nvgui.desktop
+%{_datadir}/icons/hicolor/scalable/apps/nvgui.svg

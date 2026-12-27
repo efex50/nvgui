@@ -1,0 +1,62 @@
+#!/bin/sh
+# Fedora 44 ve 45 için imzalı RPM üretir ve yerel dnf deposunu günceller.
+#
+#   scripts/rpm https://<makine>.<tailnet>.ts.net/nvgui
+#
+# Adres ilk seferde verilir, sonra hatırlanır. Depo ve imza anahtarı git dışında,
+# ${NVGUI_REPO:-~/.local/share/nvgui-repo} altındadır; gizli anahtar orada kalır.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd); cd "$root"
+releases="44 45"
+keep=3
+repo=${NVGUI_REPO:-$HOME/.local/share/nvgui-repo}
+
+[ -z "$(git status --porcelain)" ] || { echo "commit edilmemiş değişiklik var; sürüm numarası commit sayısından gelir" >&2; exit 1; }
+umask 077
+mkdir -p "$repo/gnupg"
+[ $# -eq 0 ] || printf '%s\n' "${1%/}" > "$repo/url"
+[ -s "$repo/url" ] || { echo "kullanım: scripts/rpm <depo adresi>" >&2; exit 1; }
+url=$(cat "$repo/url")
+umask 022
+chmod 711 "$repo"
+
+scripts/dist
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+release=$(git rev-list --count HEAD)
+
+for f in $releases; do
+  podman build -q -t "nvgui-rpm:$f" --build-arg "FEDORA=$f" -f containers/Containerfile.rpm containers >/dev/null
+  mkdir -p "$repo/www/fedora/$f/x86_64"
+  # İmza anahtarı yoksa bir kez üretilir. Parolası yoktur, yalnızca bu depoyu imzalar.
+  podman run --rm --network none --security-opt label=disable \
+    -v "$root:/work:ro" -v "$repo:/repo" -e GNUPGHOME=/repo/gnupg \
+    "nvgui-rpm:$f" sh -euc '
+      f=$1 version=$2 release=$3 keep=$4
+      out=/repo/www/fedora/$f/x86_64
+      key="nvgui dnf deposu"
+      gpg --batch --list-secret-keys "$key" >/dev/null 2>&1 ||
+        gpg --batch --quiet --passphrase "" --quick-generate-key "$key" rsa4096 sign never
+      gpg --batch --armor --export "$key" > /repo/www/RPM-GPG-KEY-nvgui
+      rpmbuild --quiet -bb /work/rpm/nvgui.spec --define "_topdir /tmp/rpm" \
+        --define "nvgui_version $version" --define "nvgui_release $release" \
+        --define "nvgui_dist /work/target/dist/nvgui" --define "nvgui_src /work"
+      rpmsign --addsign --define "_gpg_name $key" --define "_openpgp_sign_id $key" /tmp/rpm/RPMS/x86_64/*.rpm
+      rpm --import /repo/www/RPM-GPG-KEY-nvgui
+      rpmkeys --checksig /tmp/rpm/RPMS/x86_64/*.rpm
+      cp /tmp/rpm/RPMS/x86_64/*.rpm "$out/"
+      ls "$out"/nvgui-*.rpm | sort -V | head -n "-$keep" | xargs -r rm -f --
+      createrepo_c --quiet --update "$out"
+      gpgconf --kill all' sh "$f" "$version" "$release" "$keep"
+done
+
+cat > "$repo/www/nvgui.repo" <<R
+[nvgui]
+name=nvgui (Fedora \$releasever)
+baseurl=$url/fedora/\$releasever/\$basearch
+gpgcheck=1
+gpgkey=$url/RPM-GPG-KEY-nvgui
+enabled=1
+skip_if_unavailable=1
+metadata_expire=1h
+R
+ls -lh "$repo"/www/fedora/*/x86_64/*.rpm

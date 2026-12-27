@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=nvgui
+GenericName=Text Editor
+GenericName[tr]=Metin Düzenleyici
+Comment=Neovim with embedded Wayland apps
+Comment[tr]=Wayland uygulamalarını bölmelere gömen Neovim
+Exec=nvgui %F
+Icon=nvgui
+Terminal=false
+Categories=Utility;TextEditor;Development;
+MimeType=text/plain;
+StartupNotify=false
+StartupWMClass=nvgui
