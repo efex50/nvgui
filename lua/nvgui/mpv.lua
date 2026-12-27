@@ -1,4 +1,5 @@
 -- Tek bir mpv süreci ve JSON IPC (`--input-ipc-server`) sarmalayıcısı.
+local deps = require("nvgui.deps")
 local M = {}
 
 local uv = vim.uv or vim.loop
@@ -150,13 +151,6 @@ local function rmdir_quiet(dir)
   if type(dir) == "string" and dir ~= "" then
     pcall(uv.fs_rmdir, dir)
   end
-end
-
-local function resolve_cmd_exists(cmd)
-  if type(cmd) ~= "string" or cmd == "" then
-    return false
-  end
-  return vim.fn.executable(cmd) == 1
 end
 
 local function ensure_vim_leave_autocmd()
@@ -667,8 +661,9 @@ function Mpv:_start()
     return false
   end
 
-  if not self._launcher and not resolve_cmd_exists(self._cmd) then
-    error("nvgui mpv: mpv bulunamadı: " .. self._cmd, 3)
+  local missing = self._check_cmd and deps.playback(self._cmd)
+  if missing then
+    error(missing, 0)
   end
 
   self._conn_gen = self._conn_gen + 1
@@ -927,9 +922,6 @@ function M.new(opts)
   if launcher ~= nil and type(launcher) ~= "function" then
     error("nvgui mpv: launcher fonksiyon olmalı", 2)
   end
-  if not launcher and not resolve_cmd_exists(cmd) then
-    error("nvgui mpv: mpv bulunamadı: " .. cmd, 2)
-  end
 
   local user_args = opts.args ~= nil and validate_string_list(opts.args, "args") or copy_list(config.args)
   local extra_args = opts.extra_args ~= nil and validate_string_list(opts.extra_args, "extra_args") or {}
@@ -969,6 +961,7 @@ function M.new(opts)
     _watch_later_dir = opts.watch_later_dir,
     _save_position = opts.save_position == true,
     _launcher = launcher,
+    _check_cmd = not launcher or opts.check_cmd,
     _connect_timeout_ms = (is_finite(opts.connect_timeout_ms) and opts.connect_timeout_ms > 0)
         and math.floor(opts.connect_timeout_ms)
       or DEFAULT_CONNECT_TIMEOUT_MS,
@@ -1018,7 +1011,7 @@ function M.new(opts)
       unlink_quiet(self._sock_path)
       rmdir_quiet(self._sock_dir)
     end
-    error(err, 2)
+    error(err, 0)
   end
 
   return self

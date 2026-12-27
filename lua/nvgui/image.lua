@@ -60,19 +60,31 @@ local function is_auto_open_path(path)
   return SUPPORTED_EXTS[ext] == true and not AUTO_OPEN_EXCLUDED[ext]
 end
 
+-- Etiketler ve dosya adları bozuk UTF-8 veya denetim karakterleri içerebilir.
+function M.clean_text(raw, limit)
+  local text = tostring(raw or ""):gsub("%c+", " ")
+  local chars = vim.fn.str2list(vim.fn.strcharpart(text, 0, limit), true)
+  for i, c in ipairs(chars) do
+    if c < 32 or (c >= 127 and c <= 159) or c == 0x2028 or c == 0x2029 then
+      chars[i] = 32
+    elseif (c >= 0xD800 and c <= 0xDFFF) or c > 0x10FFFF then
+      chars[i] = 0xFFFD
+    end
+  end
+  return vim.trim(vim.fn.list2str(chars, true))
+end
+
 local function sanitize_text(raw, max_len)
-  local text = tostring(raw or ""):gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-  if text == "" then
-    text = "bilinmeyen hata"
+  local limit = max_len or MAX_VIRT_ERR
+  local text = M.clean_text(raw, limit + 1)
+  if vim.fn.strchars(text) > limit then
+    return vim.fn.strcharpart(text, 0, limit - 3) .. "..."
   end
-  if max_len and #text > max_len then
-    text = text:sub(1, max_len - 3) .. "..."
-  end
-  return text
+  return text ~= "" and text or "bilinmeyen hata"
 end
 
 local function escape_winbar(text)
-  return tostring(text or ""):gsub("%%", "%%%%")
+  return (tostring(text or ""):gsub("%%", "%%%%"))
 end
 
 local function bin_exists(cmd)
@@ -99,12 +111,16 @@ local function bin_exists(cmd)
 end
 
 local function format_winbar(session)
+  -- Video karesi ya da kapak: dosyanın kendisi değil, neyin önizlendiği yazılır.
+  if session.label and not session.error then
+    return escape_winbar(sanitize_text(session.label))
+  end
   local parts = {}
   local name = vim.fn.fnamemodify(session.path or "", ":t")
   if name == "" then
     name = "image"
   end
-  parts[#parts + 1] = escape_winbar(name)
+  parts[#parts + 1] = escape_winbar(sanitize_text(name))
 
   if session.error then
     local short = sanitize_text(session.error, MAX_WINBAR_ERR)
@@ -143,10 +159,13 @@ local function apply_winbar(session)
     return
   end
   if not session.winbar_active then
-    local ok, prev = pcall(function()
-      return vim.wo[session.win].winbar
-    end)
-    session.orig_winbar = ok and prev or ""
+    -- Bir kez okunur: tuvale dönünce pencerede kendi eski başlığımız durur.
+    if session.orig_winbar == nil then
+      local ok, prev = pcall(function()
+        return vim.wo[session.win].winbar
+      end)
+      session.orig_winbar = ok and prev or ""
+    end
     session.winbar_active = true
   end
   pcall(function()
@@ -199,7 +218,9 @@ local function send_msg(session, tbl)
   return session.canvas:send(encoded)
 end
 
-local function send_open(session, abs_path)
+local function send_open(session, abs_path, label)
+  clear_error(session)
+  session.label = label
   session.last_id = session.last_id + 1
   session.path = abs_path
   session.meta = nil
@@ -311,7 +332,7 @@ local function on_message(session, data)
   end
 end
 
-local function cleanup_session(session, close_canvas, defer_close, keep_error)
+local function cleanup_session(session, close_canvas, defer_close)
   if session.closed then
     return
   end
@@ -325,10 +346,8 @@ local function cleanup_session(session, close_canvas, defer_close, keep_error)
     session.augroup = nil
   end
 
-  if not keep_error then
-    clear_error(session)
-    restore_winbar(session)
-  end
+  clear_error(session)
+  restore_winbar(session)
 
   if close_canvas and session.canvas and vim.api.nvim_buf_is_valid(session.canvas.buf) then
     local cv = session.canvas
@@ -448,12 +467,17 @@ function M.attach(win, path, opts)
   end
 
   local existing = sessions[win]
+  if existing and existing.dead then
+    -- Yeni tuval yerleşmeden eskisini silmek kayan pencereyi kapatır.
+    cleanup_session(existing, true, true)
+    existing = nil
+  end
   if existing and not existing.closed and existing.canvas and vim.api.nvim_buf_is_valid(existing.canvas.buf) then
     if vim.api.nvim_win_get_buf(win) ~= existing.canvas.buf then
       pcall(vim.api.nvim_win_set_buf, win, existing.canvas.buf)
       sync.sync_wins()
     end
-    send_open(existing, abs_path)
+    send_open(existing, abs_path, opts.label)
     return existing.handle
   end
 
@@ -486,7 +510,6 @@ function M.attach(win, path, opts)
     meta = nil,
     view = nil,
     error = nil,
-    orig_winbar = "",
     winbar_active = false,
     closed = false,
     augroup = nil,
@@ -497,7 +520,7 @@ function M.attach(win, path, opts)
     buf = cv.buf,
   }
   function handle:set(next_path)
-    if session.closed then
+    if session.closed or session.dead then
       return false
     end
     local next_abs = normalize_path(next_path)
@@ -513,7 +536,7 @@ function M.attach(win, path, opts)
     return send_open(session, next_abs)
   end
   function handle:close()
-    cleanup_session(session, true, false, false)
+    cleanup_session(session, true, false)
   end
   session.handle = handle
   sessions[win] = session
@@ -541,9 +564,13 @@ function M.attach(win, path, opts)
     if failed or bad_code then
       local detail = (info and (info.error or info.message)) or state
       set_error(session, detail)
-      cleanup_session(session, false, false, true)
+    end
+    session.dead = true
+    if is_showing_canvas(session) then
+      -- Hata okunsun, pencere başka bir buffer'a geçince tuval silinsin.
+      vim.bo[cv.buf].bufhidden = "wipe"
     else
-      cleanup_session(session, false, false, false)
+      cleanup_session(session, true, true)
     end
   end)
 
@@ -554,7 +581,7 @@ function M.attach(win, path, opts)
     group = augroup,
     callback = function(ev)
       if tonumber(ev.match) == session.win then
-        cleanup_session(session, true, false, false)
+        cleanup_session(session, true, false)
       end
     end,
   })
@@ -563,7 +590,7 @@ function M.attach(win, path, opts)
     group = augroup,
     buffer = cv.buf,
     callback = function()
-      cleanup_session(session, false, false, false)
+      cleanup_session(session, false, false)
     end,
   })
 
@@ -581,7 +608,7 @@ function M.attach(win, path, opts)
     end,
   })
 
-  send_open(session, abs_path)
+  send_open(session, abs_path, opts.label)
   return handle
 end
 

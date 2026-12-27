@@ -24,7 +24,11 @@ Her dosyayı türüne göre açar:  :Show <dosya>
 
 PDF:  :Nvgui pdf <dosya>   (tuşlar için g?)
 
-Müzik ve video (sudo dnf install mpv):  :Nvgui music <klasör>    :Nvgui video <dosya>
+Müzik ve video    :Nvgui music <klasör>    :Nvgui video <dosya>
+Telescope için require('telescope').load_extension('nvgui') çağır.
+Videodan bir kare, müzikte kapak veya parça bilgileri görünür.
+Oynatma için mpv, önizleme için ffmpeg ve ffprobe ayrıca kurulur.
+Fedora'da sudo dnf install ffmpeg-free mpv yeterlidir.
 
 Uzak oturum (sunucuda nvim yeter; ssh takma adı olur):
   bin/nvgui --connect sunucu             oturum 0; ad için: --connect sunucu is

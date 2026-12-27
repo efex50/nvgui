@@ -3,6 +3,7 @@ local canvas = require("nvgui.canvas")
 local commands = require("nvgui.commands")
 local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
+local media = require("nvgui.media")
 local mpv = require("nvgui.mpv")
 local open = require("nvgui.open")
 local pdf = require("nvgui.pdf")
@@ -48,6 +49,7 @@ local config = {
     remember = true,
     reload = true,
   },
+  preview = media.setup({}),
   mpv = {
     cmd = "mpv",
     args = {},
@@ -176,6 +178,12 @@ function M.setup(opts)
       config.pdf.reload = opts.pdf.reload == true
     end
     pdf.setup(config.pdf)
+  end
+  if opts.preview ~= nil then
+    if type(opts.preview) ~= "table" then
+      error("nvgui: preview ayarları tablo olmalı", 2)
+    end
+    config.preview = media.setup(opts.preview)
   end
   if opts.mpv ~= nil then
     if type(opts.mpv) ~= "table" then

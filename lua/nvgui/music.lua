@@ -1,6 +1,7 @@
 -- Müzik çalar Lua eklentisi (`:Nvgui music [dosya|dizin|m3u]...`).
 -- GUI olmadan da çalışır; pencere kapanınca çalmaya devam eder.
 local image = require("nvgui.image")
+local media = require("nvgui.media")
 local mpv = require("nvgui.mpv")
 
 local M = {}
@@ -34,15 +35,6 @@ local AUDIO_EXTS = {
   spx = true,
   mid = true,
   midi = true,
-}
-
-local COVER_NAMES = {
-  ["cover.jpg"] = true,
-  ["cover.png"] = true,
-  ["folder.jpg"] = true,
-  ["folder.png"] = true,
-  ["front.jpg"] = true,
-  ["front.png"] = true,
 }
 
 local state = {
@@ -157,7 +149,17 @@ local function stop_timer(timer)
   end)
 end
 
+local function cancel_cover()
+  if state.cover_job then
+    state.cover_gen = state.cover_gen + 1
+    pcall(state.cover_job.kill, state.cover_job, "sigkill")
+    state.cover_job = nil
+    state.cover_track = nil
+  end
+end
+
 local function cleanup_cover_tmp()
+  cancel_cover()
   if state.cover_tmp_file then
     pcall(uv.fs_unlink, state.cover_tmp_file)
     state.cover_tmp_file = nil
@@ -193,6 +195,7 @@ local function ensure_cover_tmp_dir()
 end
 
 local function close_cover_window()
+  cancel_cover()
   if state.cover_handle then
     pcall(function()
       state.cover_handle:close()
@@ -268,29 +271,6 @@ local function show_cover_path(path)
   end
 end
 
-local function find_folder_cover(track_path)
-  if type(track_path) ~= "string" or track_path == "" or is_url(track_path) then
-    return nil
-  end
-  local dir = vim.fn.fnamemodify(track_path, ":p:h")
-  local fd = uv.fs_scandir(dir)
-  if not fd then
-    return nil
-  end
-  local matches = {}
-  while true do
-    local name, typ = uv.fs_scandir_next(fd)
-    if not name then
-      break
-    end
-    if (typ == "file" or typ == nil) and COVER_NAMES[name:lower()] then
-      matches[#matches + 1] = dir .. "/" .. name
-    end
-  end
-  table.sort(matches)
-  return matches[1]
-end
-
 local function update_cover_art(force)
   local track = state.current_path
   if not image.available() or not find_music_win_in_tab() then
@@ -310,11 +290,12 @@ local function update_cover_art(force)
     return
   end
 
+  cancel_cover()
   state.cover_track = track
   state.cover_gen = state.cover_gen + 1
   local gen = state.cover_gen
 
-  local folder_cover = find_folder_cover(track)
+  local folder_cover = media.folder_cover(track)
   if folder_cover then
     show_cover_path(folder_cover)
     return
@@ -338,23 +319,27 @@ local function update_cover_art(force)
   end
 
   local abs_track = vim.fn.fnamemodify(track, ":p")
-  pcall(vim.system, {
+  local ok, job = pcall(vim.system, {
     "ffmpeg",
     "-y",
+    "-nostdin",
     "-loglevel",
     "error",
+    "-protocol_whitelist",
+    "file",
     "-i",
     abs_track,
     "-an",
     "-frames:v",
     "1",
     out_file,
-  }, { text = false }, function(obj)
+  }, { timeout = 10000 }, function(obj)
     vim.schedule(function()
       if gen ~= state.cover_gen then
         pcall(uv.fs_unlink, out_file)
         return
       end
+      state.cover_job = nil
       local st = uv.fs_stat(out_file)
       if obj and obj.code == 0 and st and st.size and st.size > 0 and image.available() and find_music_win_in_tab() then
         show_cover_path(out_file)
@@ -367,6 +352,11 @@ local function update_cover_art(force)
       end
     end)
   end)
+  if ok then
+    state.cover_job = job
+  else
+    close_cover_window()
+  end
 end
 
 local function repeat_label()

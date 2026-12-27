@@ -318,10 +318,13 @@ local function apply_winbar(session)
     return
   end
   if not session.winbar_active then
-    local ok, prev = pcall(function()
-      return vim.wo[session.win].winbar
-    end)
-    session.orig_winbar = ok and prev or ""
+    -- Bir kez okunur: tuvale dönünce pencerede kendi eski başlığımız durur.
+    if session.orig_winbar == nil then
+      local ok, prev = pcall(function()
+        return vim.wo[session.win].winbar
+      end)
+      session.orig_winbar = ok and prev or ""
+    end
     session.winbar_active = true
     session.last_winbar = nil
   end
@@ -1399,7 +1402,6 @@ function M.attach(win, path, opts)
     scale = nil,
     error = nil,
     encrypted = false,
-    orig_winbar = "",
     winbar_active = false,
     last_winbar = nil,
     pending_outline = false,

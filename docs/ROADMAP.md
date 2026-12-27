@@ -100,9 +100,12 @@ E1'den sonra gelir. Haruna gibi mpv üzerine kurulu bir arayüzdür, ama nvgui i
 | mpv süreci ve JSON IPC (`--input-ipc-server`) | `lua/nvgui/mpv.lua` |
 | Müzik: liste, kapak resmi (E1), ilerleme çubuğu | `lua/nvgui/music.lua` |
 | Video: mpv Wayland surface'i, denetim çubuğu, altyazı/ses/bölüm seçimi | `lua/nvgui/video.lua` |
+| Seçicilerde video karesi, müzik kapağı ve parça bilgileri | `lua/nvgui/{preview,media,deps}.lua`, `lua/telescope/_extensions/nvgui.lua` |
 
 - Çalma listesi sıradan bir buffer'dır; satır silmek ve taşımak listeyi değiştirir.
 - Buffer gizlenince video duraklar (ayarla), müzik sürer.
+- `require('nvgui.preview').attach(win, yol)` yerel dosyaları önizler. Video ve müzik için `ffmpeg` ile `ffprobe` gerekir. Yalnızca oynatma `mpv` ister.
+- `tests/lua/test_media.lua` hızlı seçim, önbellek ve iptali sınar. `tests/e2e/preview.sh` gerçek Telescope ile renkleri, kapaksız ses bilgisini, eksik program iletilerini ve kapanışta süreçlerin temizlenmesini denetler.
 
 **Kabul:** Müzik, penceresi kapalıyken çalmayı sürdürür ve komutla denetlenir. Video split'te oynar; duraklatma, sarma, ses, altyazı ve tam ekran Neovim tuşlarıyla çalışır. 1080p60 videoda kare atlaması ölçülür ve mpv'nin tek başına çalışmasıyla karşılaştırılır. mpv çökünce Neovim oturumu yaşar.
 

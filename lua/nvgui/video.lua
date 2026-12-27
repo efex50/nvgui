@@ -690,6 +690,7 @@ function M.open(items, opts)
     save_position = true,
     watch_later_dir = wl_dir,
     launcher = base_launcher,
+    check_cmd = opts.launcher == nil,
     connect_timeout_ms = opts.connect_timeout_ms,
     retry_interval_ms = opts.retry_interval_ms,
   })

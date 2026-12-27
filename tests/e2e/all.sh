@@ -26,6 +26,7 @@ connect.sh
 dmabuf.sh
 image.sh
 media.sh
+preview.sh
 pdf.sh
 "
 
@@ -48,7 +49,9 @@ for s in $SCENARIOS; do
   else
     extra_env=""
   fi
-  if timeout 90 env $extra_env OUT="$scen_out" "$E2E_DIR/run.sh" "$E2E_DIR/$s"; then
+  limit=90
+  if [ "$name" = "preview" ]; then limit=60; fi
+  if timeout "$limit" env $extra_env OUT="$scen_out" "$E2E_DIR/run.sh" "$E2E_DIR/$s"; then
     dur="$(($(date +%s) - start_ts))"
     PASS=$((PASS + 1))
     SUMMARY="${SUMMARY}GEÇTİ  ${name} (${dur}s)\n"
