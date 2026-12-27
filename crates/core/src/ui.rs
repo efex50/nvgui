@@ -129,6 +129,7 @@ pub struct InputConfig {
     pub escape: Vec<String>,
     pub escape_timeout_ms: u64,
     pub click_to_focus: bool,
+    pub ime: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

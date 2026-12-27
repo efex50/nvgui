@@ -81,16 +81,18 @@ impl App {
         session.set_frame_interval(interval);
     }
 
-    fn sync_title(&mut self) {
-        if let (Some(window), Some(session)) = (&self.window, &mut self.session)
-            && let Some(title) = session.take_title_update()
-        {
+    fn sync_window(&mut self) {
+        let (Some(window), Some(session)) = (&self.window, &mut self.session) else {
+            return;
+        };
+        if let Some(title) = session.take_title_update() {
             window.set_title(&title);
         }
-        if let (Some(window), Some(session)) = (&self.window, &mut self.session)
-            && let Some(cursor) = session.take_cursor_update()
-        {
+        if let Some(cursor) = session.take_cursor_update() {
             apply_cursor(window, cursor);
+        }
+        if let Some(ime) = session.take_ime_update() {
+            window.set_ime_allowed(ime);
         }
     }
 
@@ -148,7 +150,6 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
-        window.set_ime_allowed(true);
 
         self.input.read_geometry(&window);
         let size = self.input.size();
@@ -190,7 +191,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.dirty = true;
         self.window = Some(window);
         self.session = Some(session);
-        self.sync_title();
+        self.sync_window();
         self.request_redraw_if_needed();
     }
 
@@ -204,7 +205,7 @@ impl ApplicationHandler<UserEvent> for App {
             if self.check_exit(event_loop) {
                 return;
             }
-            self.sync_title();
+            self.sync_window();
             self.request_redraw_if_needed();
         }
     }
@@ -220,7 +221,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.check_exit(event_loop) {
                     return;
                 }
-                self.sync_title();
+                self.sync_window();
                 self.request_redraw_if_needed();
             }
             UserEvent::Keymap(km) => {
@@ -281,7 +282,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.check_exit(event_loop) {
                     return;
                 }
-                self.sync_title();
+                self.sync_window();
                 if !self.dirty || !self.can_draw() {
                     return;
                 }
@@ -314,12 +315,12 @@ impl ApplicationHandler<UserEvent> for App {
             _ => {}
         }
 
-        self.sync_title();
+        self.sync_window();
         self.check_exit(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.sync_title();
+        self.sync_window();
         if self.check_exit(event_loop) {
             return;
         }

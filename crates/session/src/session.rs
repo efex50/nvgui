@@ -174,6 +174,8 @@ pub struct Session {
     /// Sürüklenen canvas'ın Neovim penceresi.
     canvas_drag_win: Option<WinId>,
     cursor_update: Option<Option<&'static str>>,
+    ime: bool,
+    sent_ime: Option<bool>,
     parts: HashMap<SurfaceId, Vec<(PartId, Rect)>>,
     image_sizes: HashMap<ImageKey, Size>,
     canvas_meta: HashMap<SurfaceRef, CanvasMeta>,
@@ -296,6 +298,8 @@ impl Session {
             router: InputRouter::new(),
             canvas_drag_win: None,
             cursor_update: None,
+            ime: false,
+            sent_ime: Some(false),
             parts: HashMap::new(),
             image_sizes: HashMap::new(),
             canvas_meta: HashMap::new(),
@@ -333,6 +337,10 @@ impl Session {
 
     /// Başsız oturumda pencere bağlanınca/ayrılınca çağrılır.
     pub fn set_output_visible(&mut self, visible: bool) {
+        if visible && !self.output_visible {
+            // Yeni pencere önceki pencerenin ayarını bilmiyor.
+            self.sent_ime = None;
+        }
         self.output_visible = visible;
     }
 
@@ -376,6 +384,14 @@ impl Session {
     /// Host'a uygulanacak yeni imleç: `Some(None)` gizle, `Some(Some(ad))` CSS adı.
     pub fn take_cursor_update(&mut self) -> Option<Option<&'static str>> {
         self.cursor_update.take()
+    }
+
+    pub fn take_ime_update(&mut self) -> Option<bool> {
+        if self.sent_ime == Some(self.ime) {
+            return None;
+        }
+        self.sent_ime = Some(self.ime);
+        self.sent_ime
     }
 
     pub fn cell_size(&self) -> Size {
@@ -750,6 +766,7 @@ impl Session {
     }
 
     fn apply_input_config(&mut self, config: &InputConfig) {
+        self.ime = config.ime;
         self.router.set_click_to_focus(config.click_to_focus);
         let mut escapes = Vec::new();
         for notation in &config.escape {

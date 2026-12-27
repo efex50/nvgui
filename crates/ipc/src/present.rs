@@ -1,6 +1,5 @@
 //! nvgui-present <-> kalıcı oturum. Yalnızca bitmiş sahne ve girdi taşınır.
 
-use crate::PROTOCOL_VERSION;
 use crate::shm::{self, MAX_SLOTS, ShmError, ShmRegion};
 use crate::wire::{
     self, WireError, decode_damage, decode_key, decode_layout, decode_size, encode_value_ref,
@@ -25,6 +24,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 use thiserror::Error;
+
+/// v1 bilinmeyen iletide bağlantıyı keser. IME için yalnızca sunum sürümü değişti.
+pub const PRESENT_VERSION: u32 = 2;
 
 /// Presenter okumayı bıraktıysa sunucuyu bundan uzun bekletemez.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -74,6 +76,7 @@ pub enum ToPresenter {
     Title(String),
     /// CSS imleç adı; `None` gizli.
     Cursor(Option<String>),
+    ImeAllowed(bool),
     /// Oturumu başka bir pencere devraldı ya da sürüm uyuşmuyor.
     Refused {
         reason: String,
@@ -166,6 +169,7 @@ pub fn encode_to_presenter(msg: &ToPresenter) -> Result<Vec<u8>, WireError> {
             v_str("cursor"),
             name.as_deref().map_or(ValueRef::Nil, v_str),
         ]),
+        ToPresenter::ImeAllowed(on) => arr(vec![v_str("ime_allowed"), ValueRef::Boolean(*on)]),
         ToPresenter::Refused { reason } => arr(vec![v_str("refused"), v_str(reason)]),
         ToPresenter::Closed => arr(vec![v_str("closed")]),
     };
@@ -249,7 +253,7 @@ pub fn decode_to_presenter(bytes: &[u8]) -> Result<ToPresenter, WireError> {
     let (tag, f) = split(&root, |tag| {
         Some(match tag {
             "attached" | "buffers" | "frame" => 2,
-            "title" | "cursor" | "refused" => 1,
+            "title" | "cursor" | "ime_allowed" | "refused" => 1,
             "closed" => 0,
             _ => return None,
         })
@@ -272,6 +276,7 @@ pub fn decode_to_presenter(bytes: &[u8]) -> Result<ToPresenter, WireError> {
             ValueRef::Nil => None,
             other => Some(expect_str(other)?.to_owned()),
         }),
+        "ime_allowed" => ToPresenter::ImeAllowed(expect_bool(&f[0])?),
         "refused" => ToPresenter::Refused {
             reason: expect_str(&f[0])?.to_owned(),
         },
@@ -414,7 +419,7 @@ impl PresentClient {
 
     pub fn attach(&self, size: Size, scale: f64) -> Result<(), WireError> {
         self.send(&ToServer::Attach {
-            version: PROTOCOL_VERSION,
+            version: PRESENT_VERSION,
             size,
             scale,
         })
@@ -481,7 +486,7 @@ mod tests {
         let input = |ev| ToServer::Input(ev);
         for msg in [
             ToServer::Attach {
-                version: 1,
+                version: PRESENT_VERSION,
                 size,
                 scale: 1.25,
             },
@@ -524,7 +529,7 @@ mod tests {
         }
         for msg in [
             ToPresenter::Attached {
-                version: 1,
+                version: PRESENT_VERSION,
                 connection: 4,
             },
             ToPresenter::Buffers {
@@ -543,6 +548,8 @@ mod tests {
             ToPresenter::Title("başlık".into()),
             ToPresenter::Cursor(None),
             ToPresenter::Cursor(Some("text".into())),
+            ToPresenter::ImeAllowed(false),
+            ToPresenter::ImeAllowed(true),
             ToPresenter::Refused {
                 reason: "meşgul".into(),
             },

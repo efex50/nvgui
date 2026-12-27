@@ -8,7 +8,7 @@ use nvgui_core::geometry::{Point, Size};
 use nvgui_core::input::{InputMode, KeyEvent, Modifiers, PlatformEvent, PointerEvent};
 use nvgui_core::scene::Draw;
 use nvgui_core::surface::SurfaceState;
-use nvgui_core::ui::{Cell, UiOp};
+use nvgui_core::ui::{Cell, InputConfig, LuaEvent, UiOp};
 use nvgui_nvim::{Endpoint, NvimEvent};
 use rustix::process::{Pid, Signal, kill_process};
 
@@ -223,6 +223,31 @@ fn process_alive(pid: u32) -> bool {
         return false;
     };
     !matches!(kill_process(p, Signal::TERM), Err(rustix::io::Errno::SRCH))
+}
+
+#[test]
+fn ime_updates_on_change_and_reattach() {
+    let (mut session, _tmp) = new_test_session("ime");
+    wait_ready_ui(&mut session);
+    assert_eq!(session.take_ime_update(), None);
+    let config = |ime| {
+        SessionEvent::Nvim(NvimEvent::Lua(LuaEvent::Config(InputConfig {
+            escape: vec!["jk".into()],
+            escape_timeout_ms: 300,
+            click_to_focus: true,
+            ime,
+        })))
+    };
+    for ime in [true, false, true] {
+        session.dispatch(config(ime));
+        assert_eq!(session.take_ime_update(), Some(ime));
+        session.dispatch(config(ime));
+        assert_eq!(session.take_ime_update(), None);
+    }
+    session.set_output_visible(false);
+    session.set_output_visible(true);
+    assert_eq!(session.take_ime_update(), Some(true));
+    assert_eq!(session.take_ime_update(), None);
 }
 
 #[test]

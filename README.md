@@ -45,9 +45,15 @@ Ayarlar (`init.lua`):
 
 ```lua
 pcall(function()
-  require("nvgui").setup({ escape = { "<Esc><Esc>" }, escape_timeout = 300 })
+  require("nvgui").setup({
+    escape = { "<Esc><Esc>" },
+    escape_timeout = 300,
+    ime = false,
+  })
 end)
 ```
+
+KDE Plasma’da tuş tekrarını korumak için varsayılan olarak kapalı olan giriş yöntemini (IME) `ime = true` ile açabilirsiniz.
 
 ## Derleme
 

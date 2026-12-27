@@ -36,6 +36,7 @@ local config = {
   escape = { "<C-\\>", "<Esc><Esc>" },
   escape_timeout = 300,
   click_to_focus = true,
+  ime = false,
   keymaps = true,
   handlers = normalize_handlers(nil),
   image = {
@@ -88,6 +89,7 @@ local function gui_config()
     escape = vim.deepcopy(config.escape),
     escape_timeout = config.escape_timeout,
     click_to_focus = config.click_to_focus and true or false,
+    ime = config.ime,
   }
 end
 
@@ -124,6 +126,9 @@ function M.setup(opts)
     error("nvgui: setup() tablo argümanı bekler", 2)
   end
   opts = opts or {}
+  if opts.ime ~= nil and type(opts.ime) ~= "boolean" then
+    error("nvgui: ime true veya false olmalı", 2)
+  end
   if opts.escape ~= nil then
     config.escape = normalize_escape(opts.escape)
   end
@@ -136,6 +141,9 @@ function M.setup(opts)
   end
   if opts.click_to_focus ~= nil then
     config.click_to_focus = opts.click_to_focus
+  end
+  if opts.ime ~= nil then
+    config.ime = opts.ime
   end
   if opts.keymaps ~= nil then
     config.keymaps = type(opts.keymaps) == "table" and vim.deepcopy(opts.keymaps) or opts.keymaps

@@ -9,6 +9,7 @@
 //! - `scroll x y dy`
 //! - `move x y`
 //! - `keydown evdev` / `keyup evdev`
+//! - `input-method` (tuşları yakalamadan giriş yöntemi bağlar)
 //! - `sleep ms`
 
 use std::collections::HashMap;
@@ -28,6 +29,9 @@ use wayland_client::protocol::{
     wl_seat::WlSeat,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
+use wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2, zwp_input_method_v2::ZwpInputMethodV2,
+};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
@@ -54,9 +58,13 @@ const KEY_PRESSED: u32 = 1;
 #[derive(Default)]
 struct Globals {
     seat: Option<WlSeat>,
+    input_method_manager: Option<u32>,
     vkbd_mgr: Option<ZwpVirtualKeyboardManagerV1>,
     vptr_mgr: Option<ZwlrVirtualPointerManagerV1>,
 }
+
+wayland_client::delegate_noop!(Globals: ignore ZwpInputMethodManagerV2);
+wayland_client::delegate_noop!(Globals: ignore ZwpInputMethodV2);
 
 impl Dispatch<WlRegistry, ()> for Globals {
     fn event(
@@ -74,6 +82,7 @@ impl Dispatch<WlRegistry, ()> for Globals {
         } = event
         {
             match interface.as_str() {
+                "zwp_input_method_manager_v2" => state.input_method_manager = Some(name),
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(7), qh, ()));
                 }
@@ -725,7 +734,7 @@ fn run() -> Result<(), String> {
     let display = conn.display();
     let mut queue = conn.new_event_queue::<Globals>();
     let qh = queue.handle();
-    let _registry = display.get_registry(&qh, ());
+    let registry = display.get_registry(&qh, ());
     let mut globals = Globals::default();
     queue
         .roundtrip(&mut globals)
@@ -764,10 +773,21 @@ fn run() -> Result<(), String> {
         step_delay: Duration::from_millis(8),
     };
 
+    let mut _input_method = None;
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         let line = line.map_err(|e| format!("stdin okuma hatası: {e}"))?;
-        device.exec_line(&line)?;
+        if line == "input-method" {
+            let Some(name) = globals.input_method_manager.take() else {
+                eprintln!("Giriş yöntemi bağlanamadı");
+                continue;
+            };
+            let manager = registry.bind::<ZwpInputMethodManagerV2, _, _>(name, 1, &qh, ());
+            _input_method = Some(manager.get_input_method(&seat, &qh, ()));
+            queue.roundtrip(&mut globals).map_err(|e| e.to_string())?;
+        } else {
+            device.exec_line(&line)?;
+        }
     }
 
     let _ = device.flush();

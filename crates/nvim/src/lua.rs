@@ -66,6 +66,9 @@ pub fn parse_input_config(map: &[(Value, Value)]) -> Option<InputConfig> {
         escape: get_argv(map, "escape")?,
         escape_timeout_ms: get_u64(map, "escape_timeout")?,
         click_to_focus: map_get(map, "click_to_focus")?.as_bool()?,
+        ime: map_get(map, "ime")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -173,6 +176,18 @@ mod tests {
                 .map(|(k, v)| (Value::from(k), v))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn input_config_ime_defaults_to_off() {
+        let mut config = vec![
+            (Value::from("escape"), Value::Array(vec!["jk".into()])),
+            (Value::from("escape_timeout"), 300.into()),
+            (Value::from("click_to_focus"), true.into()),
+        ];
+        assert!(!parse_input_config(&config).unwrap().ime);
+        config.push(("ime".into(), true.into()));
+        assert!(parse_input_config(&config).unwrap().ime);
     }
 
     #[test]

@@ -9,6 +9,7 @@ mkdir -p "$ROOT_OUT"
 SCENARIOS="
 foot.sh
 escape.sh
+ime.sh
 apps.sh
 idle_cpu.sh
 modes.sh
@@ -50,7 +51,7 @@ for s in $SCENARIOS; do
     extra_env=""
   fi
   limit=90
-  if [ "$name" = "preview" ]; then limit=60; fi
+  if [ "$name" = "preview" ] || [ "$name" = "ime" ]; then limit=60; fi
   if timeout "$limit" env $extra_env OUT="$scen_out" "$E2E_DIR/run.sh" "$E2E_DIR/$s"; then
     dur="$(($(date +%s) - start_ts))"
     PASS=$((PASS + 1))

@@ -12,9 +12,8 @@ use anyhow::{Context, Result};
 use nvgui_core::frame::{AlphaMode, PixelFormat, PixelLayout};
 use nvgui_core::geometry::{PixelRect, Size};
 use nvgui_core::input::PlatformEvent;
-use nvgui_ipc::PROTOCOL_VERSION;
 use nvgui_ipc::present::{
-    OutputLease, PresentEvent, PresentServer, PresenterConn, ToPresenter, ToServer,
+    OutputLease, PRESENT_VERSION, PresentEvent, PresentServer, PresenterConn, ToPresenter, ToServer,
 };
 use nvgui_ipc::shm::ShmRegion;
 use nvgui_session::{
@@ -185,9 +184,9 @@ fn handle_message(
         let Some((_, conn)) = pending.take_if(|(pid, _)| *pid == id) else {
             return false;
         };
-        if version != PROTOCOL_VERSION {
+        if version != PRESENT_VERSION {
             let reason =
-                format!("protokol sürümü uyuşmuyor: sunucu {PROTOCOL_VERSION}, pencere {version}");
+                format!("protokol sürümü uyuşmuyor: sunucu {PRESENT_VERSION}, pencere {version}");
             let _ = conn.send(&ToPresenter::Refused { reason }, &[]);
             return false;
         }
@@ -198,7 +197,7 @@ fn handle_message(
         }
         detach(session, output);
         let attached = ToPresenter::Attached {
-            version: PROTOCOL_VERSION,
+            version: PRESENT_VERSION,
             connection: id,
         };
         let title = ToPresenter::Title(session.title().to_owned());
@@ -267,7 +266,7 @@ fn handle_message(
 }
 
 impl Output {
-    /// Başlık, imleç ve gerekiyorsa yeni kareyi gönderir.
+    /// Pencere ayarlarını ve gerekiyorsa yeni kareyi gönderir.
     fn sync(&mut self, session: &mut Session, dirty: &mut bool) -> Result<()> {
         if let Some(title) = session.take_title_update() {
             self.conn.send(&ToPresenter::Title(title), &[])?;
@@ -275,6 +274,9 @@ impl Output {
         if let Some(cursor) = session.take_cursor_update() {
             self.conn
                 .send(&ToPresenter::Cursor(cursor.map(str::to_owned)), &[])?;
+        }
+        if let Some(ime) = session.take_ime_update() {
+            self.conn.send(&ToPresenter::ImeAllowed(ime), &[])?;
         }
         if !*dirty || self.awaiting_done || self.size.width == 0 || self.size.height == 0 {
             return Ok(());

@@ -55,6 +55,7 @@ struct App {
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>>,
     input: HostInput,
+    ime_allowed: bool,
     keymap: Option<String>,
     buffers: Option<(PixelLayout, Vec<ShmRegion>)>,
     pending: Option<Pending>,
@@ -117,6 +118,14 @@ impl App {
             ToPresenter::Cursor(name) => {
                 if let Some(window) = &self.window {
                     apply_cursor(window, name.as_deref());
+                }
+            }
+            ToPresenter::ImeAllowed(allowed) => {
+                if allowed != self.ime_allowed
+                    && let Some(window) = &self.window
+                {
+                    window.set_ime_allowed(allowed);
+                    self.ime_allowed = allowed;
                 }
             }
             ToPresenter::Refused { reason } => self.fail(event_loop, anyhow!(reason)),
@@ -217,7 +226,6 @@ impl ApplicationHandler<UserEvent> for App {
                 return self.fail(event_loop, err);
             }
         };
-        window.set_ime_allowed(true);
         match softbuffer::Surface::new(&self.context, Arc::clone(&window)) {
             Ok(surface) => self.surface = Some(surface),
             Err(err) => {
@@ -340,6 +348,7 @@ fn run(socket: &Path) -> Result<()> {
         window: None,
         surface: None,
         input: HostInput::new(initial.keymap.as_deref(), initial.group),
+        ime_allowed: false,
         keymap: initial.keymap,
         buffers: None,
         pending: None,
