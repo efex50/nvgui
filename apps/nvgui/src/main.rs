@@ -341,6 +341,10 @@ fn main() -> ExitCode {
             print!("{}", cli::USAGE);
             return ExitCode::SUCCESS;
         }
+        Ok(ParseOutcome::Version) => {
+            println!("{}", cli::version());
+            return ExitCode::SUCCESS;
+        }
         Ok(ParseOutcome::Run(args)) => args,
         Ok(outcome @ (ParseOutcome::Session(_) | ParseOutcome::Connect(_))) => {
             let result = match outcome {

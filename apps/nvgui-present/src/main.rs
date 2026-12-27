@@ -363,6 +363,20 @@ fn run(socket: &Path) -> Result<()> {
     app.outcome
 }
 
+/// Güncellemeden önce açılmış oturum eski sürümle çalışmayı sürdürür. İletiyi sunucu yazar;
+/// eski sunucularda da görünsün diye çözüm burada eklenir.
+fn refused_help(reason: &str, socket: &Path) -> Option<String> {
+    if !reason.starts_with("protokol sürümü uyuşmuyor") {
+        return None;
+    }
+    let name = socket.parent()?.file_name()?.to_str()?;
+    Some(format!(
+        "Bu oturum başka bir nvgui sürümüyle açılmış ve hâlâ çalışıyor.\n\
+         Oturumun olduğu makinede terminalde açın, :wqa ile kaydedip bitirin, sonra yeniden bağlanın:\n  \
+         nvgui --session {name} --tty"
+    ))
+}
+
 fn main() -> ExitCode {
     nvgui_host::init_tracing();
     let mut args = std::env::args_os().skip(1);
@@ -376,7 +390,23 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("nvgui-present: {err:#}");
+            if let Some(help) = refused_help(&err.to_string(), &socket) {
+                eprintln!("{help}");
+            }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_mismatch_names_the_session() {
+        let socket = Path::new("/x/sessions/is/present.sock");
+        let help = refused_help("protokol sürümü uyuşmuyor: sunucu 1, pencere 2", socket);
+        assert!(help.unwrap().contains("nvgui --session is --tty"));
+        assert!(refused_help("oturum başka bir pencerede açıldı", socket).is_none());
     }
 }

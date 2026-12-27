@@ -4,7 +4,9 @@ set -eu
 root=$(cd "$(dirname "$0")/.." && pwd); cd "$root"
 scripts/fetch-pdfium
 podman build -q -t nvgui-dist -f containers/Containerfile.dist containers
-podman run --rm --security-opt label=disable -v "$root:/work" \
+# Paket sürümüyle aynı numara; commit edilmemiş değişiklik + ile belli olur.
+build=$(git rev-list --count HEAD)$([ -z "$(git status --porcelain)" ] || echo +)
+podman run --rm -e NVGUI_BUILD="$build" --security-opt label=disable -v "$root:/work" \
   -v nvgui-cargo-dist:/usr/local/cargo/registry -v nvgui-target-dist:/target -e CARGO_TARGET_DIR=/target \
   nvgui-dist sh -euc '
     cargo build --locked --release -p nvgui -p nvgui-present -p nvgui-canvas-triangle -p nvgui-typst -p nvgui-image -p nvgui-pdf --features nvgui-typst/vendored-tls

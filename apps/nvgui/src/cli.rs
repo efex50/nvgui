@@ -30,8 +30,15 @@ Seçenekler:
   --ui-only           --connect ya da --server ile: yalnızca Neovim arayüzü,
                       gömülü uygulama ve eklenti yok
   --list-sessions     Çalışan oturumları listele (--connect ile: sunucudakileri)
+  --version, -V       Sürümü göster
   --help, -h          Bu yardım metnini göster
 ";
+
+/// Paketle aynı numara: `0.1.0-59`. Yapı numarasını `scripts/dist` verir.
+pub fn version() -> String {
+    let build = option_env!("NVGUI_BUILD").unwrap_or("dev");
+    format!("nvgui {}-{build}", env!("CARGO_PKG_VERSION"))
+}
 
 #[derive(Debug, Clone)]
 pub struct CliArgs {
@@ -81,6 +88,7 @@ pub enum ParseOutcome {
     Run(CliArgs),
     Session(SessionArgs),
     Help,
+    Version,
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<ParseOutcome> {
@@ -111,6 +119,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         }
         if arg == "--help" || arg == "-h" {
             return Ok(ParseOutcome::Help);
+        }
+        if arg == "--version" || arg == "-V" {
+            return Ok(ParseOutcome::Version);
         }
         if let Some(m) = match arg.as_str() {
             "--tty" => Some(SessionMode::Tty),
@@ -372,6 +383,15 @@ mod tests {
 
     fn parse(line: &str) -> anyhow::Result<ParseOutcome> {
         parse_args(line.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn version_flag_but_not_after_double_dash() {
+        for line in ["--version", "-V", "--clean --version"] {
+            assert!(matches!(parse(line), Ok(ParseOutcome::Version)), "{line}");
+        }
+        assert!(matches!(parse("-- --version"), Ok(ParseOutcome::Run(_))));
+        assert!(version().starts_with("nvgui 0."));
     }
 
     #[test]
