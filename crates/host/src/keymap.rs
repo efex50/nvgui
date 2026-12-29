@@ -37,7 +37,12 @@ struct WatcherState {
     last_sent_keymap: Option<String>,
     last_sent_group: Option<u32>,
     on_event: Option<Box<dyn Fn(HostKeymapEvent) + Send>>,
+    /// `(rate, delay)`: host'un tuş tekrar ayarı.
+    repeat: Option<(i32, i32)>,
+    on_repeat: Option<RepeatCallback>,
 }
+
+type RepeatCallback = Box<dyn Fn(i32, i32) + Send>;
 
 impl WatcherState {
     fn new() -> Self {
@@ -49,6 +54,8 @@ impl WatcherState {
             last_sent_keymap: None,
             last_sent_group: None,
             on_event: None,
+            repeat: None,
+            on_repeat: None,
         }
     }
 
@@ -151,6 +158,12 @@ impl Dispatch<WlKeyboard, ()> for WatcherState {
                     Err(err) => tracing::warn!(error = %err, "host keymap UTF-8 değil"),
                 }
             }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.repeat = Some((rate, delay));
+                if let Some(cb) = &state.on_repeat {
+                    cb(rate, delay);
+                }
+            }
             wl_keyboard::Event::Modifiers { group, .. } => {
                 state.emit_group(group);
             }
@@ -182,12 +195,22 @@ pub struct InitialKeymap {
 /// Host Wayland bağlantısını açar, ilk keymap'i okur ve ardından arka planda
 /// canlı `keymap` ile `modifiers.group` değişikliklerini izler.
 pub fn start_keymap_watcher(on_event: impl Fn(HostKeymapEvent) + Send + 'static) -> InitialKeymap {
+    start_keyboard_watcher(on_event, |_, _| {})
+}
+
+/// [`start_keymap_watcher`] ile aynı; ayrıca tuş tekrar ayarını `(rate, delay)` olarak bildirir.
+pub fn start_keyboard_watcher(
+    on_event: impl Fn(HostKeymapEvent) + Send + 'static,
+    on_repeat: impl Fn(i32, i32) + Send + 'static,
+) -> InitialKeymap {
     let (stop_tx, stop_rx) = channel::channel::<()>();
     let (init_tx, init_rx) = mpsc::sync_channel::<(Option<String>, u32, bool)>(1);
 
     let thread = thread::Builder::new()
         .name("nvgui-keymap".to_owned())
-        .spawn(move || run_watcher(stop_rx, init_tx, Box::new(on_event)));
+        .spawn(move || {
+            run_watcher(stop_rx, init_tx, Box::new(on_event), Box::new(on_repeat));
+        });
 
     let handle = match thread {
         Ok(h) => h,
@@ -229,6 +252,7 @@ fn run_watcher(
     stop_rx: channel::Channel<()>,
     init_tx: mpsc::SyncSender<(Option<String>, u32, bool)>,
     on_event: Box<dyn Fn(HostKeymapEvent) + Send>,
+    on_repeat: RepeatCallback,
 ) {
     let conn = match Connection::connect_to_env() {
         Ok(c) => c,
@@ -275,6 +299,10 @@ fn run_watcher(
     state.last_sent_keymap = initial_keymap.clone();
     state.last_sent_group = state.group;
     state.on_event = Some(on_event);
+    if let Some((rate, delay)) = state.repeat {
+        on_repeat(rate, delay);
+    }
+    state.on_repeat = Some(on_repeat);
 
     let wayland_fd = match conn.as_fd().try_clone_to_owned() {
         Ok(fd) => fd,

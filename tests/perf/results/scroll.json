@@ -1,0 +1,29 @@
+{
+  "olcum_sn": 6.0,
+  "kare_araligi_ms": {
+    "n": 365,
+    "p50": 16.43,
+    "p95": 17.23,
+    "p99": 17.78,
+    "max": 21.06
+  },
+  "kare_basina_nvgui_cpu_ms": 2.17,
+  "surecler": {
+    "nvgui": {
+      "cpu_percent": 13.2,
+      "rss_mib": 70.5
+    },
+    "nvim": {
+      "cpu_percent": 15.2,
+      "rss_mib": 66.9
+    }
+  },
+  "ortam": {
+    "yuk_ortalamasi": [
+      2.5,
+      2.6,
+      4.7
+    ],
+    "cpu": 16
+  }
+}

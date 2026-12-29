@@ -1406,3 +1406,145 @@ fn restart_sends_terminate_and_bwipeout_sends_close() {
         "bwipeout Terminate gönderdi: {close_cmds:?}"
     );
 }
+
+/// Tohumlu rastgele redraw/eşleme/boyut akışı gerçek `Session` ve renderer'dan geçer:
+/// yüzen pencere, `grid_destroy`, `win_hide` hangi sırada gelirse gelsin panik yok.
+#[test]
+fn random_ui_ops_render_without_panic() {
+    use nvgui_core::grid::Margins;
+    use nvgui_core::id::{BufId, GridId, WinId};
+
+    let (mut session, _tmp) = new_test_session("random-ops");
+    let target = session.create_offscreen(OUTPUT).expect("offscreen");
+    let mut state = 0x2026_1229_u64;
+    let mut below = move |n: u64| {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 16) % n
+    };
+    let texts = ["a", " ", "", "漢", "😀", "e\u{301}", "👨‍👩‍👧", "─", "█", "ﷺ"];
+    let started = Instant::now();
+    for step in 0..6000 {
+        let grid = GridId(below(6) + 1);
+        let win = WinId(1000 + below(5) as i64);
+        let far = |v: u64| {
+            if v.is_multiple_of(29) {
+                u32::MAX
+            } else {
+                (v % 60) as u32
+            }
+        };
+        let (row, col) = (far(below(1000)), far(below(1000)));
+        let op = match below(14) {
+            0 => UiOp::GridResize {
+                grid,
+                width: below(90) as u32,
+                height: below(40) as u32,
+            },
+            1 | 2 => UiOp::GridLine {
+                grid,
+                row: below(40) as u32,
+                col: below(90) as u32,
+                cells: (0..below(8))
+                    .map(|_| Cell {
+                        text: texts[below(texts.len() as u64) as usize].to_owned(),
+                        hl: below(4),
+                        repeat: below(20) as u32,
+                    })
+                    .collect(),
+            },
+            3 => UiOp::GridScroll {
+                grid,
+                top: below(20) as u32,
+                bottom: below(40) as u32,
+                left: below(40) as u32,
+                right: below(90) as u32,
+                rows: below(21) as i32 - 10,
+            },
+            4 => UiOp::GridDestroy(grid),
+            5 => UiOp::CursorGoto {
+                grid,
+                row: below(40) as u32,
+                col: below(90) as u32,
+            },
+            6 => UiOp::WinPos {
+                grid,
+                win,
+                row,
+                col,
+                width: 10,
+                height: 5,
+            },
+            7 => UiOp::WinFloatPos {
+                grid,
+                win,
+                row,
+                col,
+                z: far(below(1000)) as i32,
+                order: below(9),
+                mouse: below(2) == 0,
+            },
+            8 => UiOp::MsgSetPos {
+                grid,
+                row,
+                z: 200,
+                order: below(9),
+            },
+            9 => UiOp::WinHide(grid),
+            10 => UiOp::WinClose(grid),
+            11 => UiOp::WinMargins {
+                grid,
+                margins: Margins {
+                    top: far(below(1000)),
+                    bottom: below(3) as u32,
+                    left: below(3) as u32,
+                    right: far(below(1000)),
+                },
+            },
+            _ => UiOp::Flush,
+        };
+        let flush = op == UiOp::Flush;
+        session.dispatch(SessionEvent::Nvim(NvimEvent::Redraw(vec![op])));
+        match below(40) {
+            0 => {
+                let buf = BufId(below(4) as i64);
+                let ev = LuaEvent::WinBuf { win, buf };
+                session.dispatch(SessionEvent::Nvim(NvimEvent::Lua(ev)));
+            }
+            1 => {
+                let ev = LuaEvent::WinClosed(win);
+                session.dispatch(SessionEvent::Nvim(NvimEvent::Lua(ev)));
+            }
+            2 => {
+                let ev = LuaEvent::BufWiped(BufId(below(4) as i64));
+                session.dispatch(SessionEvent::Nvim(NvimEvent::Lua(ev)));
+            }
+            3 if step % 5 == 0 => {
+                let sizes = [(0, 0), (1, 1), (13, 900), (800, 1), (800, 600)];
+                let (width, height) = sizes[below(sizes.len() as u64) as usize];
+                session.dispatch(SessionEvent::Platform(PlatformEvent::Resize {
+                    size: Size { width, height },
+                    scale: 1.0,
+                }));
+            }
+            4 => {
+                let position = Point {
+                    x: below(900) as f32 - 50.0,
+                    y: below(700) as f32 - 50.0,
+                };
+                session.dispatch(SessionEvent::Platform(PlatformEvent::Pointer(
+                    PointerEvent::Motion { position },
+                )));
+            }
+            _ => {}
+        }
+        if flush {
+            session.render_offscreen(&target).expect("çizim");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(45),
+            "adım {step}: takıldı"
+        );
+    }
+}

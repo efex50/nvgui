@@ -308,7 +308,7 @@ mod tests {
         for i in 0..64u32 {
             write!(writer, "p{i:03} ").expect("yazma");
         }
-        write!(writer, "KUCUK_SON\n").expect("son yazma");
+        writeln!(writer, "KUCUK_SON").expect("son yazma");
         drop(stop_writer);
         let log = ProcessLog::default();
         let log_dst = log.clone();

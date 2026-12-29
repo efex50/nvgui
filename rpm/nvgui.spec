@@ -30,8 +30,10 @@ Requires:       openssh-clients
 Requires:       tar
 Requires:       hicolor-icon-theme
 Recommends:     mesa-vulkan-drivers
-# share/nvgui/python altındaki Canvas SDK için (>= 3.10); Pillow isteğe bağlıdır.
+# Canvas SDK (>= 3.10), Jupyter hücreleri ve .ipynb (share/nvgui/python); sanal ortam da kullanılabilir.
 Recommends:     python3
+Recommends:     python3-ipykernel
+Recommends:     python3-jupyter-client
 
 %description
 Neovim için GPU ile çizen grafik arayüz. Wayland uygulamalarını, resim, PDF, Typst,
