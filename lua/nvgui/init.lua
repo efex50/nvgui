@@ -53,6 +53,7 @@ local config = {
     reload = true,
   },
   preview = media.setup({}),
+  video = { backend = "mpv", hwaccel = "none" },
   music = { mpris = false },
   mpv = {
     cmd = "mpv",
@@ -222,6 +223,9 @@ function M.setup(opts)
       error("nvgui: music ayarları tablo olmalı", 2)
     end
     config.music.mpris = opts.music.mpris == true
+  end
+  if opts.video ~= nil then
+    config.video = require("nvgui.video").configure(config.video, opts.video)
   end
   if opts.mpv ~= nil then
     if type(opts.mpv) ~= "table" then
