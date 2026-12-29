@@ -1284,11 +1284,13 @@ fn late_wayland_events_after_exited_and_failed_are_ignored() {
 fn late_canvas_frame_after_disconnected_and_failed_are_ignored() {
     let (mut session, _tmp) = new_test_session("rs1-canvas");
     wait_ready_ui(&mut session);
+    // Kapanan üreticinin kendi stderr satırı günlük karşılaştırmasına karışmasın.
+    const QUIET: &str = r#"'exec "$0" >/dev/null 2>&1'"#;
     let bin = lua_quote(&triangle_bin().to_string_lossy());
 
     // 1) Disconnected sonrası geç kalan CanvasEvent::Frame yok sayılır.
     session.exec_lua_for_test(&format!(
-        r#"require("nvgui").canvas({{ argv = {{ {bin} }} }})"#
+        r#"require("nvgui").canvas({{ argv = {{ "sh", "-c", {QUIET}, {bin} }} }})"#
     ));
     pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
     let sref = only_surface(&session).expect("ilk canvas");
@@ -1321,7 +1323,7 @@ fn late_canvas_frame_after_disconnected_and_failed_are_ignored() {
 
     // 2) Failed sonrası geç kalan CanvasEvent::Frame yok sayılır.
     session.exec_lua_for_test(&format!(
-        r#"require("nvgui").canvas({{ argv = {{ {bin} }} }})"#
+        r#"require("nvgui").canvas({{ argv = {{ "sh", "-c", {QUIET}, {bin} }} }})"#
     ));
     pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
     let sref = only_surface(&session).expect("ikinci canvas");
