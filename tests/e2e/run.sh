@@ -37,11 +37,19 @@ cleanup() {
     kill "$vkbd_pid" 2>/dev/null || true
     wait "$vkbd_pid" 2>/dev/null || true
   fi
-  exec 3>&- 2>/dev/null || true
+  exec 3>&-
   if [ -n "$sway_pid" ]; then
     kill "$sway_pid" 2>/dev/null || true
     wait "$sway_pid" 2>/dev/null || true
   fi
+  # Kapanan süreç ev dizinine hâlâ yazıyorsa `rm` "dizin boş değil" diye kalır.
+  n=0
+  for p in $EXTRA_PIDS; do
+    while kill -0 "$p" 2>/dev/null && [ "$n" -lt 60 ]; do
+      n=$((n + 1))
+      sleep 0.05
+    done
+  done
   rm -rf "$XDG_RUNTIME_DIR"
   if [ -z "${E2E_HOME:-}" ]; then
     rm -rf "$HOME"
