@@ -644,6 +644,171 @@ test("view tuşları (1 gerçek boyut, 0 sığdır), init ayarları, failed stat
   assert_eq(next(res), nil)
 end)
 
+-- Dizin galerisi ve canlı SVG.
+local function gallery_dir(names)
+  local d = vim.fn.tempname() .. " `galeri' ç"
+  vim.fn.mkdir(d, "p")
+  d = vim.uv.fs_realpath(d)
+  for _, n in ipairs(names) do
+    local f = assert(io.open(d .. "/" .. n, "wb"))
+    f:write("x")
+    f:close()
+  end
+  return d
+end
+local function sent(kind)
+  return vim.tbl_filter(function(m) return m.type == kind end, decode_canvas_msgs())
+end
+local function opened() local o = sent("open") return o[#o] and vim.fs.basename(o[#o].path) end
+local function settle(win, label)
+  wait_for(function() return vim.wo[win].winbar:find(label, 1, true) ~= nil end, 5000, "winbar: " .. label .. " | " .. vim.wo[win].winbar)
+end
+
+test("galeri: doğal sıra, atlanan türler, sayı öneki, uçta sarma, canlı tarama, komşular", function()
+  reset_env()
+  local d = gallery_dir({ "a10.png", "a2.png", "a1.png", "-b c.JPG", "not.txt", "z.svg" })
+  vim.fn.mkdir(d .. "/a3.png")
+  local win = vim.api.nvim_get_current_win()
+  local h = image.attach(win, d .. "/a1.png")
+  settle(win, "2/5 a1.png")
+  local key = function(k) vim.api.nvim_feedkeys(k, "mx", false) end
+  key("]")
+  settle(win, "3/5 a2.png")
+  assert_eq(opened(), "a2.png")
+  wait_for(function() return #sent("prefetch") > 0 and sent("prefetch")[#sent("prefetch")].next:match("a10%.png$") end, 3000, "komşular")
+  assert_true(sent("prefetch")[#sent("prefetch")].prev:match("a1%.png$"))
+  key("2]")
+  settle(win, "5/5 z.svg")
+  key("]")
+  settle(win, "1/5 -b c.JPG")
+  key("[")
+  settle(win, "5/5 z.svg")
+  key("p")
+  settle(win, "4/5 a10.png")
+  key("n")
+  settle(win, "5/5 z.svg")
+  -- Geçiş anında taranır.
+  os.remove(d .. "/a10.png")
+  assert(io.open(d .. "/zz.png", "wb")):close()
+  commands.execute({ "image", "next" })
+  settle(win, "5/5 zz.png")
+  commands.execute({ "image", "prev" })
+  settle(win, "4/5 z.svg")
+  nvgui.setup({ image = { wrap = false } })
+  image.setup({ wrap = false })
+  key("9]")
+  settle(win, "5/5 zz.png")
+  key("]")
+  vim.wait(200)
+  assert_eq(opened(), "zz.png", "sarmasız uçta kalır")
+  image.setup({ wrap = true })
+  assert_eq(#filter_events("create_canvas"), 1, "tek süreç")
+  h:close()
+end)
+
+test("galeri: hızlı ardışık geçişte son seçim; 10.000 dosyada ana döngü bloklanmaz", function()
+  reset_env()
+  local names = {}
+  for i = 1, 10000 do names[i] = "r" .. i .. ".png" end
+  local d = gallery_dir(names)
+  local win = vim.api.nvim_get_current_win()
+  local h = image.attach(win, d .. "/r1.png")
+  settle(win, "1/10000 r1.png")
+  local t = vim.uv.hrtime()
+  for _ = 1, 25 do image.move(1) end
+  local spent = (vim.uv.hrtime() - t) / 1e6
+  assert_true(spent < 50, "25 geçiş çağrısı " .. spent .. " ms sürdü")
+  settle(win, "26/10000 r26.png")
+  assert_eq(opened(), "r26.png")
+  local last_id = 0
+  for _, m in ipairs(sent("open")) do
+    assert_true(m.id > last_id, "artan istek numarası")
+    last_id = m.id
+  end
+  -- Tarama sürerken kullanıcı başka dosya açarsa eski sonuç uygulanmaz.
+  image.move(1)
+  image.attach(win, d .. "/r500.png")
+  settle(win, "500/10000 r500.png")
+  assert_eq(opened(), "r500.png")
+  h:close()
+end)
+
+local function svg_buffer(name)
+  local d = gallery_dir({})
+  vim.cmd.edit(vim.fn.fnameescape(d .. "/" .. name))
+  local buf = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "<svg>", "çizim", "</svg>" })
+  return buf
+end
+
+test("svg: kaydedilmemiş metin, geciktirmeli tek gönderim, hata winbar'da, temizlik", function()
+  reset_env()
+  local buf = svg_buffer("-a `b' ç.svg")
+  local src = vim.api.nvim_get_current_win()
+  commands.execute({ "image", "%" })
+  assert_eq(vim.api.nvim_get_current_win(), src)
+  local first = sent("source")
+  assert_eq(#first, 1)
+  assert_eq(first[1].text, "<svg>\nçizim\n</svg>")
+  assert_eq(first[1].offset, 0)
+  assert_true(first[1].final)
+  local preview
+  for _, w in ipairs(vim.api.nvim_list_wins()) do if w ~= src then preview = w end end
+  local canvas = vim.api.nvim_win_get_buf(preview)
+  recorded = {}
+  for i = 1, 5 do
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "<svg i='" .. i .. "'>" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+  end
+  assert_eq(#sent("source"), 0, "hemen gönderilmez")
+  wait_for(function() return #sent("source") == 1 end, 1000, "geciktirmeli gönderim")
+  vim.wait(200)
+  assert_eq(#sent("source"), 1, "tek gönderim")
+  local msg = sent("source")[1]
+  assert_true(msg.id > first[1].id)
+  nvgui._on_message(canvas, vim.mpack.encode({ type = "loaded", id = msg.id, path = msg.path, format = "svg", width = 4, height = 4, frames = 1, ms = 1 }))
+  nvgui._on_message(canvas, vim.mpack.encode({ type = "error", id = msg.id, path = msg.path, message = "SVG satır 2: XML geçersiz (sütun 1)" }))
+  assert_contains(vim.wo[preview].winbar, "satır 2")
+  nvgui._on_message(canvas, vim.mpack.encode({ type = "loaded", id = msg.id, path = msg.path, format = "svg", width = 4, height = 4, frames = 1, ms = 1 }))
+  assert_contains(vim.wo[preview].winbar, "4x4")
+  assert_not_contains(vim.wo[preview].winbar, "Hata", "düzelince hata kalkar")
+  -- Aynı buffer için ikinci süreç açılmaz.
+  recorded = {}
+  commands.execute({ "svg" })
+  assert_eq(#filter_events("create_canvas"), 0)
+  vim.api.nvim_set_current_win(src)
+  vim.api.nvim_exec_autocmds("TextChanged", { buffer = buf })
+  vim.cmd("bwipeout!")
+  wait_for(function() return not vim.api.nvim_buf_is_valid(canvas) end, 1000, "kaynak silinince önizleme kapanır")
+  vim.wait(200)
+  assert_eq(#sent("source"), 0)
+  assert_eq(#vim.tbl_filter(function(a) return a.group_name and a.group_name:find("nvgui_svg") end, vim.api.nvim_get_autocmds({})), 0)
+end)
+
+test("svg: büyük metin parçalanır, parçalar UTF-8 sınırında ve eksiksiz", function()
+  reset_env()
+  local buf = svg_buffer("buyuk.svg")
+  local line = "x" .. string.rep("ş", 3 * 1024 * 1024)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { line })
+  require("nvgui.svg").open()
+  local parts = sent("source")
+  assert_eq(#parts, 2)
+  local text = parts[1].text .. parts[2].text
+  assert_true(text == line, "parçalar birleşince özgün metin")
+  assert_eq(parts[2].offset, #parts[1].text)
+  assert_true(not parts[1].final and parts[2].final)
+  assert_true(vim.fn.strchars(parts[2].text) * 2 == #parts[2].text, "karakter bölünmemeli")
+end)
+
+test("svg: yanlış buffer ve GUI yokken kısa ileti", function()
+  reset_env()
+  require("nvgui.svg").open()
+  assert_contains(notices[#notices].msg, ".svg dosyası gerekli")
+  nvgui._detach()
+  require("nvgui.svg").open()
+  assert_contains(notices[#notices].msg, "GUI bağlı değil")
+end)
+
 for _, t in ipairs(tests) do
   local ok, err = pcall(t.fn)
   if ok then

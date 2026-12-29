@@ -19,7 +19,7 @@ use nvgui_core::router::{BTN_LEFT, InputRouter, Route};
 use nvgui_core::scene::{Draw, Scene};
 use nvgui_core::surface::{SurfaceKind, SurfaceState};
 use nvgui_core::table::SurfaceTable;
-use nvgui_core::ui::{Cell, InputConfig, LuaEvent, UiOp};
+use nvgui_core::ui::{Cell, Environment, InputConfig, LuaEvent, UiOp};
 use nvgui_core::viewport::ViewportState;
 use nvgui_gpu::{
     GpuError, Offscreen, Options as GpuOptions, Renderer, WgpuRenderer, WindowSurface,
@@ -126,6 +126,10 @@ enum PendingMapping {
 }
 
 struct CanvasMeta {
+    pointer_drag: Option<bool>,
+    pointer_local: Option<Point>,
+    drag: bool,
+    pointer: Option<Point>,
     buf: BufId,
     proc: Option<CanvasProcess>,
     connected: bool,
@@ -183,6 +187,7 @@ pub struct Session {
     redraw_needed: bool,
     scene: Scene,
 
+    pub(crate) reports: crate::reports::Reports,
     table: SurfaceTable,
     pending_mappings: Vec<PendingMapping>,
     router: InputRouter,
@@ -212,6 +217,9 @@ pub struct Session {
     last_pointer_pos: Point,
     last_mouse_cell: Option<(GridId, u32, u32)>,
     nvim_drag_button: Option<MouseButton>,
+    /// Yüzen pencerenin kenarından başlayan sürükleme ekran koordinatıyla iletilir:
+    /// pencere dışına taşan hareket grid koordinatında ifade edilemez.
+    nvim_screen_drag: bool,
     current_modifiers: Modifiers,
 
     should_exit: bool,
@@ -325,6 +333,7 @@ fn request_attach(
         (Value::from("rgb"), Value::from(true)),
         (Value::from("ext_linegrid"), Value::from(true)),
         (Value::from("ext_multigrid"), Value::from(true)),
+        ("version".into(), env!("CARGO_PKG_VERSION").into()),
         (Value::from("owner"), Value::from(owner)),
         (
             Value::from("protocol_version"),
@@ -446,6 +455,7 @@ impl Session {
             scene_dirty: false,
             redraw_needed: false,
             scene: Scene::default(),
+            reports: Default::default(),
             table: SurfaceTable::new(),
             pending_mappings: Vec::new(),
             router: InputRouter::new(),
@@ -469,6 +479,7 @@ impl Session {
             last_pointer_pos: Point::default(),
             last_mouse_cell: None,
             nvim_drag_button: None,
+            nvim_screen_drag: false,
             current_modifiers: Modifiers::default(),
             should_exit: false,
             device_lost: false,
@@ -613,6 +624,11 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(crate) fn wayland_event_for_test(&mut self, event: WaylandEvent) {
+        self.handle_wayland_event(event);
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_closing_producers_for_test(&self) -> bool {
         !self.closing_producers.is_empty()
     }
@@ -622,8 +638,13 @@ impl Session {
     }
 
     pub fn render_offscreen(&mut self, target: &Offscreen) -> Result<(), GpuError> {
+        let start = self.reports.stats.as_ref().map(|_| Instant::now());
         self.renderer
-            .render(&self.scene, &self.published_grids, target.view())
+            .render(&self.scene, &self.published_grids, target.view())?;
+        if let (Some(stats), Some(start)) = (&mut self.reports.stats, start) {
+            stats.frame(start);
+        }
+        Ok(())
     }
 
     pub fn read_offscreen(&self, target: &Offscreen) -> Result<Vec<u8>, GpuError> {
@@ -639,12 +660,16 @@ impl Session {
         let Some(ws) = &self.window_surface else {
             return Ok(false);
         };
+        let start = self.reports.stats.as_ref().map(|_| Instant::now());
         let Some(frame) = ws.acquire(&self.renderer)? else {
             return Ok(false);
         };
         self.renderer
             .render(&self.scene, &self.published_grids, frame.view())?;
         frame.present(&self.renderer);
+        if let (Some(stats), Some(start)) = (&mut self.reports.stats, start) {
+            stats.frame(start);
+        }
         if !self.content_shown && !self.published_grids.grids.is_empty() {
             self.content_shown = true;
             tracing::info!(
@@ -768,7 +793,11 @@ impl Session {
             },
             PendingRequest::Attach => {
                 match res {
-                    Ok(snapshot) => self.apply_attach_snapshot(&snapshot),
+                    Ok(snapshot) => {
+                        self.apply_attach_snapshot(&snapshot);
+                        let info = self.renderer.device().adapter_info();
+                        self.reply("local c=require('nvgui.sync').get_caps() if c then c.adapter,c.backend=... end",vec![info.name.into(),format!("{:?}",info.backend).into()]);
+                    }
                     Err(err) => {
                         tracing::error!(error = ?err, "require('nvgui')._attach başarısız; düz UI ile devam ediliyor");
                     }
@@ -799,7 +828,7 @@ impl Session {
 
     fn apply_attach_snapshot(&mut self, snapshot: &Value) {
         let Some(map) = snapshot.as_map() else {
-            tracing::warn!(?snapshot, "attach snapshot harita değil");
+            tracing::warn!("attach snapshot harita değil");
             return;
         };
         if let Some(uis) = map_get(map, "uis").and_then(Value::as_array) {
@@ -839,9 +868,12 @@ impl Session {
             if argv.is_empty() {
                 continue;
             }
+            let Some(env) = nvgui_nvim::lua::parse_env(entry) else {
+                continue;
+            };
             match kind {
-                "canvas" => self.create_canvas_surface(buf, argv, cwd),
-                "wayland" => self.spawn_wayland_surface(buf, argv, cwd),
+                "canvas" => self.create_canvas_surface(buf, argv, cwd, env),
+                "wayland" => self.spawn_wayland_surface(buf, argv, cwd, env),
                 other => tracing::debug!(kind = other, "snapshot'ta bilinmeyen surface türü"),
             }
         }
@@ -876,11 +908,68 @@ impl Session {
                 self.ui_attached = false;
                 self.should_exit = true;
             }
-            LuaEvent::SpawnWayland { buf, argv, cwd } => {
-                self.spawn_wayland_surface(buf, argv, cwd);
+            LuaEvent::SpawnWayland {
+                buf,
+                argv,
+                cwd,
+                env,
+            } => {
+                self.spawn_wayland_surface(buf, argv, cwd, env);
             }
-            LuaEvent::CreateCanvas { buf, argv, cwd } => {
-                self.create_canvas_surface(buf, argv, cwd);
+            LuaEvent::CreateCanvas {
+                buf,
+                argv,
+                cwd,
+                env,
+            } => {
+                self.create_canvas_surface(buf, argv, cwd, env);
+            }
+            LuaEvent::Restart {
+                buf,
+                argv,
+                cwd,
+                env,
+            } => {
+                let Some(old) = self.table.surface_for_buf(buf) else {
+                    return;
+                };
+                let Some(kind) = self.table.entry(old.id).map(|e| e.kind) else {
+                    return;
+                };
+                self.stop_surface(old);
+                if self.table.entry(old.id).is_some_and(|e| {
+                    matches!(
+                        e.state,
+                        SurfaceState::Ready | SurfaceState::Initializing | SurfaceState::Suspended
+                    )
+                }) {
+                    let _ = self.table.transition(old, SurfaceState::Disconnected);
+                }
+                let Ok(sref) = self.table.restart(old.id) else {
+                    return;
+                };
+                match kind {
+                    SurfaceKind::Canvas => self.start_canvas(sref, buf, argv, cwd, env),
+                    SurfaceKind::Wayland => self.start_wayland(sref, buf, argv, cwd, env),
+                }
+                self.sync_surfaces();
+                self.mark_scene_dirty_or_rebuild();
+            }
+            LuaEvent::Log { buf, request } => {
+                self.reply(
+                    "require('nvgui.manager').on_log(...)",
+                    vec![request.into(), buf.0.into(), self.reports.text(buf).into()],
+                );
+            }
+            LuaEvent::Stats { request, active } => {
+                if active {
+                    let data = self
+                        .reports
+                        .response(request, &self.table, &self.published_grids);
+                    self.reply("require('nvgui.stats').update(...)", vec![data]);
+                } else {
+                    self.reports.stats = None;
+                }
             }
             LuaEvent::Fullscreen(on) => self.fullscreen_request = Some(on),
             LuaEvent::Font { family, size } => self.apply_font(&family, size),
@@ -892,6 +981,28 @@ impl Session {
                 };
                 self.font_size = size.clamp(6.0, 72.0);
                 self.refresh_font();
+            }
+            LuaEvent::CanvasPointer { buf, drag, sample } => {
+                if let Some(owner) = self.table.surface_for_buf(buf)
+                    && let Some(meta) = self.canvas_meta.get_mut(&owner)
+                {
+                    meta.pointer_drag = Some(drag);
+                    if !drag {
+                        meta.pointer_local = None;
+                    }
+                    if let Some(action) = sample {
+                        let pos = self.canvas_position(owner);
+                        self.send_canvas_pointer(owner, &action, pos);
+                    }
+                }
+            }
+            LuaEvent::CanvasDrag { buf, enabled } => {
+                if let Some(surface) = self.table.surface_for_buf(buf)
+                    && let Some(meta) = self.canvas_meta.get_mut(&surface)
+                {
+                    meta.drag = enabled;
+                    meta.pointer = None;
+                }
             }
             LuaEvent::CanvasMessage { buf, data } => self.handle_lua_canvas_message(buf, data),
             LuaEvent::Viewport {
@@ -1068,22 +1179,30 @@ impl Session {
         }
     }
 
-    fn create_canvas_surface(&mut self, buf: BufId, argv: Vec<String>, cwd: String) {
-        if let Some(existing) = self.table.surface_for_buf(buf)
-            && let Some(entry) = self.table.entry(existing.id)
-            && matches!(
-                entry.state,
-                SurfaceState::Initializing | SurfaceState::Ready | SurfaceState::Suspended
-            )
-        {
-            tracing::debug!(?buf, ?existing, "canvas zaten aktif, yeniden başlatılmadı");
+    fn create_canvas_surface(
+        &mut self,
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+        env: Environment,
+    ) {
+        if self.table.surface_for_buf(buf).is_some() {
             return;
         }
-
         let sref = self.table.allocate(SurfaceKind::Canvas, buf);
-        self.router.set_surface_kind(sref.id, SurfaceKind::Canvas);
-        self.notify_lua_state(buf, "Initializing", Value::Map(Vec::new()));
+        self.start_canvas(sref, buf, argv, cwd, env);
+    }
 
+    fn start_canvas(
+        &mut self,
+        sref: SurfaceRef,
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+        env: Environment,
+    ) {
+        self.reports.begin(buf, &env);
+        self.router.set_surface_kind(sref.id, SurfaceKind::Canvas);
         let socket_path = match self.canvas_server.as_ref() {
             Some(srv) => match srv.open(sref) {
                 Ok(path) => path,
@@ -1096,7 +1215,7 @@ impl Session {
             None => return,
         };
 
-        let proc = match CanvasProcess::spawn(sref, &argv, &cwd, &socket_path) {
+        let proc = match CanvasProcess::spawn(sref, &argv, &cwd, &socket_path, &env) {
             Ok(p) => p,
             Err(err) => {
                 if let Some(srv) = &self.canvas_server {
@@ -1107,9 +1226,16 @@ impl Session {
             }
         };
 
+        self.reports
+            .started(buf, proc.pid(), proc.output.log.clone());
+        self.notify_lua_state(buf, "Initializing", Value::Map(vec![]));
         self.canvas_meta.insert(
             sref,
             CanvasMeta {
+                pointer_drag: None,
+                pointer_local: None,
+                drag: false,
+                pointer: None,
                 buf,
                 proc: Some(proc),
                 connected: false,
@@ -1123,7 +1249,7 @@ impl Session {
             },
         );
         self.init_poll_at = Some(Instant::now() + INIT_POLL_INTERVAL);
-        tracing::info!(?buf, ?sref, ?argv, "canvas üreticisi başlatıldı");
+        tracing::info!(?buf, ?sref, "canvas üreticisi başlatıldı");
     }
 
     fn fail_canvas_surface(&mut self, sref: SurfaceRef, buf: BufId, msg: String) {
@@ -1149,18 +1275,30 @@ impl Session {
         self.mark_scene_dirty_or_rebuild();
     }
 
-    fn spawn_wayland_surface(&mut self, buf: BufId, argv: Vec<String>, cwd: String) {
-        if let Some(existing) = self.table.surface_for_buf(buf)
-            && let Some(entry) = self.table.entry(existing.id)
-            && matches!(
-                entry.state,
-                SurfaceState::Initializing | SurfaceState::Ready | SurfaceState::Suspended
-            )
-        {
-            tracing::debug!(?buf, ?existing, "wayland surface zaten aktif");
+    fn spawn_wayland_surface(
+        &mut self,
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+        env: Environment,
+    ) {
+        if self.table.surface_for_buf(buf).is_some() {
             return;
         }
+        let sref = self.table.allocate(SurfaceKind::Wayland, buf);
+        self.start_wayland(sref, buf, argv, cwd, env);
+    }
 
+    fn start_wayland(
+        &mut self,
+        sref: SurfaceRef,
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+        env: Environment,
+    ) {
+        self.reports.begin(buf, &env);
+        self.router.set_surface_kind(sref.id, SurfaceKind::Wayland);
         let Some((program, rest)) = argv.split_first() else {
             tracing::warn!(?buf, "boş wayland argv");
             return;
@@ -1171,10 +1309,6 @@ impl Session {
         let mut resolved_argv = Vec::with_capacity(argv.len());
         resolved_argv.push(resolved_prog);
         resolved_argv.extend_from_slice(rest);
-
-        let sref = self.table.allocate(SurfaceKind::Wayland, buf);
-        self.router.set_surface_kind(sref.id, SurfaceKind::Wayland);
-        self.notify_lua_state(buf, "Initializing", Value::Map(Vec::new()));
 
         let spawn_size = self.sizing_window_size(sref.id).unwrap_or(self.output_size);
         let spawn_size = Size {
@@ -1188,7 +1322,7 @@ impl Session {
                 SpawnSpec {
                     argv: resolved_argv,
                     cwd,
-                    env: Vec::new(),
+                    env: env.0,
                     size: spawn_size,
                 },
             ));
@@ -1237,6 +1371,13 @@ impl Session {
             return;
         };
 
+        self.reports.close(buf);
+        self.stop_surface(sref);
+        self.notify_lua_state(buf, "Closing", Value::Map(Vec::new()));
+        self.mark_scene_dirty_or_rebuild();
+    }
+
+    fn stop_surface(&mut self, sref: SurfaceRef) {
         self.release_surface_resources(sref);
 
         if let Some(mut meta) = self.canvas_meta.remove(&sref) {
@@ -1253,9 +1394,6 @@ impl Session {
         {
             wl.send(WaylandCmd::Close(sref));
         }
-
-        self.notify_lua_state(buf, "Closing", Value::Map(Vec::new()));
-        self.mark_scene_dirty_or_rebuild();
     }
 
     fn release_surface_resources(&mut self, sref: SurfaceRef) {
@@ -1329,6 +1467,9 @@ impl Session {
                     width: frame.layout.width,
                     height: frame.layout.height,
                 };
+                if let Some(stats) = &mut self.reports.stats {
+                    stats.surface(sref);
+                }
                 self.image_sizes.insert(frame.key, frame_size);
                 let visible = if let Some(meta) = self.canvas_meta.get_mut(&sref) {
                     meta.buf_size = Some(frame_size);
@@ -1453,6 +1594,17 @@ impl Session {
 
     fn handle_wayland_event(&mut self, event: WaylandEvent) {
         match event {
+            WaylandEvent::Started(sref, pid, log) => {
+                if let Some(meta) = self.wayland_meta.get(&sref) {
+                    let buf = meta.buf;
+                    self.reports.started(buf, pid, log);
+                    self.notify_lua_state(
+                        buf,
+                        "Initializing",
+                        size_info_value(meta.last_sent_size),
+                    );
+                }
+            }
             WaylandEvent::Data(d) => self.embedded_data(d),
             WaylandEvent::DropRead(fd) => self.drop_read(fd),
             WaylandEvent::AppId(sr, id) => {
@@ -1550,6 +1702,11 @@ impl Session {
                     width: layout.width,
                     height: layout.height,
                 };
+                if key.part == PartId(0)
+                    && let Some(stats) = &mut self.reports.stats
+                {
+                    stats.surface(sref);
+                }
                 self.image_sizes.insert(key, size);
                 let visible = if let Some(meta) = self.wayland_meta.get_mut(&sref) {
                     meta.has_frame = true;
@@ -1574,11 +1731,11 @@ impl Session {
                 }
                 self.mark_scene_dirty_or_rebuild();
             }
-            WaylandEvent::Title(sref, title) => {
+            WaylandEvent::Title(sref, _) => {
                 if !self.table.is_current(sref) {
                     return;
                 }
-                tracing::debug!(?sref, %title, "wayland başlık değişti");
+                tracing::debug!(?sref, "wayland başlık değişti");
             }
             WaylandEvent::Cursor(name) => self.cursor_update = Some(name),
             WaylandEvent::Exited { surface, code } => {
@@ -1604,6 +1761,9 @@ impl Session {
                 let Some(meta) = self.wayland_meta.remove(&surface) else {
                     return;
                 };
+                if let Some(wl) = &self.wayland {
+                    wl.send(WaylandCmd::Close(surface));
+                }
                 self.release_surface_resources(surface);
                 let _ = self
                     .table
@@ -1949,6 +2109,22 @@ impl Session {
         match &event {
             PlatformEvent::Key(k) => {
                 self.current_modifiers = k.modifiers;
+                // Değiştirici bilgisi tuş olayından sonra gelir: Ctrl'ün kendi basış ve bırakışı
+                // eski durumu taşır, Ctrl+tık bunu kullanamaz.
+                if k.keysym.starts_with("Control_") {
+                    self.current_modifiers.ctrl = k.pressed;
+                }
+                // winit yeni durumu tuş olayından sonra bildirir; bırakılan değiştirici
+                // sonraki fare olayına yapışmasın.
+                if !k.pressed {
+                    let mods = &mut self.current_modifiers;
+                    match k.evdev {
+                        42 | 54 => mods.shift = false,
+                        56 => mods.alt = false,
+                        125 | 126 => mods.logo = false,
+                        _ => {}
+                    }
+                }
             }
             PlatformEvent::Focus(false) => {
                 self.current_modifiers = Modifiers::default();
@@ -2218,6 +2394,13 @@ impl Session {
                 Route::CanvasPress { target } => self.handle_canvas_press(target),
                 Route::CanvasDrag { target, delta } => self.handle_canvas_drag(target, delta),
                 Route::CanvasDragEnd { target } => {
+                    if let Some(local) = self
+                        .canvas_meta
+                        .get_mut(&target.owner)
+                        .and_then(|m| m.pointer_local.take())
+                    {
+                        self.send_canvas_pointer(target.owner, "end", Some((target, local)));
+                    }
                     if let Some(win) = self.canvas_drag_win.take() {
                         let vp = self.logical_viewport(target.owner, win);
                         self.notify_lua_viewport(win, vp.scroll.x, vp.scroll.y, vp.zoom);
@@ -2227,7 +2410,17 @@ impl Session {
                     target,
                     local,
                     button,
-                } => self.handle_canvas_click(target, local, button),
+                } => {
+                    // Sürüklemeli canvas'ta sol basış zaten iletildi.
+                    let sent = button == BTN_LEFT
+                        && self
+                            .canvas_meta
+                            .get(&target.owner)
+                            .is_some_and(|m| m.pointer.is_some());
+                    if !sent {
+                        self.handle_canvas_click(target, local, button);
+                    }
+                }
                 Route::KeyboardFocus(focus) => {
                     // Compositor canvas'ları tanımaz; onların tuşları soketten gider.
                     let focus = focus.filter(|k| self.wayland_meta.contains_key(&k.owner));
@@ -2248,9 +2441,20 @@ impl Session {
         let Some(nvim) = &self.nvim else {
             return;
         };
-        let row = local.y.max(0.0).floor() as u32;
-        let col = local.x.max(0.0).floor() as u32;
+        let mut row = local.y.max(0.0).floor() as u32;
+        let mut col = local.x.max(0.0).floor() as u32;
+        let mut grid = grid;
         let mods = self.current_modifiers;
+
+        if matches!(event, PointerEvent::Button { pressed: true, .. }) {
+            self.nvim_screen_drag = self.on_float_edge(grid, row, col);
+        }
+        let cell = self.renderer.cell_size();
+        if self.nvim_screen_drag && cell.width > 0 && cell.height > 0 {
+            grid = GridId(0);
+            row = (self.last_pointer_pos.y.max(0.0) / cell.height as f32) as u32;
+            col = (self.last_pointer_pos.x.max(0.0) / cell.width as f32) as u32;
+        }
 
         match event {
             PointerEvent::Button { button, pressed } => {
@@ -2308,7 +2512,91 @@ impl Session {
         }
     }
 
+    fn canvas_position(&self, owner: SurfaceRef) -> Option<(ImageKey, Point)> {
+        let hit = hit_test(
+            &self.scene,
+            &self.published_grids,
+            self.renderer.cell_size(),
+            self.last_pointer_pos,
+        )?;
+        match hit.target {
+            InputTarget::Image(key) if key.owner == owner => Some((key, hit.local)),
+            _ => None,
+        }
+    }
+
+    fn send_canvas_pointer(
+        &mut self,
+        owner: SurfaceRef,
+        action: &str,
+        pos: Option<(ImageKey, Point)>,
+    ) {
+        let mut fields = vec![
+            (Value::from("type"), Value::from("pointer")),
+            (Value::from("action"), Value::from(action)),
+        ];
+        if let Some((key, p)) = pos
+            && let Some(size) = self.image_sizes.get(&key)
+        {
+            fields.push((
+                Value::from("u"),
+                Value::from((p.x / size.width.max(1) as f32).clamp(0., 1.)),
+            ));
+            fields.push((
+                Value::from("v"),
+                Value::from((p.y / size.height.max(1) as f32).clamp(0., 1.)),
+            ));
+        }
+        let mut raw = Vec::new();
+        if let Err(err) = rmpv::encode::write_value(&mut raw, &Value::Map(fields)) {
+            tracing::warn!(%err,"fare iletisi kodlanamadı");
+        } else if let Some(srv) = &self.canvas_server
+            && let Err(err) = srv.send(owner, CanvasCmd::Message(raw))
+        {
+            tracing::warn!(%err,"fare iletisi gönderilemedi");
+        }
+    }
+
+    /// Yüzen grid'in en dış halkası mı (kenarlık varsa orasıdır).
+    fn on_float_edge(&self, grid: GridId, row: u32, col: u32) -> bool {
+        let floating = self
+            .published_grids
+            .placements
+            .get(&grid)
+            .is_some_and(|p| p.floating);
+        floating
+            && self
+                .published_grids
+                .grids
+                .get(&grid)
+                .is_some_and(|g| row == 0 || col == 0 || row + 1 >= g.height || col + 1 >= g.width)
+    }
+
     fn handle_canvas_press(&mut self, target: ImageKey) {
+        if self
+            .canvas_meta
+            .get(&target.owner)
+            .is_some_and(|m| m.pointer_drag == Some(true))
+            && let Some(pos) = self.canvas_position(target.owner)
+            && let Some(meta) = self.canvas_meta.get_mut(&target.owner)
+        {
+            meta.pointer_local = Some(pos.1);
+            self.send_canvas_pointer(target.owner, "start", Some(pos));
+        } else if let Some(meta) = self.canvas_meta.get_mut(&target.owner)
+            && meta.drag
+        {
+            meta.pointer = hit_test(
+                &self.scene,
+                &self.published_grids,
+                self.renderer.cell_size(),
+                self.last_pointer_pos,
+            )
+            .filter(|h| h.target == InputTarget::Image(target))
+            .map(|h| h.local);
+            if let Some(local) = meta.pointer {
+                self.handle_canvas_click(target, local, BTN_LEFT);
+            }
+        }
         let win = self.focus_window_under_pointer();
         self.canvas_drag_win = win
             .filter(|w| self.table.buf_for_win(*w) == self.table.buf_for_surface(target.owner.id));
@@ -2332,6 +2620,29 @@ impl Session {
     }
 
     fn handle_canvas_drag(&mut self, target: ImageKey, delta: Point) {
+        if let Some(local) = self
+            .canvas_meta
+            .get_mut(&target.owner)
+            .and_then(|m| m.pointer_local.as_mut())
+        {
+            local.x += delta.x;
+            local.y += delta.y;
+            let p = *local;
+            self.send_canvas_pointer(target.owner, "move", Some((target, p)));
+            return;
+        }
+        // Başlangıçtaki yüzeye kilitli kalır. Sıfır, yeni bir basış olmadan hareketi belirtir.
+        if let Some(point) = self
+            .canvas_meta
+            .get_mut(&target.owner)
+            .and_then(|m| m.pointer.as_mut())
+        {
+            point.x += delta.x;
+            point.y += delta.y;
+            let local = *point;
+            self.handle_canvas_click(target, local, 0);
+            return;
+        }
         let Some(win) = self.canvas_drag_win else {
             return;
         };
@@ -2359,6 +2670,24 @@ impl Session {
     }
 
     fn handle_canvas_click(&mut self, target: ImageKey, local: Point, button: u32) {
+        if button == BTN_LEFT
+            && let Some(meta) = self.canvas_meta.get_mut(&target.owner)
+            && meta.pointer_drag.is_some()
+        {
+            let drawing = meta.pointer_local.take().is_some();
+            if self.current_modifiers.ctrl || drawing {
+                self.send_canvas_pointer(
+                    target.owner,
+                    if self.current_modifiers.ctrl {
+                        "reverse"
+                    } else {
+                        "end"
+                    },
+                    Some((target, local)),
+                );
+                return;
+            }
+        }
         if let Some(size) = self.image_sizes.get(&target).copied()
             && size.width > 0
             && size.height > 0
@@ -2372,8 +2701,35 @@ impl Session {
 
     fn poll_processes(&mut self, now: Instant) {
         let mut finished = Vec::new();
-        self.closing_producers
-            .retain_mut(|proc| !proc.tick_close(now));
+        let mut ended = Vec::new();
+        self.closing_producers.retain_mut(|proc| {
+            if proc.tick_close(now) {
+                ended.push(proc.surface);
+                false
+            } else {
+                true
+            }
+        });
+        for sr in ended {
+            if let Some(entry) = self.table.entry(sr.id)
+                && entry.surface == sr
+                && matches!(
+                    entry.state,
+                    SurfaceState::Disconnected | SurfaceState::Failed(_)
+                )
+            {
+                let state = if entry.state == SurfaceState::Disconnected {
+                    "Disconnected"
+                } else {
+                    "Failed"
+                };
+                self.notify_lua_state(
+                    entry.owner,
+                    state,
+                    Value::Map(vec![("update".into(), true.into())]),
+                );
+            }
+        }
 
         let mut any_initializing = false;
         let refs: Vec<SurfaceRef> = self.canvas_meta.keys().copied().collect();
@@ -2481,7 +2837,21 @@ impl Session {
         }
     }
 
-    fn notify_lua_state(&self, buf: BufId, state: &str, info: Value) {
+    fn reply(&self, script: &str, args: Vec<Value>) {
+        if let Some(nvim) = &self.nvim
+            && let Err(e) = nvim.notify("nvim_exec_lua", vec![script.into(), Value::Array(args)])
+        {
+            tracing::warn!(error=%e,"Lua yanıtı gönderilemedi");
+        }
+    }
+
+    fn notify_lua_state(&mut self, buf: BufId, state: &str, mut info: Value) {
+        self.reports.info(buf, state, &mut info);
+        if let Some(sr) = self.table.surface_for_buf(buf)
+            && let Value::Map(fields) = &mut info
+        {
+            fields.push(("generation".into(), sr.generation.into()));
+        }
         let Some(nvim) = &self.nvim else {
             return;
         };

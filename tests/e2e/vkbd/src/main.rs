@@ -6,6 +6,7 @@
 //! - `key ctrl+backslash` (ör. `Return`, `Escape`, `ctrl+w`, `shift+alt+x`)
 //! - `click x y [button]` (button: `left`|`right`|`middle` veya evdev kodu)
 //! - `drag x1 y1 x2 y2` (sol tuşla)
+//! - `press x y` / `release` (sol tuşu basılı tutarak `move`)
 //! - `scroll x y dy`
 //! - `move x y`
 //! - `keydown evdev` / `keyup evdev`
@@ -554,6 +555,12 @@ impl Device {
         self.flush()
     }
 
+    fn button(&self, state: ButtonState) -> Result<(), String> {
+        self.vptr.button(self.now_ms(), BTN_LEFT, state);
+        self.vptr.frame();
+        self.flush()
+    }
+
     fn scroll(&self, x: u32, y: u32, dy: f64) -> Result<(), String> {
         self.vptr
             .motion_absolute(self.now_ms(), x, y, self.width, self.height);
@@ -619,6 +626,14 @@ impl Device {
                 let to = (next()?, next()?);
                 self.drag(from, to)
             }
+            "press" => {
+                let mut next = || parse_u32(parts.next(), "press koordinatı");
+                let (x, y) = (next()?, next()?);
+                self.move_to(x, y)?;
+                thread::sleep(Duration::from_millis(15));
+                self.button(ButtonState::Pressed)
+            }
+            "release" => self.button(ButtonState::Released),
             "scroll" => {
                 let x = parse_u32(parts.next(), "scroll x")?;
                 let y = parse_u32(parts.next(), "scroll y")?;

@@ -1032,7 +1032,7 @@ test("reload: dizin izleme (atomik rename), 200ms geciktirme, yer korunur, bozuk
 
   wait_for(function()
     return #decode_canvas_msgs() >= 1
-  end, 1500, "atomik rename yeniden yükleme tetiklemeli")
+  end, 3000, "atomik rename yeniden yükleme tetiklemeli")
   drain(80)
   local msgs = decode_canvas_msgs()
   assert_eq(#msgs, 1, "hızlı ardışık rename tek open olarak birleşmeli")

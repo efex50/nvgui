@@ -134,6 +134,63 @@ pub struct InputConfig {
     pub global_keys: Vec<String>,
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub struct Environment(pub Vec<(String, Option<String>)>);
+
+impl std::fmt::Debug for Environment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(k, _)| k))
+            .finish()
+    }
+}
+
+impl Environment {
+    pub fn apply(&self, cmd: &mut std::process::Command) {
+        for (key, value) in &self.0 {
+            if matches!(
+                key.as_str(),
+                "WAYLAND_DISPLAY" | "WAYLAND_SOCKET" | "NVGUI_CANVAS_SOCKET"
+            ) {
+                continue;
+            }
+            if let Some(v) = value {
+                cmd.env(key, v);
+            } else {
+                cmd.env_remove(key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_only_keys_and_isolation_cannot_be_overridden() {
+        let env = Environment(vec![
+            ("SIR".into(), Some("cok-gizli".into())),
+            ("WAYLAND_DISPLAY".into(), Some("baska".into())),
+            ("HOME".into(), None),
+        ]);
+        let event = LuaEvent::SpawnWayland {
+            buf: BufId(1),
+            argv: vec!["a".into()],
+            cwd: String::new(),
+            env: env.clone(),
+        };
+        let shown = format!("{event:?} {env:#?}");
+        assert!(shown.contains("SIR") && !shown.contains("cok-gizli") && !shown.contains("baska"));
+        let mut cmd = std::process::Command::new("true");
+        env.apply(&mut cmd);
+        let applied: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(applied.len(), 2);
+        assert!(applied.iter().all(|(k, _)| *k != "WAYLAND_DISPLAY"));
+        assert!(applied.iter().any(|(k, v)| *k == "HOME" && v.is_none()));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LuaEvent {
     WinBuf {
@@ -154,13 +211,39 @@ pub enum LuaEvent {
         buf: BufId,
         argv: Vec<String>,
         cwd: String,
+        env: Environment,
     },
     CreateCanvas {
         buf: BufId,
         argv: Vec<String>,
         cwd: String,
+        env: Environment,
+    },
+    Restart {
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+        env: Environment,
+    },
+    Log {
+        buf: BufId,
+        request: u64,
+    },
+    Stats {
+        request: u64,
+        active: bool,
+    },
+    /// Sürüklemeyi üreticiye yönlendir veya o anki fare konumunu iste.
+    CanvasPointer {
+        buf: BufId,
+        drag: bool,
+        sample: Option<String>,
     },
     /// Lua eklentisi -> canvas üreticisi; içerik eklentiye aittir.
+    CanvasDrag {
+        buf: BufId,
+        enabled: bool,
+    },
     CanvasMessage {
         buf: BufId,
         data: Vec<u8>,

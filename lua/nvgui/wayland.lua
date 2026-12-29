@@ -42,6 +42,7 @@ function WaylandSurface:start(argv)
     buf = self.buf,
     argv = copy_list(argv),
     cwd = self.cwd,
+    env = (lifecycle.get(self.buf) or {}).env,
   })
   require("nvgui.transfer").isolate(self.buf)
 end
@@ -85,6 +86,7 @@ local function install_keymaps(obj)
       require("nvgui.transfer").paste(buf, vim.v.register)
     end, "nvgui: uygulamaya yapıştır")
   end
+  lifecycle.map_restart(buf)
 end
 
 function M.set_keymaps_enabled(fn)
@@ -109,6 +111,7 @@ function M.spawn(opts)
     argv = argv,
     name = opts.name,
     cwd = opts.cwd,
+    env = opts.env, profile = opts.profile, extra = opts.extra,
   })
 
   local obj = setmetatable({

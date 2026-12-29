@@ -78,8 +78,9 @@ function M.attach(win, path, opts)
   end
 
   local original = prev and prev.original or api.nvim_win_get_buf(win)
-  local handle = p.mod.attach(win, vim.fn.fnamemodify(path, ":p"), p.opts)
+  local handle = p.mod.attach(win, vim.fn.fnamemodify(path, ":p"), p.opts or { on_buf = opts.on_buf })
   if not handle then
+    if prev then release(win, prev, buf) end
     return nil
   end
   local entry = {

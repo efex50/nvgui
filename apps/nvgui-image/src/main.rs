@@ -397,6 +397,8 @@ fn run_live(args: &Args) -> Result<(), String> {
     let mut last_content_size: Option<Size> = None;
     let mut dirty = true;
 
+    let mut source = Vec::new();
+    let mut source_id = None;
     let mut accepted_lua_id: Option<u64> = None;
     if let Some(initial) = args.file.as_deref() {
         let path = absolutize(initial).unwrap_or_else(|_| initial.to_path_buf());
@@ -408,6 +410,9 @@ fn run_live(args: &Args) -> Result<(), String> {
         // Sonucu almadan ÖNCE okunur: iş ikisinin arasında biterse kısa bekleyip yeniden bakarız.
         let decoding = worker.has_pending();
         if let Some(outcome) = worker.try_recv_latest() {
+            if accepted_lua_id.is_some_and(|id| id != outcome.client_id) {
+                continue;
+            }
             match outcome.result {
                 Ok(loaded) => {
                     let loaded_msg = OutboundMsg::Loaded {
@@ -419,7 +424,11 @@ fn run_live(args: &Args) -> Result<(), String> {
                         frames: loaded.frames,
                         ms: loaded.ms,
                     };
-                    let metrics = view.set_image(loaded.width, loaded.height);
+                    let metrics = if outcome.live {
+                        view.update_image(loaded.width, loaded.height)
+                    } else {
+                        view.set_image(loaded.width, loaded.height)
+                    };
                     active = Some(ActiveMedia::from_loaded(loaded, Instant::now()));
                     if last_content_size != Some(metrics.content_size) {
                         let _ = client.content_size(metrics.content_size);
@@ -430,11 +439,13 @@ fn run_live(args: &Args) -> Result<(), String> {
                     dirty = true;
                 }
                 Err(message) => {
-                    active = None;
-                    let metrics = view.clear_image();
-                    if last_content_size != Some(metrics.content_size) {
-                        let _ = client.content_size(metrics.content_size);
-                        last_content_size = Some(metrics.content_size);
+                    if !outcome.live {
+                        active = None;
+                        let metrics = view.clear_image();
+                        if last_content_size != Some(metrics.content_size) {
+                            let _ = client.content_size(metrics.content_size);
+                            last_content_size = Some(metrics.content_size);
+                        }
                     }
                     let _ = send_msg(
                         &mut client,
@@ -576,6 +587,48 @@ fn run_live(args: &Args) -> Result<(), String> {
                 }
             }
             Event::Message(raw) => match decode_inbound(&raw) {
+                Ok(InboundMsg::Prefetch { id, paths }) => {
+                    if accepted_lua_id == Some(id) {
+                        worker.prefetch(paths.map(PathBuf::from));
+                    }
+                }
+                Ok(InboundMsg::Source {
+                    id,
+                    path,
+                    text,
+                    offset,
+                    last,
+                }) => {
+                    if offset == 0 && accepted_lua_id.is_none_or(|prev| id > prev) {
+                        source.clear();
+                        source_id = Some(id);
+                        accepted_lua_id = Some(id);
+                    }
+                    if accepted_lua_id != Some(id) || source_id != Some(id) {
+                        continue;
+                    }
+                    if offset != source.len() as u64
+                        || offset.saturating_add(text.len() as u64) > nvgui_image::MAX_FILE_BYTES
+                    {
+                        source_id = None;
+                        source = Vec::new();
+                        send_msg(
+                            &mut client,
+                            &OutboundMsg::Error {
+                                id,
+                                path,
+                                message: "SVG parça sırası veya boyutu geçersiz".into(),
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    source.extend_from_slice(text.as_bytes());
+                    if last {
+                        source_id = None;
+                        worker.submit_source(id, path.into(), Some(std::mem::take(&mut source)));
+                    }
+                }
                 Ok(InboundMsg::Open { path, id }) => {
                     if accepted_lua_id.is_some_and(|prev| id <= prev) {
                         continue;

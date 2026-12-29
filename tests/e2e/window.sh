@@ -36,10 +36,33 @@ nvim_lua "$SOCK" "require('nvgui.gui').font_zoom(0)"
 until_lua 3 "return vim.o.columns == $C0"
 nvim_cmd "$SOCK" "set guifont=monospace:h28"
 until_lua 3 "return vim.o.columns < $C0 * 0.7"
+# Yeni hücre boyutunda fare doğru satır ve sütuna gider.
+nvim_lua "$SOCK" "vim.o.mouse = 'a'; vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.fn['repeat']({ ('x'):rep(30) }, 12))"
+sleep 0.3
+nvim_lua "$SOCK" "vim.g.kare = vim.json.encode({ vim.o.columns, vim.o.lines })"
+WIN="$(swaymsg -t get_tree | python3 -c "
+import json,sys
+def walk(n):
+    if n.get('app_id') == 'nvgui':
+        r, w = n['rect'], n['window_rect']; print(r['x'] + w['x'], r['y'] + w['y'], w['width'], w['height'])
+    for c in n.get('nodes', []): walk(c)
+walk(json.load(sys.stdin))")"
+read -r WX WY WW WH <<< "$WIN"
+COLS="$(cols)"; ROWS="$(nvim_lua "$SOCK" "return vim.o.lines")"
+# Hücre boyutu ızgaradan: 11. sütun, 6. satırın ortası.
+read -r CX CY <<< "$(python3 -c "cw=$WW//$COLS; ch=$WH//$ROWS; print(int($WX+10.5*cw), int($WY+5.5*ch))")"
+vkbd click "$CX" "$CY" left
+until_lua 3 "local p = vim.api.nvim_win_get_cursor(0); return p[1] == 6 and p[2] == 10"
 nvim_cmd "$SOCK" "set guifont=YokBoyleBirFont:h9"
 until_lua 3 "return vim.o.guifont == 'monospace:h28' and vim.fn.execute('messages'):find('font bulunamadı', 1, true) ~= nil"
 nvim_cmd "$SOCK" "set guifont=monospace:h14"
 until_lua 3 "return vim.o.columns == $C0"
+
+vkbd key ctrl+minus; vkbd key ctrl+minus
+until_lua 3 "return vim.o.columns > $C0"
+vkbd key ctrl+0
+until_lua 3 "return vim.o.columns == $C0"
+nvim_lua "$SOCK" "vim.api.nvim_buf_set_lines(0, 0, -1, false, {}); vim.bo.modified = false"
 
 # 3) Gömülü yüzey büyütülünce tüm pencereyi kaplar, sonra yerleşim aynen döner.
 nvim_cmd "$SOCK" "Nvgui triangle"

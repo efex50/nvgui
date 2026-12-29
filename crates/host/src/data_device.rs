@@ -5,11 +5,12 @@ use calloop::{
 };
 use calloop_wayland_source::WaylandSource;
 use nvgui_core::{
-    clipboard::{Data, Pipe, URI, supported},
+    clipboard::{Data, LIMIT, Pipe, URI, supported},
     geometry::Point,
 };
 use std::{
     collections::HashMap,
+    io::{Read, Write},
     os::fd::{AsFd, OwnedFd},
     sync::Arc,
     thread,
@@ -33,15 +34,22 @@ use winit::{
     window::Window,
 };
 
+enum Command {
+    Data(Data),
+    /// Bırakılan içerik okundu; kaynağa bitti denebilir.
+    Read,
+    Stop,
+}
+
 pub struct Device {
-    tx: channel::Sender<Option<Data>>,
+    tx: channel::Sender<Command>,
     thread: Option<thread::JoinHandle<()>>,
     _window: Arc<Window>,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
-        let _ = self.tx.send(None);
+        let _ = self.tx.send(Command::Stop);
         if self.thread.take().is_some_and(|t| t.join().is_err()) {
             tracing::warn!("pano iş parçacığı beklenmedik şekilde kapandı")
         }
@@ -62,6 +70,7 @@ impl Device {
         let backend = unsafe { Backend::from_foreign_display(d.display.as_ptr().cast()) };
         let conn = Connection::from_backend(backend);
         let (tx, rx) = channel::channel();
+        let commands = tx.clone();
         let thread = thread::Builder::new()
             .name("nvgui-pano".into())
             .spawn(move || {
@@ -71,6 +80,7 @@ impl Device {
                 let mut state = State {
                     share,
                     emit: Some(Box::new(emit)),
+                    commands: Some(commands),
                     ..Default::default()
                 };
                 let Ok(mut el) = EventLoop::<State>::try_new() else {
@@ -82,7 +92,8 @@ impl Device {
                     || el
                         .handle()
                         .insert_source(rx, move |msg, _, s| match msg {
-                            Event::Msg(Some(data)) => s.command(data, &qh),
+                            Event::Msg(Command::Data(data)) => s.command(data, &qh),
+                            Event::Msg(Command::Read) => s.finish_drop(),
                             _ => s.stop = true,
                         })
                         .is_err()
@@ -123,7 +134,7 @@ impl Device {
         })
     }
     pub fn send(&self, data: Data) {
-        if self.tx.send(Some(data)).is_err() {
+        if self.tx.send(Command::Data(data)).is_err() {
             tracing::debug!("pano kuyruğu kapalı")
         }
     }
@@ -134,6 +145,9 @@ struct State {
     stop: bool,
     share: bool,
     emit: Option<Box<dyn Fn(Data) + Send>>,
+    commands: Option<channel::Sender<Command>>,
+    /// Bırakılan ama henüz okunmakta olan teklif.
+    dropped: Option<WlDataOffer>,
     manager: Option<WlDataDeviceManager>,
     seat: Option<WlSeat>,
     device: Option<WlDataDevice>,
@@ -207,6 +221,50 @@ impl State {
                 };
                 offer.set_actions(action, action);
             }
+        }
+    }
+    /// Kaynak `finish` alınca göndermeyi bırakabilir (GTK boş boru kapatır); bu yüzden
+    /// içerik önce bu uçta okunur, sonra bitti denir.
+    fn receive_drop(&mut self, offer: WlDataOffer) {
+        self.finish_drop();
+        let pipes = std::io::pipe().and_then(|from| Ok((from, std::io::pipe()?)));
+        let ((mut source, source_write), (sink_read, mut sink)) = match pipes {
+            Ok(pipes) => pipes,
+            Err(e) => {
+                tracing::warn!(%e, "bırakma borusu açılamadı");
+                offer.destroy();
+                return self.emit(Data::Leave);
+            }
+        };
+        let Some(commands) = self.commands.clone() else {
+            return offer.destroy();
+        };
+        offer.receive(URI.to_owned(), source_write.as_fd());
+        self.dropped = Some(offer);
+        self.emit(Data::Drop(OwnedFd::from(sink_read).into()));
+        let spawned = thread::Builder::new()
+            .name("nvgui-birakma".into())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let read = (&mut source).take(LIMIT as u64 + 1).read_to_end(&mut bytes);
+                if commands.send(Command::Read).is_err() {
+                    return;
+                }
+                // Yarım ya da aşırı büyük liste hiç verilmez.
+                if read.is_ok() && bytes.len() <= LIMIT && sink.write_all(&bytes).is_err() {
+                    tracing::debug!("bırakılan liste okunmadı");
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(%e, "bırakma okunamadı");
+        }
+    }
+    fn finish_drop(&mut self) {
+        if let Some(offer) = self.dropped.take() {
+            if offer.version() >= 3 {
+                offer.finish();
+            }
+            offer.destroy();
         }
     }
     fn motion(&mut self, x: f64, y: f64) {
@@ -411,23 +469,11 @@ impl Dispatch<WlDataDevice, ()> for State {
             Drop => {
                 if let Some((o, _)) = s.drag.take() {
                     if s.accepted {
-                        match std::io::pipe() {
-                            Ok((read, write)) => {
-                                o.receive(URI.to_owned(), write.as_fd());
-                                s.emit(Data::Drop(OwnedFd::from(read).into()));
-                                if o.version() >= 3 {
-                                    o.finish()
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(%e,"bırakma borusu açılamadı");
-                                s.emit(Data::Leave)
-                            }
-                        }
+                        s.receive_drop(o);
                     } else {
-                        s.emit(Data::Leave)
+                        s.emit(Data::Leave);
+                        o.destroy();
                     }
-                    o.destroy();
                 }
             }
             _ => {}

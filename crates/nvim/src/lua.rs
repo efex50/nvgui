@@ -2,7 +2,7 @@
 
 use nvgui_core::{
     id::{BufId, WinId},
-    ui::{InputConfig, LuaEvent},
+    ui::{Environment, InputConfig, LuaEvent},
 };
 use rmpv::Value;
 
@@ -28,11 +28,36 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
             buf: BufId(get_i64(payload, "buf")?),
             argv: get_argv(payload, "argv")?,
             cwd: get_string(payload, "cwd")?,
+            env: parse_env(payload)?,
         },
         "create_canvas" => LuaEvent::CreateCanvas {
             buf: BufId(get_i64(payload, "buf")?),
             argv: get_argv(payload, "argv")?,
             cwd: get_string(payload, "cwd")?,
+            env: parse_env(payload)?,
+        },
+        "restart" => LuaEvent::Restart {
+            buf: BufId(get_i64(payload, "buf")?),
+            argv: get_argv(payload, "argv")?,
+            cwd: get_string(payload, "cwd")?,
+            env: parse_env(payload)?,
+        },
+        "log" => LuaEvent::Log {
+            buf: BufId(get_i64(payload, "buf")?),
+            request: get_u64(payload, "request")?,
+        },
+        "stats" => LuaEvent::Stats {
+            request: get_u64(payload, "request")?,
+            active: map_get(payload, "active")?.as_bool()?,
+        },
+        "canvas_pointer" => LuaEvent::CanvasPointer {
+            buf: BufId(get_i64(payload, "buf")?),
+            drag: map_get(payload, "drag")?.as_bool()?,
+            sample: get_string(payload, "sample").filter(|v| v.len() <= 32),
+        },
+        "canvas_drag" => LuaEvent::CanvasDrag {
+            buf: BufId(get_i64(payload, "buf")?),
+            enabled: map_get(payload, "enabled")?.as_bool()?,
         },
         "canvas_message" => LuaEvent::CanvasMessage {
             buf: BufId(get_i64(payload, "buf")?),
@@ -80,6 +105,33 @@ pub fn parse_input_config(map: &[(Value, Value)]) -> Option<InputConfig> {
             .unwrap_or(false),
         global_keys: get_argv(map, "global_keys").unwrap_or_default(),
     })
+}
+
+pub fn parse_env(map: &[(Value, Value)]) -> Option<Environment> {
+    let mut env = Environment::default();
+    let Some(value) = map_get(map, "env") else {
+        return Some(env);
+    };
+    if value.as_array().is_some_and(Vec::is_empty) {
+        return Some(env);
+    }
+    for (k, v) in value.as_map()? {
+        let key = k.as_str()?;
+        if key.is_empty()
+            || !key
+                .bytes()
+                .enumerate()
+                .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
+        {
+            return None;
+        }
+        let value = match v {
+            Value::Boolean(false) => None,
+            _ => Some(v.as_str().filter(|s| !s.contains('\0'))?.to_owned()),
+        };
+        env.0.push((key.to_owned(), value));
+    }
+    Some(env)
 }
 
 fn map_get<'a>(map: &'a [(Value, Value)], key: &str) -> Option<&'a Value> {
@@ -177,6 +229,25 @@ fn as_f32(v: &Value) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn env_rejects_bad_keys_and_values_and_maps_false_to_removal() {
+        let parse = |k: &str, v: Value| {
+            let env = Value::Map(vec![(k.into(), v)]);
+            parse_env(&[("env".into(), env)])
+        };
+        assert_eq!(
+            parse("A_1", false.into()).map(|e| e.0),
+            Some(vec![("A_1".into(), None)])
+        );
+        assert!(parse("1A", "x".into()).is_none());
+        assert!(parse("A=B", "x".into()).is_none());
+        assert!(parse("", "x".into()).is_none());
+        assert!(parse("A", "x\0y".into()).is_none());
+        assert!(parse("A", true.into()).is_none());
+        assert!(parse("A", 1.into()).is_none());
+        assert_eq!(parse_env(&[]).map(|e| e.0), Some(vec![]));
+    }
+
     use super::*;
 
     fn map(pairs: Vec<(&str, Value)>) -> Value {
@@ -186,6 +257,29 @@ mod tests {
                 .map(|(k, v)| (Value::from(k), v))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn parses_canvas_pointer_with_optional_sample() {
+        let parse = |fields| parse_lua_notification(&[Value::from("canvas_pointer"), map(fields)]);
+        let ev = parse(vec![("buf", 3.into()), ("drag", true.into())]);
+        assert!(matches!(
+            ev,
+            Some(LuaEvent::CanvasPointer {
+                drag: true,
+                sample: None,
+                ..
+            })
+        ));
+        let ev = parse(vec![
+            ("buf", 3.into()),
+            ("drag", false.into()),
+            ("sample", "erase".into()),
+        ]);
+        assert!(
+            matches!(ev, Some(LuaEvent::CanvasPointer { sample: Some(s), .. }) if s == "erase")
+        );
+        assert!(parse(vec![("buf", 3.into())]).is_none());
     }
 
     #[test]
@@ -258,6 +352,7 @@ mod tests {
             Some(LuaEvent::SpawnWayland {
                 buf: BufId(7),
                 argv: vec!["mpv".into(), "a.mp4".into()],
+                env: Environment::default(),
                 cwd: "/tmp".into(),
             })
         );
@@ -273,6 +368,7 @@ mod tests {
             Some(LuaEvent::CreateCanvas {
                 buf: BufId(8),
                 argv: vec![],
+                env: Environment::default(),
                 cwd: ".".into(),
             })
         );
@@ -300,6 +396,19 @@ mod tests {
             Some(LuaEvent::CanvasMessage {
                 buf: BufId(8),
                 data: vec![0, 1, 255],
+            })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("canvas_drag"),
+                map(vec![
+                    ("buf", Value::from(8i64)),
+                    ("enabled", Value::from(true)),
+                ]),
+            ]),
+            Some(LuaEvent::CanvasDrag {
+                buf: BufId(8),
+                enabled: true,
             })
         );
         assert_eq!(

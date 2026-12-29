@@ -41,6 +41,7 @@ local config = {
   keymaps = true,
   handlers = normalize_handlers(nil),
   image = {
+    wrap = true,
     auto_open = true,
     telescope = true,
   },
@@ -52,6 +53,7 @@ local config = {
     reload = true,
   },
   preview = media.setup({}),
+  music = { mpris = false },
   clipboard = { remote = false },
   wayland = { paste_keys = {} },
   float = { width = 0.35, height = 0.35, corner = "bottom_right" },
@@ -160,6 +162,7 @@ function M.setup(opts)
       gui.install_keys()
     end
   end
+  if opts.profiles ~= nil then require("nvgui.profiles").setup(opts.profiles) end
   if opts.handlers ~= nil then
     config.handlers = normalize_handlers(opts.handlers)
   end
@@ -173,6 +176,7 @@ function M.setup(opts)
     if opts.image.telescope ~= nil then
       config.image.telescope = opts.image.telescope == true
     end
+    if opts.image.wrap ~= nil then config.image.wrap = opts.image.wrap == true end
     image.setup(config.image)
   end
   if opts.pdf ~= nil then
@@ -204,6 +208,18 @@ function M.setup(opts)
       error("nvgui: preview ayarları tablo olmalı", 2)
     end
     config.preview = media.setup(opts.preview)
+    for _, name in ipairs({ "snacks", "fzf_lua", "oil" }) do
+      if opts.preview[name] ~= nil then
+        config.preview[name] = opts.preview[name] == true
+        require("nvgui.integrations." .. name).setup(config.preview[name])
+      end
+    end
+  end
+  if opts.music ~= nil then
+    if type(opts.music) ~= "table" then
+      error("nvgui: music ayarları tablo olmalı", 2)
+    end
+    config.music.mpris = opts.music.mpris == true
   end
   if opts.mpv ~= nil then
     if type(opts.mpv) ~= "table" then
@@ -356,6 +372,10 @@ end
 
 function M.list()
   return lifecycle.list()
+end
+
+function M.restart(buf)
+  return lifecycle.restart(buf)
 end
 
 function M.close(buf)
