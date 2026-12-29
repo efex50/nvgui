@@ -118,6 +118,7 @@ pub(crate) fn resolve_program(program: &str) -> PathBuf {
 
 enum CloseState {
     Running,
+    Grace { term_at: Instant },
     TermSent { kill_at: Instant },
     KillSent,
 }
@@ -206,12 +207,22 @@ impl CanvasProcess {
         if self.exited_code.is_some() {
             return;
         }
-        if matches!(self.close_state, CloseState::Running) {
+        if matches!(
+            self.close_state,
+            CloseState::Running | CloseState::Grace { .. }
+        ) {
             // Lider toplanmadan önce gönder ki PGID yeniden kullanılamasın.
             send_group_signal(self.pid, Signal::TERM);
             self.close_state = CloseState::TermSent {
                 kill_at: now + CLOSE_KILL_DELAY,
             };
+        }
+    }
+
+    /// Protokol hatasında üretici nedeni yazıp kendiliğinden çıkabilsin; SIGTERM `term_at`'te gider.
+    pub(crate) fn stop_at(&mut self, term_at: Instant) {
+        if matches!(self.close_state, CloseState::Running) {
+            self.close_state = CloseState::Grace { term_at };
         }
     }
 
@@ -223,6 +234,12 @@ impl CanvasProcess {
         match self.close_state {
             CloseState::Running => {
                 self.begin_graceful_stop(now);
+                false
+            }
+            CloseState::Grace { term_at } => {
+                if now >= term_at {
+                    self.begin_graceful_stop(now);
+                }
                 false
             }
             CloseState::TermSent { kill_at } => {
@@ -251,6 +268,7 @@ impl CanvasProcess {
         let poll = Instant::now() + Duration::from_millis(50);
         match self.close_state {
             CloseState::Running => None,
+            CloseState::Grace { term_at } => Some(term_at),
             CloseState::TermSent { kill_at } => Some(kill_at.min(poll)),
             CloseState::KillSent => Some(poll),
         }
