@@ -6,6 +6,7 @@ import asyncio
 import fcntl
 import os
 import random
+import select
 import socket
 import struct
 import sys
@@ -26,7 +27,9 @@ from nvgui_canvas import (  # noqa: E402
     ProtocolError,
     ProtocolVersionError,
 )
+from nvgui_canvas import _events as E  # noqa: E402
 from nvgui_canvas._msgpack import DecodeError, F32, pack, unpack  # noqa: E402
+from nvgui_canvas._wire import FrameReader  # noqa: E402
 
 F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 F_SEAL_SHRINK = 0x2
@@ -380,6 +383,278 @@ class CanvasTests(unittest.TestCase):
             Canvas("/nonexistent/socket")
         self.assertNoLeak()
 
+    def test_send_close_poll_race(self):
+        # send_message/reply ile eşzamanlı close(): TypeError/EBADF oluşmamalı.
+        for i in range(20):
+            shutdown_early = i % 2 == 1
+            ready = threading.Event()
+            stop = threading.Event()
+            started = threading.Event()
+            errors = []
+
+            def script(s, ready=ready, stop=stop, shutdown_early=shutdown_early):
+                s.hello_state()
+                if shutdown_early:
+                    ready.wait(5)
+                    try:
+                        s.conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    stop.wait(5)
+                    return
+                while not stop.is_set():
+                    try:
+                        s.recv()
+                    except (EOFError, OSError):
+                        return
+
+            server = FakeServer(script)
+            try:
+                canvas = Canvas(server.path)
+            finally:
+                ready.set()
+            canvas._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 0, 100_000))
+            req = E.Message(b"", 1)
+
+            def sender(canvas=canvas, started=started, errors=errors, req=req):
+                started.set()
+                for j in range(200):
+                    try:
+                        if j % 2 == 0:
+                            canvas.send_message(b"x" * 64)
+                        else:
+                            canvas.reply(req, b"y")
+                    except CanvasClosed:
+                        return
+                    except BaseException as err:
+                        errors.append(err)
+                        return
+
+            worker = threading.Thread(target=sender)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(1))
+                if i % 3:
+                    time.sleep(0.0005 * (i % 5))
+                canvas.close()
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+            finally:
+                stop.set()
+                canvas.close()
+                worker.join(2)
+                server.finish()
+
+        # poll() son olayı boşaltırken _mark_closed() uyandırma baytı yutulmamalı.
+        for _ in range(30):
+            done = threading.Event()
+            server = FakeServer(lambda s, done=done: (s.hello_state(), done.wait(5)))
+            canvas = Canvas(server.path)
+            try:
+                while canvas.poll(0) is not None:
+                    pass
+                poller = select.poll()
+                poller.register(canvas.fileno(), select.POLLIN)
+                canvas._queue(E.Message(b"m"))
+                worker = threading.Thread(target=canvas._mark_closed)
+                worker.start()
+                first = canvas.poll(0)
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertIsNotNone(first)
+                if not isinstance(first, E.Close):
+                    self.assertTrue(poller.poll(200))
+                    self.assertIsInstance(canvas.poll(0), E.Close)
+            finally:
+                done.set()
+                canvas.close()
+                server.finish()
+        self.assertNoLeak()
+
+    def test_send_error_wakes_poll(self):
+        done = threading.Event()
+        server = FakeServer(lambda s: (s.hello_state(), done.wait(5)))
+        canvas = Canvas(server.path)
+        canvas._sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 0, 100_000))
+        errors = []
+
+        def sender():
+            time.sleep(0.05)
+            chunk = b"x" * (1024 * 1024)
+            for _ in range(64):
+                try:
+                    canvas.send_message(chunk)
+                except CanvasClosed as err:
+                    errors.append(err)
+                    return
+                except BaseException as err:
+                    errors.append(err)
+                    return
+
+        worker = threading.Thread(target=sender)
+        worker.start()
+        try:
+            start = time.monotonic()
+            events = list(canvas.events())
+            elapsed = time.monotonic() - start
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual([e.type for e in events], ["configure", "visible", "close"])
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], CanvasClosed)
+        finally:
+            done.set()
+            canvas.close()
+            worker.join(2)
+            server.finish()
+        self.assertNoLeak()
+
+    def test_read_frame_fd_leak_on_error_and_eof(self):
+        for case in ("gecersiz_uzunluk", "eof", "fazla_fd"):
+            with self.subTest(case=case):
+                go = threading.Event()
+                sent = threading.Event()
+                checked = threading.Event()
+
+                def script(s, case=case, go=go, sent=sent, checked=checked):
+                    s.hello_state()
+                    go.wait(5)
+                    fds = []
+                    try:
+                        if case == "fazla_fd":
+                            for _ in range(5):
+                                fds.extend(os.pipe())
+                            socket.send_fds(s.conn, [struct.pack("<I", 4)], fds)
+                        else:
+                            fds.extend(os.pipe())
+                            length = 2**31 if case == "gecersiz_uzunluk" else 10
+                            socket.send_fds(s.conn, [struct.pack("<I", length)], fds)
+                    finally:
+                        for fd in fds:
+                            os.close(fd)
+                    if case == "eof":
+                        s.conn.shutdown(socket.SHUT_WR)
+                    sent.set()
+                    checked.wait(5)
+
+                server = FakeServer(script)
+                canvas = Canvas(server.path)
+                try:
+                    before_bad = open_fds()
+                    go.set()
+                    if case == "eof":
+                        events = list(canvas.events())
+                        self.assertEqual(events[-1].type, "close")
+                    else:
+                        with self.assertRaises(ProtocolError):
+                            for _ in canvas.events():
+                                pass
+                    self.assertTrue(sent.wait(5))
+                    # canvas.close() çağrılmadan önce de gelen FD'ler kapanmış olmalı.
+                    self.assertEqual(open_fds(), before_bad)
+                finally:
+                    checked.set()
+                    canvas.close()
+                    server.finish()
+                self.assertNoLeak()
+
+        # Doğrudan FrameReader kullanımında da FD sızmamalı.
+        for case in ("gecersiz_uzunluk", "eof", "fazla_fd"):
+            with self.subTest(direct=case):
+                a, b = socket.socketpair()
+                reader = FrameReader()
+                try:
+                    before = open_fds()
+                    fds = []
+                    try:
+                        if case == "fazla_fd":
+                            for _ in range(5):
+                                fds.extend(os.pipe())
+                            socket.send_fds(b, [struct.pack("<I", 4)], fds)
+                        else:
+                            fds.extend(os.pipe())
+                            length = 2**31 if case == "gecersiz_uzunluk" else 10
+                            socket.send_fds(b, [struct.pack("<I", length)], fds)
+                    finally:
+                        for fd in fds:
+                            os.close(fd)
+                    if case == "eof":
+                        b.shutdown(socket.SHUT_WR)
+                        with self.assertRaises(EOFError):
+                            reader.read(a)
+                    else:
+                        with self.assertRaises(ProtocolError):
+                            reader.read(a)
+                    self.assertEqual(reader.fds, [])
+                    self.assertEqual(open_fds(), before)
+                finally:
+                    reader.close()
+                    a.close()
+                    b.close()
+        self.assertNoLeak()
+
+    def test_aevents_close_wakes_and_preserves_reused_fd(self):
+        done = threading.Event()
+        server = FakeServer(lambda s: (s.hello_state(), done.wait(5)))
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            canvas = Canvas(server.path)
+            pairs = []
+            target = None
+            try:
+                seen_visible = asyncio.Event()
+                seen = []
+
+                async def consume():
+                    async for ev in canvas.aevents():
+                        seen.append(ev.type)
+                        if ev.type == "visible":
+                            seen_visible.set()
+
+                consumer = asyncio.create_task(consume())
+                await asyncio.wait_for(seen_visible.wait(), 1.0)
+                await asyncio.sleep(0.02)
+                old_fd = canvas.fileno()
+                canvas.close()
+
+                peer = None
+                for _ in range(4):
+                    pair = socket.socketpair()
+                    pairs.append(pair)
+                    if pair[0].fileno() == old_fd:
+                        target, peer = pair
+                        break
+                    if pair[1].fileno() == old_fd:
+                        target, peer = pair[1], pair[0]
+                        break
+                self.assertIsNotNone(target)
+
+                readable = asyncio.Event()
+                loop.add_reader(target.fileno(), readable.set)
+                try:
+                    await asyncio.wait_for(consumer, 1.0)
+                    peer.sendall(b"ok")
+                    await asyncio.wait_for(readable.wait(), 1.0)
+                finally:
+                    loop.remove_reader(target.fileno())
+                self.assertIn("visible", seen)
+            finally:
+                canvas.close()
+                for a, b in pairs:
+                    a.close()
+                    b.close()
+                done.set()
+
+        try:
+            asyncio.run(asyncio.wait_for(run(), 5.0))
+        finally:
+            done.set()
+            server.finish()
+        self.assertNoLeak()
+
 
 class Drawing(unittest.TestCase):
     def setUp(self):
@@ -420,6 +695,31 @@ class Drawing(unittest.TestCase):
         p = Painter(self.buf, 32, 16, format="bgra8")
         p.clear((10, 20, 30))
         self.assertEqual(self.px(0, 0), (30, 20, 10, 255))
+
+
+class ExampleTests(unittest.TestCase):
+    def test_demo_clear_while_drawing(self):
+        import importlib.util
+
+        path = Path(__file__).resolve().parents[2] / "examples" / "python-canvas" / "main.py"
+        spec = importlib.util.spec_from_file_location("nvgui_python_canvas_demo", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class DummyCanvas:
+            def send_message(self, data):
+                pass
+
+        demo = mod.Demo()
+        canvas = DummyCanvas()
+        demo.handle(canvas, E.Pointer("press", 10.0, 20.0, "left", False, False, False, False))
+        self.assertTrue(demo.drawing)
+        self.assertEqual(len(demo.strokes), 1)
+        demo.handle(canvas, E.Key("c", "c", True, False, False, False, False, False, 46))
+        self.assertFalse(demo.drawing)
+        self.assertEqual(demo.strokes, [])
+        self.assertFalse(demo.handle(canvas, E.Pointer("motion", 15.0, 25.0, None, False, False, False, False)))
+        self.assertEqual(demo.strokes, [])
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ use std::fs;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use nvgui_core::frame::{
@@ -1547,4 +1547,387 @@ fn random_ui_ops_render_without_panic() {
             "adım {step}: takıldı"
         );
     }
+}
+
+fn connect_v2_canvas(
+    socket_path: &Path,
+) -> (std::os::unix::net::UnixStream, nvgui_ipc::wire::FrameReader) {
+    use nvgui_ipc::canvas::{ToProducer, ToServer};
+    use nvgui_ipc::wire::{
+        FrameReader, decode_to_producer, encode_to_server, expect_no_fds, send_frame,
+    };
+
+    let stream = std::os::unix::net::UnixStream::connect(socket_path)
+        .expect("canvas soketine bağlanılamadı");
+    let hello = encode_to_server(&ToServer::Hello {
+        version: nvgui_ipc::CANVAS_INPUT_VERSION,
+    })
+    .expect("hello kodlanamadı");
+    send_frame(&stream, &hello, &[]).expect("hello gönderilemedi");
+    let mut reader = FrameReader::new();
+    let raw = reader
+        .recv_with_timeout(&stream, Some(TIMEOUT))
+        .expect("welcome okunamadı")
+        .expect("welcome zaman aşımı");
+    let payload = expect_no_fds(raw).expect("welcome FD taşımamalı");
+    assert!(matches!(
+        decode_to_producer(&payload).expect("welcome çözülemedi"),
+        ToProducer::Welcome { .. }
+    ));
+    (stream, reader)
+}
+
+fn recv_producer_msg(
+    stream: &std::os::unix::net::UnixStream,
+    reader: &mut nvgui_ipc::wire::FrameReader,
+    timeout: Duration,
+) -> Option<nvgui_ipc::canvas::ToProducer> {
+    let raw = reader.recv_with_timeout(stream, Some(timeout)).ok()??;
+    let payload = nvgui_ipc::wire::expect_no_fds(raw).ok()?;
+    nvgui_ipc::wire::decode_to_producer(&payload).ok()
+}
+
+#[test]
+fn canvas_pump_stops_on_repeated_frame_and_event_cap() {
+    let tmp = TempDirGuard::new("rs3-pump-limit");
+    let waker_hits = Arc::new(AtomicUsize::new(0));
+    let waker_flag = Arc::clone(&waker_hits);
+    let mut cfg = SessionConfig::new(
+        Endpoint::Embed {
+            program: "nvim".to_owned(),
+            args: ["--embed", "--clean", "-n"].map(str::to_owned).to_vec(),
+        },
+        OUTPUT,
+        Arc::new(move || {
+            waker_flag.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    cfg.runtime_dir = Some(tmp.path().join("run"));
+    cfg.lua_dir = Some(workspace_root());
+    cfg.font_size = 14.0;
+    let mut session = Session::new_headless(cfg, wgpu::TextureFormat::Rgba8Unorm)
+        .expect("headless session başlatılamadı");
+    wait_ready_ui(&mut session);
+
+    session.exec_lua_for_test(r#"require("nvgui").canvas({ argv = { "sleep", "30" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("canvas");
+    let buf = only_buf(&session);
+
+    // Tek kare waker çağırmadan işlenir.
+    waker_hits.store(0, Ordering::SeqCst);
+    let mut single = Some(CanvasEvent::Frame(test_cpu_frame(sref, 1, true)));
+    let mut served = 0usize;
+    let redraw = session.pump_canvas_for_test(|| {
+        let ev = single.take()?;
+        served += 1;
+        Some(ev)
+    });
+    assert!(redraw);
+    assert_eq!(served, 1);
+    assert_eq!(waker_hits.load(Ordering::SeqCst), 0);
+
+    // Aynı yüzeyden sürekli kare gelince 2. karede durur, redraw_needed=true ve waker çağrılır.
+    waker_hits.store(0, Ordering::SeqCst);
+    let mut seq = 10u64;
+    let mut served = 0usize;
+    let redraw = session.pump_canvas_for_test(|| {
+        seq += 1;
+        served += 1;
+        Some(CanvasEvent::Frame(test_cpu_frame(sref, seq, true)))
+    });
+    assert!(redraw);
+    assert_eq!(served, 2);
+    assert_eq!(waker_hits.load(Ordering::SeqCst), 1);
+
+    // Kare dışı olay yağmurunda toplam üst sınırda (256) durur ve waker çağrılır.
+    waker_hits.store(0, Ordering::SeqCst);
+    let stale = SurfaceRef {
+        id: sref.id,
+        generation: sref.generation + 1,
+    };
+    let mut served = 0usize;
+    let redraw = session.pump_canvas_for_test(|| {
+        served += 1;
+        Some(CanvasEvent::Message(stale, Vec::new()))
+    });
+    assert!(redraw);
+    assert_eq!(served, 256);
+    assert_eq!(waker_hits.load(Ordering::SeqCst), 1);
+
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_none()
+            && !s.has_closing_producers_for_test()
+            && !s.has_pending_disconnects_for_test()
+    });
+}
+
+#[test]
+fn finish_canvas_surface_is_nonblocking_and_reports_delayed_exit_code() {
+    let (mut session, tmp) = new_test_session("rs4-exit-code");
+    wait_ready_ui(&mut session);
+
+    // (a) Failed: uyumadan döner ve süreci closing_producers'a taşır.
+    session.exec_lua_for_test(r#"require("nvgui").canvas({ argv = { "sleep", "30" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("ilk canvas");
+    let buf = only_buf(&session);
+    let started = Instant::now();
+    session.canvas_event_for_test(CanvasEvent::Failed(sref, "boom".to_owned()));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(20),
+        "Failed dalı blokladı: {elapsed:?}"
+    );
+    assert_eq!(
+        state_of(&session, sref),
+        Some(SurfaceState::Failed("boom".to_owned()))
+    );
+    assert!(session.has_closing_producers_for_test());
+    assert!(!session.has_pending_disconnects_for_test());
+    assert!(session.next_deadline().is_some());
+
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_none()
+            && !s.has_closing_producers_for_test()
+            && !s.has_pending_disconnects_for_test()
+    });
+
+    // (b) Disconnected: uyumadan döner; çıkış kodu 7 kısa süre sonra update olmadan Lua'ya ulaşır.
+    let go_file = tmp.path().join("go-exit");
+    let result_file = tmp.path().join("disconnected.txt");
+    session.exec_lua_for_test(&format!(
+        r#"
+        local out = {}
+        local orig = require("nvgui")._on_state
+        require("nvgui")._on_state = function(buf, state, info)
+          if state == "Disconnected" then
+            local f = io.open(out, "a")
+            if f then
+              f:write(string.format(
+                "buf=%s state=%s exited=%s code=%s update=%s\n",
+                tostring(buf),
+                tostring(state),
+                tostring(info and info.exited),
+                tostring(info and info.code),
+                tostring(info and info.update)
+              ))
+              f:close()
+            end
+          end
+          return orig(buf, state, info)
+        end
+        require("nvgui").canvas({{
+          argv = {{
+            "sh", "-c",
+            "while [ ! -e \"$1\" ]; do sleep 0.005; done; sleep 0.015; exit 7",
+            "_", {}
+          }}
+        }})
+        "#,
+        lua_quote(&result_file.to_string_lossy()),
+        lua_quote(&go_file.to_string_lossy()),
+    ));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("ikinci canvas");
+    let buf = only_buf(&session);
+
+    let started = Instant::now();
+    session.canvas_event_for_test(CanvasEvent::Disconnected(sref));
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(20),
+        "Disconnected dalı blokladı: {elapsed:?}"
+    );
+    assert_eq!(state_of(&session, sref), Some(SurfaceState::Disconnected));
+    assert!(session.has_pending_disconnects_for_test());
+    assert!(session.next_deadline().is_some());
+
+    fs::write(&go_file, b"").expect("go dosyası yazılamadı");
+    pump_until(&mut session, TIMEOUT, |_| {
+        fs::read_to_string(&result_file).is_ok_and(|s| s.contains('\n'))
+    });
+    let content = fs::read_to_string(&result_file).expect("sonuç okunamadı");
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 1, "beklenmeyen bildirimler: {content:?}");
+    assert_eq!(
+        lines[0],
+        format!(
+            "buf={} state=Disconnected exited=true code=7 update=nil",
+            buf.0
+        )
+    );
+    assert!(!session.has_pending_disconnects_for_test());
+    assert!(!session.has_closing_producers_for_test());
+
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_none());
+}
+
+#[test]
+fn v2_canvas_focused_before_connect_receives_focus_true() {
+    use nvgui_ipc::canvas::ToProducer;
+
+    let (mut session, _tmp) = new_test_session("rs6-focus");
+    wait_ready_ui(&mut session);
+    session.exec_lua_for_test(r#"require("nvgui").canvas({ argv = { "sleep", "30" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("canvas");
+    let buf = only_buf(&session);
+
+    // Üretici bağlanmadan önce passthrough odağını ver.
+    session.dispatch(SessionEvent::Nvim(NvimEvent::Lua(LuaEvent::Focus { buf })));
+    let sock_path = session
+        .runtime_dir()
+        .join(format!("c{}-{}.sock", sref.id.0, sref.generation));
+    let (stream, mut reader) = connect_v2_canvas(&sock_path);
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut got_focus = false;
+    while Instant::now() < deadline {
+        session.pump();
+        if matches!(
+            recv_producer_msg(&stream, &mut reader, Duration::from_millis(20)),
+            Some(ToProducer::Focus(true))
+        ) {
+            got_focus = true;
+            break;
+        }
+    }
+    assert!(got_focus, "bağlantı sonrası Focus(true) gönderilmedi");
+
+    drop(stream);
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_none()
+            && !s.has_closing_producers_for_test()
+            && !s.has_pending_disconnects_for_test()
+    });
+}
+
+#[test]
+fn v2_canvas_pointer_and_scroll_use_updated_modifiers_after_focus_loss() {
+    use nvgui_ipc::canvas::{PointerKind, ToProducer};
+
+    let (mut session, _tmp) = new_test_session("rs7-mods");
+    wait_ready_ui(&mut session);
+    session.exec_lua_for_test(r#"require("nvgui").canvas({ argv = { "sleep", "30" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("canvas");
+    let buf = only_buf(&session);
+
+    let sock_path = session
+        .runtime_dir()
+        .join(format!("c{}-{}.sock", sref.id.0, sref.generation));
+    let (stream, mut reader) = connect_v2_canvas(&sock_path);
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut connected = false;
+    while Instant::now() < deadline {
+        session.pump();
+        if matches!(
+            recv_producer_msg(&stream, &mut reader, Duration::from_millis(20)),
+            Some(ToProducer::Viewport(_))
+        ) {
+            connected = true;
+            break;
+        }
+    }
+    assert!(connected, "v2 canvas Connected olayı işlenmedi");
+
+    let layout = PixelLayout {
+        width: OUTPUT.width,
+        height: OUTPUT.height,
+        stride: OUTPUT.width * 4,
+        format: PixelFormat::Rgba8,
+        alpha: AlphaMode::Premultiplied,
+    };
+    let frame = CpuFrame {
+        key: ImageKey {
+            owner: sref,
+            part: PartId(0),
+        },
+        seq: 1,
+        layout,
+        pixels: Arc::from(vec![0u8; (OUTPUT.width * OUTPUT.height * 4) as usize]),
+        damage: Vec::new(),
+    };
+    session.canvas_event_for_test(CanvasEvent::Frame(frame));
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.scene()
+            .nodes
+            .iter()
+            .any(|n| matches!(n.draw, Draw::Image { image, .. } if image.owner == sref))
+    });
+
+    let img_clip = session
+        .scene()
+        .nodes
+        .iter()
+        .find_map(|n| match n.draw {
+            Draw::Image { image, .. } if image.owner == sref => Some(n.clip),
+            _ => None,
+        })
+        .expect("canvas image node");
+    let center = Point {
+        x: img_clip.x + img_clip.width * 0.5,
+        y: img_clip.y + img_clip.height * 0.5,
+    };
+
+    session.dispatch(SessionEvent::Platform(PlatformEvent::Pointer(
+        PointerEvent::Motion { position: center },
+    )));
+    session.dispatch(SessionEvent::Platform(PlatformEvent::Focus(false)));
+    let expected = Modifiers {
+        shift: true,
+        ctrl: true,
+        alt: false,
+        logo: false,
+    };
+    session.dispatch(SessionEvent::Platform(PlatformEvent::Modifiers(expected)));
+    session.dispatch(SessionEvent::Platform(PlatformEvent::Pointer(
+        PointerEvent::Button {
+            button: 0x110,
+            pressed: true,
+        },
+    )));
+    session.dispatch(SessionEvent::Platform(PlatformEvent::Pointer(
+        PointerEvent::Scroll { dx: 0.0, dy: 15.0 },
+    )));
+    session.dispatch(SessionEvent::Platform(PlatformEvent::Pointer(
+        PointerEvent::Button {
+            button: 0x110,
+            pressed: false,
+        },
+    )));
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut saw_press = false;
+    let mut saw_scroll = false;
+    while Instant::now() < deadline && !(saw_press && saw_scroll) {
+        session.pump();
+        match recv_producer_msg(&stream, &mut reader, Duration::from_millis(20)) {
+            Some(ToProducer::Pointer(p)) if p.kind == PointerKind::Press && p.button == 0x110 => {
+                assert_eq!(p.mods, expected);
+                saw_press = true;
+            }
+            Some(ToProducer::Scroll(sc)) => {
+                assert_eq!(sc.mods, expected);
+                saw_scroll = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_press, "güncel mods ile Press alınamadı");
+    assert!(saw_scroll, "güncel mods ile Scroll alınamadı");
+
+    drop(stream);
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_none()
+            && !s.has_closing_producers_for_test()
+            && !s.has_pending_disconnects_for_test()
+    });
 }

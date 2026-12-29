@@ -20,6 +20,14 @@ local VALID_EVENTS = {
   error = true,
 }
 
+local DEAD_STATES = {
+  failed = true,
+  disconnected = true,
+  exited = true,
+  closed = true,
+  closing = true,
+}
+
 --- Python tarafındaki zarfla aynı (python/nvgui_canvas/canvas.py).
 local REQUEST = "\0nvgui-req:"
 local RESPONSE = "\0nvgui-res:"
@@ -226,11 +234,15 @@ function Canvas:send(data)
 end
 
 local function finish_request(buf, id, err, data)
-  local pending = requests[buf] and requests[buf][id]
+  local map = requests[buf]
+  local pending = map and map[id]
   if not pending then
     return
   end
-  requests[buf][id] = nil
+  map[id] = nil
+  if next(map) == nil then
+    requests[buf] = nil
+  end
   pending.timer:stop()
   pending.timer:close()
   vim.schedule(function()
@@ -263,15 +275,24 @@ function Canvas:request(data, cb, opts)
   local buf = self.buf
   local entry = lifecycle.get(buf)
   local state = entry and entry.state
+  local dead = not entry
+    or not vim.api.nvim_buf_is_valid(buf)
+    or (type(state) == "string" and DEAD_STATES[state:lower()])
+    or (entry.info and entry.info.exited == true)
   last_request = last_request + 1
   local id = last_request
+  if dead then
+    vim.schedule(function()
+      local ok, cb_err = pcall(cb, "üretici çalışmıyor")
+      if not ok then
+        vim.notify("nvgui: request geri çağrısı hatası: " .. tostring(cb_err), vim.log.levels.ERROR)
+      end
+    end)
+    return id
+  end
   local timer = vim.uv.new_timer()
   requests[buf] = requests[buf] or {}
   requests[buf][id] = { cb = cb, timer = timer }
-  if not entry or state == "Failed" or state == "Disconnected" then
-    finish_request(buf, id, "üretici çalışmıyor")
-    return id
-  end
   timer:start(math.floor(timeout), 0, function()
     vim.schedule(function()
       finish_request(buf, id, "zaman aşımı")
@@ -451,8 +472,21 @@ function M.new(opts)
       lifecycle.emit(entry.buf, "error", state, info)
     end
   end)
+  lifecycle.on(entry.buf, "restart", function()
+    fail_requests(entry.buf, "üretici yeniden başlatıldı")
+  end)
   if opts.on_error then
     lifecycle.on(entry.buf, "error", opts.on_error)
+  end
+
+  if not hidden then
+    local placed, win = pcall(lifecycle.place, entry.buf, placement)
+    if not placed then
+      lifecycle.close(entry.buf)
+      error(win, 0)
+    end
+    obj.win = win
+    ensure_buf_viewports(entry.buf)[win] = default_viewport()
   end
 
   local ok, err = sync.notify("create_canvas", {
@@ -464,16 +498,6 @@ function M.new(opts)
   if not ok then
     lifecycle.close(entry.buf)
     error("nvgui: GUI bağlı değil" .. (err and (": " .. tostring(err)) or ""), 2)
-  end
-
-  if not hidden then
-    local placed, win = pcall(lifecycle.place, entry.buf, placement)
-    if not placed then
-      lifecycle.close(entry.buf)
-      error(win, 0)
-    end
-    obj.win = win
-    ensure_buf_viewports(entry.buf)[win] = default_viewport()
   end
   sync.sync_wins()
 
@@ -509,25 +533,16 @@ function M._on_viewport(win, scroll_x, scroll_y, zoom)
     return false
   end
   local active = sync.win_buf(id)
-  if active ~= nil then
-    if viewports[active] or lifecycle.get(active) then
-      ensure_buf_viewports(active)[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
-      return true
+  if active == nil then
+    if not vim.api.nvim_win_is_valid(id) then
+      return false
     end
-    return false
+    active = sync.shown_buf(id)
   end
-  for _, map in pairs(viewports) do
-    if map[id] ~= nil then
-      map[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
-      return true
-    end
-  end
-  if vim.api.nvim_win_is_valid(id) then
-    local buf = vim.api.nvim_win_get_buf(id)
-    if lifecycle.get(buf) then
-      ensure_buf_viewports(buf)[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
-      return true
-    end
+  local entry = lifecycle.get(active)
+  if entry and entry.kind == "canvas" then
+    ensure_buf_viewports(active)[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
+    return true
   end
   return false
 end

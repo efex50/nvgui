@@ -138,6 +138,24 @@ impl Outgoing {
     }
 }
 
+fn is_input_barrier(m: &Outgoing) -> bool {
+    match m {
+        Outgoing::Pointer(p) => p.kind != PointerKind::Motion,
+        Outgoing::Focus(_)
+        | Outgoing::Key(_)
+        | Outgoing::Click { .. }
+        | Outgoing::Message(_)
+        | Outgoing::Buffers { .. }
+        | Outgoing::Resized { .. }
+        | Outgoing::Closed => true,
+        Outgoing::Welcome { .. }
+        | Outgoing::Release { .. }
+        | Outgoing::Visible(_)
+        | Outgoing::Viewport(_)
+        | Outgoing::Scroll(_) => false,
+    }
+}
+
 struct Outbox {
     welcome: Option<Outgoing>,
     welcomed: bool,
@@ -174,6 +192,32 @@ impl Outbox {
             self.pending_viewport = Some(vp);
             return Ok(());
         }
+        // Yeni tampon kümesi eski bekleyen Buffers ve Release'leri geçersiz kılar.
+        if matches!(msg, Outgoing::Buffers { .. }) {
+            let mut removed_bytes = 0usize;
+            self.items.retain(|item| {
+                let drop_it = matches!(item, Outgoing::Buffers { .. } | Outgoing::Release { .. });
+                if drop_it {
+                    removed_bytes += item.approx_bytes();
+                }
+                !drop_it
+            });
+            self.queued_bytes = self.queued_bytes.saturating_sub(removed_bytes);
+        }
+        // Aynı slot için bekleyen son Release'i Buffers sınırını aşmadan güncelle.
+        if let Outgoing::Release { lease } = &msg {
+            for item in self.items.iter_mut().rev() {
+                if matches!(item, Outgoing::Buffers { .. }) {
+                    break;
+                }
+                if let Outgoing::Release { lease: old } = item
+                    && old.slot == lease.slot
+                {
+                    *old = *lease;
+                    return Ok(());
+                }
+            }
+        }
         // Ardışık fare hareketlerini (`button: 0`) sıra bozmadan birleştir.
         if let Outgoing::Click { u, v, button: 0 } = msg
             && let Some(Outgoing::Click {
@@ -186,29 +230,54 @@ impl Outbox {
             *last_v = v;
             return Ok(());
         }
-        // Yavaş üretici hareket yağmuru yüzünden kuyruk taşırıp düşürülmesin.
-        match (&msg, self.items.back_mut()) {
-            (Outgoing::Pointer(new), Some(Outgoing::Pointer(last)))
-                if new.kind == PointerKind::Motion && last.kind == PointerKind::Motion =>
-            {
-                *last = *new;
-                return Ok(());
+        // Yavaş üretici karışık hareket/tekerlek yağmurunda bariyere kadar birleştirsin.
+        match &msg {
+            Outgoing::Pointer(new) if new.kind == PointerKind::Motion => {
+                for item in self.items.iter_mut().rev() {
+                    if is_input_barrier(item) {
+                        break;
+                    }
+                    if let Outgoing::Pointer(old) = item
+                        && old.kind == PointerKind::Motion
+                    {
+                        *old = *new;
+                        return Ok(());
+                    }
+                }
             }
-            (Outgoing::Scroll(new), Some(Outgoing::Scroll(last))) if new.mods == last.mods => {
-                *last = Scroll {
-                    dx: last.dx + new.dx,
-                    dy: last.dy + new.dy,
-                    ..*new
-                };
-                return Ok(());
+            Outgoing::Scroll(new) => {
+                for item in self.items.iter_mut().rev() {
+                    if is_input_barrier(item) {
+                        break;
+                    }
+                    if let Outgoing::Scroll(old) = item
+                        && old.mods == new.mods
+                    {
+                        *old = Scroll {
+                            dx: old.dx + new.dx,
+                            dy: old.dy + new.dy,
+                            ..*new
+                        };
+                        return Ok(());
+                    }
+                }
             }
             _ => {}
         }
         let is_close = matches!(msg, Outgoing::Closed);
+        let is_buffer_ctrl = matches!(msg, Outgoing::Buffers { .. } | Outgoing::Release { .. });
+        let item_cap = if is_buffer_ctrl {
+            MAX_OUTBOX_ITEMS + MAX_SLOTS as usize + 1
+        } else {
+            MAX_OUTBOX_ITEMS
+        };
+        let byte_cap = if is_buffer_ctrl {
+            MAX_OUTBOX_BYTES + 4096
+        } else {
+            MAX_OUTBOX_BYTES
+        };
         let size = msg.approx_bytes();
-        if self.items.len() >= MAX_OUTBOX_ITEMS
-            || self.queued_bytes.saturating_add(size) > MAX_OUTBOX_BYTES
-        {
+        if self.items.len() >= item_cap || self.queued_bytes.saturating_add(size) > byte_cap {
             return Err(());
         }
         self.queued_bytes += size;
@@ -362,6 +431,15 @@ impl EventQueue {
             }
             return Some(ev);
         }
+        // Terminal olay öndeyken yalnızca o surface'in son karesini verip hemen sonlandır.
+        if let Some(CanvasEvent::Disconnected(s) | CanvasEvent::Failed(s, _)) = st.controls.front()
+        {
+            let s = *s;
+            if let Some(frame) = st.pending_frames.remove(&s) {
+                return Some(CanvasEvent::Frame(frame));
+            }
+            return st.controls.pop_front();
+        }
         while let Some(surface) = st.frame_order.pop_front() {
             if let Some(frame) = st.pending_frames.remove(&surface) {
                 return Some(CanvasEvent::Frame(frame));
@@ -450,7 +528,7 @@ impl SurfaceShared {
     }
 
     fn close_transport(&self) {
-        self.stopping.store(true, Ordering::Release);
+        let was_stopping = self.stopping.swap(true, Ordering::AcqRel);
         {
             let mut out = lock_unpoison(&self.outbox);
             out.closed = true;
@@ -460,8 +538,12 @@ impl SurfaceShared {
             out.welcome = None;
             self.outbox_cv.notify_all();
         }
-        if let Some(stream) = lock_unpoison(&self.stream).take() {
+        let stream = lock_unpoison(&self.stream).take();
+        if let Some(stream) = stream {
             let _ = stream.shutdown(Shutdown::Both);
+        } else if !was_stopping {
+            // Henüz bağlantı kurulmadıysa listener.accept() içindeki thread'i uyandır.
+            let _ = UnixStream::connect(&self.socket_path);
         }
         let _ = fs::remove_file(&self.socket_path);
         self.events.wake_waiters();
@@ -2188,5 +2270,392 @@ mod tests {
             ]
         );
         assert_eq!(outbox.queued_bytes, 0);
+    }
+
+    #[test]
+    fn outbox_overflow_before_connect_stops_accept_loop_and_removes_socket() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+        let surf = sref(80, 1);
+        let sock = server.open(surf).unwrap();
+        assert!(sock.exists());
+        let weak = Arc::downgrade(lock_unpoison(&server.surfaces).get(&surf).unwrap());
+
+        let mut overflowed = false;
+        for i in 0..=MAX_OUTBOX_ITEMS {
+            match server.send(surf, CanvasCmd::Visible(i % 2 == 0)) {
+                Ok(()) => {}
+                Err(ServerError::QueueFull(s)) => {
+                    assert_eq!(s, surf);
+                    assert_eq!(i, MAX_OUTBOX_ITEMS);
+                    overflowed = true;
+                    break;
+                }
+                Err(other) => panic!("beklenmeyen hata: {other:?}"),
+            }
+        }
+        assert!(overflowed, "bağlantı öncesi kuyruk taşmalı");
+        assert!(!sock.exists(), "soket dosyası silinmeli");
+
+        let dl = Instant::now() + Duration::from_secs(1);
+        while weak.strong_count() > 0 {
+            assert!(
+                Instant::now() < dl,
+                "accept_loop thread'i 1 sn içinde sonlanmadı"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let _ = wait_failed(&server, surf, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn outbox_reserves_capacity_for_buffers_and_releases() {
+        let surf = sref(81, 1);
+        let layout = PixelLayout {
+            width: 8,
+            height: 8,
+            stride: 32,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Opaque,
+        };
+        let key = || {
+            Outgoing::Key(KeyEvent {
+                evdev: 30,
+                keysym: "a".into(),
+                text: Some("a".into()),
+                modifiers: Default::default(),
+                pressed: true,
+                repeat: false,
+            })
+        };
+        let mut out = Outbox::new();
+        out.set_welcome(Outgoing::Welcome {
+            version: CANVAS_INPUT_VERSION,
+            surface: surf,
+        });
+        let _ = out.pop_next();
+
+        for i in 0..MAX_OUTBOX_ITEMS {
+            let msg = match i % 4 {
+                0 => Outgoing::Resized {
+                    size: Size {
+                        width: 10,
+                        height: 10,
+                    },
+                    scale: 1.0,
+                },
+                1 => Outgoing::Visible(true),
+                2 => key(),
+                _ => Outgoing::Message(vec![i as u8]),
+            };
+            out.push(msg).unwrap();
+        }
+        assert!(out.push(Outgoing::Visible(false)).is_err());
+
+        out.push(Outgoing::Buffers {
+            layout,
+            slots: MAX_SLOTS,
+            fds: Vec::new(),
+        })
+        .unwrap();
+        for slot in 0..MAX_SLOTS {
+            out.push(Outgoing::Release {
+                lease: Lease {
+                    owner: surf,
+                    slot,
+                    seq: u64::from(slot) + 1,
+                },
+            })
+            .unwrap();
+        }
+        // Aynı slot için tekrar Release mevcut girdiyi günceller.
+        out.push(Outgoing::Release {
+            lease: Lease {
+                owner: surf,
+                slot: 0,
+                seq: 99,
+            },
+        })
+        .unwrap();
+        assert_eq!(out.items.len(), MAX_OUTBOX_ITEMS + MAX_SLOTS as usize + 1);
+        assert_eq!(
+            out.items.iter().find_map(|m| match m {
+                Outgoing::Release { lease } if lease.slot == 0 => Some(lease.seq),
+                _ => None,
+            }),
+            Some(99)
+        );
+        while out.pop_next().is_some() {}
+        assert_eq!(out.queued_bytes, 0);
+
+        // 32 MiB mesaj kuyruğu doluyken de Buffers ve Release kabul edilmeli.
+        let half = MAX_OUTBOX_BYTES / 2 - 32;
+        out.push(Outgoing::Message(vec![0u8; half])).unwrap();
+        out.push(Outgoing::Message(vec![0u8; half])).unwrap();
+        assert_eq!(out.queued_bytes, MAX_OUTBOX_BYTES);
+        assert!(out.push(Outgoing::Visible(true)).is_err());
+        out.push(Outgoing::Buffers {
+            layout,
+            slots: MAX_SLOTS,
+            fds: Vec::new(),
+        })
+        .unwrap();
+        for slot in 0..MAX_SLOTS {
+            out.push(Outgoing::Release {
+                lease: Lease {
+                    owner: surf,
+                    slot,
+                    seq: u64::from(slot) + 10,
+                },
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            out.queued_bytes,
+            MAX_OUTBOX_BYTES + (MAX_SLOTS as usize + 1) * 64
+        );
+        while out.pop_next().is_some() {}
+        assert_eq!(out.queued_bytes, 0);
+    }
+
+    #[test]
+    fn outbox_replaces_pending_buffers_and_releases_and_tracks_bytes() {
+        let surf = sref(82, 1);
+        let layout1 = PixelLayout {
+            width: 8,
+            height: 8,
+            stride: 32,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Opaque,
+        };
+        let layout2 = PixelLayout {
+            width: 16,
+            height: 16,
+            stride: 64,
+            format: PixelFormat::Rgba8,
+            alpha: AlphaMode::Opaque,
+        };
+        let mut out = Outbox::new();
+        out.set_welcome(Outgoing::Welcome {
+            version: CANVAS_INPUT_VERSION,
+            surface: surf,
+        });
+        let _ = out.pop_next();
+
+        out.push(Outgoing::Message(vec![1u8; 100])).unwrap();
+        out.push(Outgoing::Buffers {
+            layout: layout1,
+            slots: 2,
+            fds: Vec::new(),
+        })
+        .unwrap();
+        out.push(Outgoing::Release {
+            lease: Lease {
+                owner: surf,
+                slot: 0,
+                seq: 1,
+            },
+        })
+        .unwrap();
+        out.push(Outgoing::Release {
+            lease: Lease {
+                owner: surf,
+                slot: 1,
+                seq: 2,
+            },
+        })
+        .unwrap();
+        assert_eq!(out.queued_bytes, 132 + 3 * 64);
+
+        // İkinci Buffers, önceki Buffers ve Release öğelerini temizlemeli.
+        out.push(Outgoing::Buffers {
+            layout: layout2,
+            slots: 1,
+            fds: Vec::new(),
+        })
+        .unwrap();
+        out.push(Outgoing::Release {
+            lease: Lease {
+                owner: surf,
+                slot: 0,
+                seq: 10,
+            },
+        })
+        .unwrap();
+        assert_eq!(out.items.len(), 3);
+        assert_eq!(out.queued_bytes, 132 + 2 * 64);
+        assert!(matches!(out.pop_next(), Some(Outgoing::Message(_))));
+        assert!(matches!(
+            out.pop_next(),
+            Some(Outgoing::Buffers { layout, slots: 1, .. }) if layout == layout2
+        ));
+        assert!(matches!(
+            out.pop_next(),
+            Some(Outgoing::Release { lease }) if lease.slot == 0 && lease.seq == 10
+        ));
+        assert!(out.pop_next().is_none());
+        assert_eq!(out.queued_bytes, 0);
+    }
+
+    #[test]
+    fn event_queue_delivers_terminal_and_trailing_control_before_hot_frames() {
+        let make_frame = |owner: SurfaceRef, seq: u64| CpuFrame {
+            key: ImageKey {
+                owner,
+                part: PartId(0),
+            },
+            seq,
+            layout: PixelLayout {
+                width: 1,
+                height: 1,
+                stride: 4,
+                format: PixelFormat::Rgba8,
+                alpha: AlphaMode::Opaque,
+            },
+            pixels: Arc::from([0u8; 4].as_slice()),
+            damage: Vec::new(),
+        };
+
+        let s1 = sref(90, 1);
+        let s2 = sref(91, 1);
+        let s3 = sref(92, 1);
+        let q = EventQueue::new(Arc::new(|| {}));
+
+        // S2 önce kare bassın, S1'in kendi bekleyen karesi ve Failed olayı arkasına gelsin.
+        q.push_frame(s2, make_frame(s2, 1));
+        q.push_frame(s1, make_frame(s1, 1));
+        q.push_control(CanvasEvent::Failed(s1, "bozuk".into()));
+        q.push_control(CanvasEvent::Message(s3, vec![7]));
+
+        q.push_frame(s2, make_frame(s2, 2));
+        assert!(matches!(q.pop(), Some(CanvasEvent::Frame(f)) if f.key.owner == s1 && f.seq == 1));
+        q.push_frame(s2, make_frame(s2, 3));
+        assert!(matches!(q.pop(), Some(CanvasEvent::Failed(s, _)) if s == s1));
+        q.push_frame(s2, make_frame(s2, 4));
+        assert!(matches!(q.pop(), Some(CanvasEvent::Message(s, data)) if s == s3 && data == [7]));
+        assert!(matches!(q.pop(), Some(CanvasEvent::Frame(f)) if f.key.owner == s2 && f.seq == 4));
+        assert!(q.pop().is_none());
+
+        // Disconnected da S2 kareleriyle aç bırakılmamalı.
+        q.push_frame(s2, make_frame(s2, 5));
+        q.push_control(CanvasEvent::Disconnected(s1));
+        q.push_control(CanvasEvent::Message(s3, vec![9]));
+        q.push_frame(s2, make_frame(s2, 6));
+        assert!(matches!(q.pop(), Some(CanvasEvent::Disconnected(s)) if s == s1));
+        assert!(matches!(q.pop(), Some(CanvasEvent::Message(s, data)) if s == s3 && data == [9]));
+        assert!(matches!(q.pop(), Some(CanvasEvent::Frame(f)) if f.key.owner == s2 && f.seq == 6));
+        assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn outbox_coalesces_interleaved_motion_and_scroll_until_barrier() {
+        let surf = sref(95, 1);
+        let motion = |x, y| {
+            Outgoing::Pointer(Pointer {
+                kind: PointerKind::Motion,
+                x,
+                y,
+                button: 0,
+                mods: Default::default(),
+            })
+        };
+        let scroll = |x, y, dx, dy| {
+            Outgoing::Scroll(Scroll {
+                x,
+                y,
+                dx,
+                dy,
+                mods: Default::default(),
+            })
+        };
+        let release = |slot, seq| Outgoing::Release {
+            lease: Lease {
+                owner: surf,
+                slot,
+                seq,
+            },
+        };
+        let press = |x| {
+            Outgoing::Pointer(Pointer {
+                kind: PointerKind::Press,
+                x,
+                y: 0.0,
+                button: 0x110,
+                mods: Default::default(),
+            })
+        };
+        let key = || {
+            Outgoing::Key(KeyEvent {
+                evdev: 30,
+                keysym: "a".into(),
+                text: Some("a".into()),
+                modifiers: Default::default(),
+                pressed: true,
+                repeat: false,
+            })
+        };
+
+        let mut out = Outbox::new();
+        out.set_welcome(Outgoing::Welcome {
+            version: CANVAS_INPUT_VERSION,
+            surface: surf,
+        });
+        let _ = out.pop_next();
+
+        for i in 0..500u32 {
+            let f = i as f32;
+            out.push(motion(f, f * 2.0)).unwrap();
+            out.push(scroll(f, 1.0, 1.0, 2.0)).unwrap();
+            if i % 10 == 0 {
+                out.push(release(0, u64::from(i) + 1)).unwrap();
+            }
+            out.push(motion(f + 0.5, f * 2.0 + 1.0)).unwrap();
+            out.push(scroll(f + 0.5, 2.0, 3.0, 4.0)).unwrap();
+        }
+        assert_eq!(out.items.len(), 3);
+        assert!(matches!(
+            out.items[0],
+            Outgoing::Pointer(p) if p.kind == PointerKind::Motion && p.x == 499.5 && p.y == 999.0
+        ));
+        assert!(matches!(
+            out.items[1],
+            Outgoing::Scroll(s) if s.x == 499.5 && s.y == 2.0 && s.dx == 2000.0 && s.dy == 3000.0
+        ));
+        assert!(matches!(
+            out.items[2],
+            Outgoing::Release { lease } if lease.slot == 0 && lease.seq == 491
+        ));
+
+        // Pointer(Press) bariyeri aşılmasın.
+        out.push(press(10.0)).unwrap();
+        out.push(motion(11.0, 12.0)).unwrap();
+        out.push(scroll(13.0, 14.0, 5.0, 6.0)).unwrap();
+        assert_eq!(out.items.len(), 6);
+        assert!(matches!(
+            out.items[0],
+            Outgoing::Pointer(p) if p.kind == PointerKind::Motion && p.x == 499.5
+        ));
+        assert!(matches!(out.items[1], Outgoing::Scroll(s) if s.dx == 2000.0 && s.dy == 3000.0));
+        assert!(matches!(
+            out.items[4],
+            Outgoing::Pointer(p) if p.kind == PointerKind::Motion && p.x == 11.0 && p.y == 12.0
+        ));
+        assert!(matches!(out.items[5], Outgoing::Scroll(s) if s.dx == 5.0 && s.dy == 6.0));
+
+        // Key bariyeri aşılmasın.
+        out.push(key()).unwrap();
+        out.push(motion(21.0, 22.0)).unwrap();
+        out.push(scroll(23.0, 24.0, 7.0, 8.0)).unwrap();
+        assert_eq!(out.items.len(), 9);
+        assert!(matches!(
+            out.items[4],
+            Outgoing::Pointer(p) if p.kind == PointerKind::Motion && p.x == 11.0
+        ));
+        assert!(matches!(out.items[5], Outgoing::Scroll(s) if s.dx == 5.0 && s.dy == 6.0));
+        assert!(matches!(
+            out.items[7],
+            Outgoing::Pointer(p) if p.kind == PointerKind::Motion && p.x == 21.0 && p.y == 22.0
+        ));
+        assert!(matches!(out.items[8], Outgoing::Scroll(s) if s.dx == 7.0 && s.dy == 8.0));
     }
 }

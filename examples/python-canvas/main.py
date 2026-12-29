@@ -40,13 +40,14 @@ class Demo:
                 return True
             if ev.kind == "release" and ev.button == "left":
                 self.drawing = False
-            if ev.kind == "motion" and self.drawing:
+            if ev.kind == "motion" and self.drawing and self.strokes:
                 self.strokes[-1][1].append((ev.x, ev.y))
                 return True
             return False
         if ev.type == "key" and ev.pressed:
             if ev.key == "c" and not ev.ctrl:
                 self.strokes.clear()
+                self.drawing = False
                 self.typed = ""
             elif ev.text in COLORS:
                 self.color = COLORS[ev.text]

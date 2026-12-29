@@ -192,6 +192,232 @@ test("on_error: başarısızlık ve sıfır olmayan çıkış; temiz çıkışta
   check(vim.deep_equal(errors, { "Failed:bozuk", "Disconnected:3" }), vim.inspect(errors))
 end)
 
+local function get_requests_table(canvas)
+  local i = 1
+  while true do
+    local name, val = debug.getupvalue(canvas.request, i)
+    if not name then
+      return nil
+    end
+    if name == "requests" then
+      return val
+    end
+    i = i + 1
+  end
+end
+
+local function count_kind(kind)
+  local n = 0
+  for _, ev in ipairs(sent) do
+    if ev.kind == kind then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+test("_on_viewport: aynı pencerede geçişte yalnızca etkin canvas'ı günceller", function()
+  local sync = require("nvgui.sync")
+  local lifecycle = require("nvgui.lifecycle")
+  local win = vim.api.nvim_get_current_win()
+  local cv_a = new_canvas()
+  cv_a:pan(11, 22, win)
+  local cv_b = new_canvas()
+  cv_b:pan(33, 44, win)
+
+  -- sync_wins sonrası win_buf(win) == cv_b.buf iken yalnızca cv_b güncellenir.
+  sync.sync_wins()
+  check(sync.win_buf(win) == cv_b.buf, "win_buf güncel değil")
+  check(nvgui._on_viewport(win, 100, 200, 2.0) == true)
+  check(vim.deep_equal(cv_b:view(win), { scroll_x = 100, scroll_y = 200, zoom = 2.0 }), vim.inspect(cv_b:view(win)))
+  check(vim.deep_equal(cv_a:view(win), { scroll_x = 11, scroll_y = 22, zoom = 1.0 }), "eski canvas ezildi")
+
+  -- sync.win_buf(win) henüz güncellenmemiş/temizken penceredeki etkin canvas güncellenir.
+  local orig_win_buf = sync.win_buf
+  local plain
+  local ok, err = pcall(function()
+    sync.win_buf = function(w)
+      if w == win then
+        return nil
+      end
+      return orig_win_buf(w)
+    end
+    check(nvgui._on_viewport(win, 300, 400, 3.0) == true)
+    check(vim.deep_equal(cv_b:view(win), { scroll_x = 300, scroll_y = 400, zoom = 3.0 }), vim.inspect(cv_b:view(win)))
+    check(vim.deep_equal(cv_a:view(win), { scroll_x = 11, scroll_y = 22, zoom = 1.0 }), "eski canvas ezildi")
+
+    -- Geçersiz pencerede false döner ve hiçbir canvas'ı ezmez.
+    check(nvgui._on_viewport(999999, 1, 2, 4.0) == false)
+    check(vim.deep_equal(cv_a:view(win), { scroll_x = 11, scroll_y = 22, zoom = 1.0 }))
+    check(vim.deep_equal(cv_b:view(win), { scroll_x = 300, scroll_y = 400, zoom = 3.0 }))
+
+    -- Sıradan buffer'da false döner ve eski canvas'ları ezmez.
+    vim.cmd("enew")
+    plain = vim.api.nvim_get_current_buf()
+    check(nvgui._on_viewport(win, 5, 6, 5.0) == false)
+    check(vim.deep_equal(cv_a:view(win), { scroll_x = 11, scroll_y = 22, zoom = 1.0 }))
+    check(vim.deep_equal(cv_b:view(win), { scroll_x = 300, scroll_y = 400, zoom = 3.0 }))
+  end)
+  sync.win_buf = orig_win_buf
+  if plain and vim.api.nvim_buf_is_valid(plain) then
+    pcall(vim.api.nvim_buf_delete, plain, { force = true })
+  end
+  if not ok then
+    cv_a:close()
+    cv_b:close()
+    error(err, 0)
+  end
+
+  -- active wayland yüzeyi ise canvas viewport almaz.
+  local wl = lifecycle.create_proxy({ kind = "wayland", argv = { "w" } })
+  vim.api.nvim_win_set_buf(win, wl.buf)
+  sync.sync_wins()
+  check(sync.win_buf(win) == wl.buf)
+  check(nvgui._on_viewport(win, 7, 8, 2.5) == false, "wayland yüzeyi canvas viewport almamalı")
+  check(vim.deep_equal(cv_a:view(win), { scroll_x = 11, scroll_y = 22, zoom = 1.0 }))
+  check(vim.deep_equal(cv_b:view(win), { scroll_x = 300, scroll_y = 400, zoom = 3.0 }))
+
+  lifecycle.close(wl.buf)
+  cv_a:close()
+  cv_b:close()
+end)
+
+test("canvas.new: lifecycle.place hatasında create_canvas gitmez ve proxy temizlenir", function()
+  local lifecycle = require("nvgui.lifecycle")
+  local before_surfaces = #lifecycle.list()
+  local before_creates = count_kind("create_canvas")
+  local placed_buf
+
+  local orig_place = lifecycle.place
+  lifecycle.place = function(buf)
+    placed_buf = buf
+    error("E565: test yerleştirme hatası", 0)
+  end
+  local ok, err = pcall(nvgui.canvas, { argv = { "üretici" }, placement = "vsplit" })
+  lifecycle.place = orig_place
+
+  check(not ok and tostring(err):find("E565", 1, true), "beklenen hata gelmedi: " .. tostring(err))
+  check(count_kind("create_canvas") == before_creates, "place hatasında create_canvas gönderilmemeli")
+  check(placed_buf ~= nil and not vim.api.nvim_buf_is_valid(placed_buf), "proxy buffer silinmeli")
+  check(#lifecycle.list() == before_surfaces, "yetim surface kaldı")
+end)
+
+test("canvas.new: sync.notify başarısız olunca hata fırlatır ve proxy temizlenir", function()
+  local lifecycle = require("nvgui.lifecycle")
+  local before_surfaces = #lifecycle.list()
+  local failed_buf
+
+  local orig_notify = vim.rpcnotify
+  vim.rpcnotify = function(chan, method, kind, payload)
+    if kind == "create_canvas" then
+      failed_buf = payload.buf
+      error("kanal yazılamadı")
+    end
+    return orig_notify(chan, method, kind, payload)
+  end
+  local ok, err = pcall(nvgui.canvas, { argv = { "üretici" }, placement = "current" })
+  vim.rpcnotify = orig_notify
+
+  check(not ok and tostring(err):find("kanal yazılamadı", 1, true), "beklenen hata gelmedi: " .. tostring(err))
+  check(failed_buf ~= nil and not vim.api.nvim_buf_is_valid(failed_buf), "proxy buffer silinmeli")
+  check(#lifecycle.list() == before_surfaces, "yetim surface kaldı")
+end)
+
+test("request: silinmiş buffer ve tüm sonlanma durumlarında timer/kayıt sızmaz", function()
+  local canvas = new_canvas()
+  local reqs = get_requests_table(canvas)
+  check(reqs ~= nil, "requests tablosu bulunamadı")
+  local orig_new_timer = vim.uv.new_timer
+  local timers = 0
+
+  local ok, err = pcall(function()
+    vim.uv.new_timer = function(...)
+      timers = timers + 1
+      return orig_new_timer(...)
+    end
+
+    local cases = {
+      { "Closed", {} },
+      { "Exited", {} },
+      { "Closing", {} },
+      { "failed", {} },
+      { "Ready", { exited = true } },
+    }
+    for _, case in ipairs(cases) do
+      local got = {}
+      local before_msgs = count_kind("canvas_message")
+      local before_timers = timers
+      nvgui._on_state(canvas.buf, case[1], case[2])
+      canvas:request("x", function(e)
+        got[#got + 1] = e
+      end, { timeout = 5000 })
+      check(timers == before_timers, case[1] .. ": gereksiz timer açıldı")
+      check(reqs[canvas.buf] == nil, case[1] .. ": requests[buf] sızdı")
+      check(count_kind("canvas_message") == before_msgs, case[1] .. ": canvas_message gönderilmemeli")
+      wait(function()
+        return #got == 1
+      end, case[1] .. " durumunda hemen hata gelmedi")
+      check(got[1] == "üretici çalışmıyor", case[1] .. ": " .. vim.inspect(got))
+    end
+
+    -- Önce sweep çalışmadan hemen sonra, ardından close sonrasında sızıntı olmaz.
+    local deleted = new_canvas()
+    local deleted_buf = deleted.buf
+    vim.api.nvim_buf_delete(deleted_buf, { force = true })
+    local got = {}
+    local before_timers = timers
+    local before_msgs = count_kind("canvas_message")
+    deleted:request("sonra", function(e)
+      got[#got + 1] = e
+    end, { timeout = 5000 })
+    check(timers == before_timers, "silinmiş buffer'da gereksiz timer açıldı")
+    check(reqs[deleted_buf] == nil, "silinmiş buffer'da requests[buf] sızdı")
+    check(count_kind("canvas_message") == before_msgs, "silinmiş buffer'da canvas_message gönderilmemeli")
+    wait(function()
+      return #got == 1
+    end, "silinmiş buffer'da hemen hata gelmedi")
+    check(got[1] == "üretici çalışmıyor", vim.inspect(got))
+
+    deleted:close()
+    local got2 = {}
+    local before_timers2 = timers
+    deleted:request("sonra2", function(e)
+      got2[#got2 + 1] = e
+    end, { timeout = 5000 })
+    check(timers == before_timers2, "kapalı buffer'da gereksiz timer açıldı")
+    check(reqs[deleted_buf] == nil, "kapalı buffer'da requests[buf] sızdı")
+    check(count_kind("canvas_message") == before_msgs, "kapalı buffer'da canvas_message gönderilmemeli")
+    wait(function()
+      return #got2 == 1
+    end, "kapalı buffer'da hemen hata gelmedi")
+    check(got2[1] == "üretici çalışmıyor", vim.inspect(got2))
+  end)
+  vim.uv.new_timer = orig_new_timer
+  canvas:close()
+  if not ok then
+    error(err, 0)
+  end
+end)
+
+test("request: restart tetiklenince bekleyen istek hemen hata alır", function()
+  local lifecycle = require("nvgui.lifecycle")
+  local canvas = new_canvas()
+  local reqs = get_requests_table(canvas)
+  check(reqs ~= nil, "requests tablosu bulunamadı")
+  local got = {}
+  canvas:request("bekle", function(err)
+    got[#got + 1] = err
+  end, { timeout = 5000 })
+  check(reqs[canvas.buf] ~= nil, "bekleyen istek kaydedilmeli")
+  check(lifecycle.restart(canvas.buf) == true, "restart başarısız")
+  wait(function()
+    return #got == 1
+  end, "restart sonrası bekleyen istek hata almadı")
+  check(got[1] == "üretici yeniden başlatıldı", vim.inspect(got))
+  check(reqs[canvas.buf] == nil, "restart sonrası requests[buf] temizlenmeli")
+  canvas:close()
+end)
+
 vim.fn.delete(dir, "rf")
 if failures > 0 then
   vim.cmd("cquit 1")

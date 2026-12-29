@@ -56,6 +56,7 @@ class FrameReader:
             except InterruptedError:
                 continue
             except ConnectionError as err:
+                close_fds(self.fds)
                 raise EOFError(str(err)) from err
             for level, kind, payload in ancillary:
                 if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
@@ -63,8 +64,10 @@ class FrameReader:
                     got.frombytes(payload[: len(payload) - len(payload) % got.itemsize])
                     self.fds.extend(got)
             if flags & socket.MSG_CTRUNC or len(self.fds) > MAX_FDS:
+                close_fds(self.fds)
                 raise ProtocolError("kontrol mesajı kesildi ya da çok fazla FD geldi")
             if not data:
+                close_fds(self.fds)
                 raise EOFError("bağlantı kapandı")
             self._buf += data
             if len(self._buf) < self._need:
@@ -72,6 +75,7 @@ class FrameReader:
             if not self._in_body:
                 (length,) = struct.unpack("<I", self._buf)
                 if not 0 < length <= MAX_FRAME:
+                    close_fds(self.fds)
                     raise ProtocolError(f"geçersiz çerçeve uzunluğu: {length}")
                 self._buf = bytearray()
                 self._need = length

@@ -494,7 +494,7 @@ pub(crate) fn decode_key(arr: &[ValueRef<'_>]) -> Result<KeyEvent, WireError> {
     })
 }
 
-fn v_mods(m: Modifiers) -> ValueRef<'static> {
+pub(crate) fn v_mods(m: Modifiers) -> ValueRef<'static> {
     v_u32(
         u32::from(m.shift)
             | u32::from(m.ctrl) << 1
@@ -503,7 +503,7 @@ fn v_mods(m: Modifiers) -> ValueRef<'static> {
     )
 }
 
-fn decode_mods(val: &ValueRef<'_>) -> Result<Modifiers, WireError> {
+pub(crate) fn decode_mods(val: &ValueRef<'_>) -> Result<Modifiers, WireError> {
     let f = expect_u32(val)?;
     Ok(Modifiers {
         shift: f & 1 != 0,

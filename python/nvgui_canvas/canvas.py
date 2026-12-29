@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import select
 import socket
@@ -103,7 +104,10 @@ class Canvas:
         self._view: memoryview | None = None
         self._surface: list[int] = []
         self._pending_buffers: tuple[int, int] | None = None
+        # Kilit sırası her zaman _send_lock -> _state_lock.
         self._send_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._waiters: list[tuple[Any, int, Any]] = []
         self._closed = False  # sunucu kapattı ya da bağlantı koptu
         self._disposed = False  # close() çağrıldı
         self._have_visible = False
@@ -152,19 +156,28 @@ class Canvas:
                 raise CanvasError("nvgui pencere boyutunu bildirmedi")
 
     def _send(self, msg: list[Any]) -> None:
-        if self._closed or self._disposed:
-            raise CanvasClosed("canvas kapalı")
         payload = pack(msg)
         with self._send_lock:
+            with self._state_lock:
+                if self._closed or self._disposed:
+                    raise CanvasClosed("canvas kapalı")
             try:
                 send_frame(self._sock, payload)
             except OSError as err:
+                # Ana iş parçacığındaki poller'ı hemen uyandır.
+                try:
+                    self._sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
                 self._mark_closed()
                 raise CanvasClosed(f"nvgui'ye gönderilemedi: {err}") from err
 
     def _read_frame(self, deadline: float | None) -> tuple[list[Any], list[int]] | None:
         """Sıradaki çerçeveyi döndürür; süre dolunca ya da bağlantı kapanınca None."""
-        while not self._closed:
+        while True:
+            with self._state_lock:
+                if self._closed:
+                    break
             try:
                 raw = self._reader.read(self._sock)
                 if raw is not None:
@@ -178,23 +191,31 @@ class Canvas:
                         raise
                     return msg, fds
             except EOFError:
+                self._reader.close()
                 self._mark_closed()
                 break
             except (ProtocolError, DecodeError) as err:
+                self._reader.close()
                 self._mark_closed()
                 raise ProtocolError(f"bozuk çerçeve: {err}") from err
             left = None if deadline is None else max(0.0, deadline - time.monotonic())
-            ready, _, _ = select.select([self._sock], [], [], left)
+            # `_wake[0]` eklenmez: bekleyen olay varken acquire() `_pump()` çağırır.
+            poller = select.poll()
+            poller.register(self._sock, select.POLLIN)
+            timeout_ms = None if left is None else math.ceil(left * 1000)
+            ready = poller.poll(timeout_ms)
             if not ready and deadline is not None and time.monotonic() >= deadline:
                 return None
         return None
 
     def _pump(self, deadline: float | None) -> bool:
         """Bir çerçeve işler; işlenecek bir şey gelmediyse False."""
-        was_closed = self._closed
+        with self._state_lock:
+            was_closed = self._closed
         frame = self._read_frame(deadline)
         if frame is None:
-            return self._closed and not was_closed
+            with self._state_lock:
+                return self._closed and not was_closed
         msg, fds = frame
         try:
             self._dispatch(msg, fds)
@@ -209,12 +230,17 @@ class Canvas:
         return True
 
     def _mark_closed(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._free.clear()
-            self._queue(E.Close())
+        with self._state_lock:
+            if not self._closed:
+                self._closed = True
+                self._free.clear()
+                self._queue_locked(E.Close())
 
     def _queue(self, event: E.Event) -> None:
+        with self._state_lock:
+            self._queue_locked(event)
+
+    def _queue_locked(self, event: E.Event) -> None:
         self._events.append(event)
         if self._wake is not None:
             try:
@@ -373,27 +399,32 @@ class Canvas:
 
     def fileno(self) -> int:
         """Bekleyen olay varken okunabilir olan FD (`asyncio` `add_reader` için)."""
-        if self._epoll is None:
-            raise CanvasClosed("canvas kapalı")
-        return self._epoll.fileno()
+        with self._state_lock:
+            if self._epoll is None:
+                raise CanvasClosed("canvas kapalı")
+            return self._epoll.fileno()
 
     def poll(self, timeout: float | None = 0.0) -> E.Event | None:
         """Sıradaki olayı döndürür; `timeout` saniyede gelmezse None."""
-        if self._disposed:
-            return None
         deadline = None if timeout is None else time.monotonic() + timeout
-        while not self._events and not self._closed:
+        while True:
+            with self._state_lock:
+                if self._disposed:
+                    return None
+                if self._events or self._closed:
+                    break
             if not self._pump(deadline):
                 break
-        if not self._events:
-            return None
-        event = self._events.popleft()
-        if not self._events and self._wake is not None:
-            try:
-                os.read(self._wake[0], 65536)
-            except BlockingIOError:
-                pass
-        return event
+        with self._state_lock:
+            if self._disposed or not self._events:
+                return None
+            event = self._events.popleft()
+            if not self._events and self._wake is not None:
+                try:
+                    os.read(self._wake[0], 65536)
+                except BlockingIOError:
+                    pass
+            return event
 
     def events(self) -> Iterator[E.Event]:
         """Olayları bekleyerek verir; `close` olayından sonra biter."""
@@ -413,15 +444,25 @@ class Canvas:
         while not self._disposed:
             event = self.poll(0)
             if event is None:
-                if self._closed:
-                    return
                 ready = loop.create_future()
-                fd = self.fileno()
-                loop.add_reader(fd, lambda f=ready: f.done() or f.set_result(None))
+                with self._state_lock:
+                    if self._disposed or self._epoll is None:
+                        return
+                    if self._events:
+                        continue
+                    if self._closed:
+                        return
+                    fd = self._epoll.fileno()
+                    waiter = (loop, fd, ready)
+                    loop.add_reader(fd, lambda f=ready: f.done() or f.set_result(None))
+                    self._waiters.append(waiter)
                 try:
                     await ready
                 finally:
-                    loop.remove_reader(fd)
+                    with self._state_lock:
+                        if waiter in self._waiters:
+                            self._waiters.remove(waiter)
+                            loop.remove_reader(fd)
                 continue
             yield event
             if isinstance(event, E.Close):
@@ -447,23 +488,42 @@ class Canvas:
 
     @property
     def closed(self) -> bool:
-        return self._closed or self._disposed
+        with self._state_lock:
+            return self._closed or self._disposed
 
     def close(self) -> None:
         """Eşlemeleri ve FD'leri bırakır; yinelenebilir."""
-        if self._disposed:
-            return
-        self._disposed = True
+        # Kilitler iç içe alınmaz: _send() ile kilit sırası döngüsü oluşmaz.
+        with self._state_lock:
+            if self._disposed:
+                return
+            self._disposed = True
+            self._closed = True
+            waiters = self._waiters[:]
+            self._waiters.clear()
+            epoll = self._epoll
+            self._epoll = None
+            wake = self._wake
+            self._wake = None
+            self._free.clear()
+        for loop, fd, ready in waiters:
+            loop.remove_reader(fd)
+            if not ready.done():
+                ready.set_result(None)
+        if epoll is not None:
+            epoll.close()
+        if wake is not None:
+            for fd in wake:
+                os.close(fd)
+        # Bloklu send_frame() 5 sn beklemeden uyansın.
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        with self._send_lock:
+            self._sock.close()
         self._drop_buffers()
         self._reader.close()
-        if self._epoll is not None:
-            self._epoll.close()
-            self._epoll = None
-        if self._wake is not None:
-            for fd in self._wake:
-                os.close(fd)
-            self._wake = None
-        self._sock.close()
 
     def __enter__(self) -> Canvas:
         return self

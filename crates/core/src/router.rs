@@ -136,6 +136,7 @@ pub struct InputRouter {
     /// Son bilinen pencere konumu; düğme olayları konum taşımaz.
     pointer: Point,
     last_hover: Option<InputTarget>,
+    pointer_inside: bool,
 }
 
 impl Default for InputRouter {
@@ -163,6 +164,7 @@ impl InputRouter {
             gesture: None,
             pointer: Point::default(),
             last_hover: None,
+            pointer_inside: false,
         }
     }
 
@@ -325,7 +327,9 @@ impl InputRouter {
                     Vec::new()
                 }
             }
-            PlatformEvent::Resize { .. } | PlatformEvent::CloseRequested => Vec::new(),
+            PlatformEvent::Modifiers(_)
+            | PlatformEvent::Resize { .. }
+            | PlatformEvent::CloseRequested => Vec::new(),
         }
     }
 
@@ -568,8 +572,18 @@ impl InputRouter {
 
     fn handle_pointer(&mut self, event: PointerEvent, hit: Option<Hit>) -> Vec<Route> {
         let mut routes = Vec::new();
-        if let PointerEvent::Motion { position } = event {
-            self.pointer = position;
+        match event {
+            PointerEvent::Motion { position } => {
+                self.pointer = position;
+                self.pointer_inside = true;
+            }
+            PointerEvent::Scroll { .. } | PointerEvent::Button { pressed: true, .. } => {
+                self.pointer_inside = true;
+            }
+            PointerEvent::Leave => {
+                self.pointer_inside = false;
+            }
+            PointerEvent::Button { pressed: false, .. } => {}
         }
         if let Some(mut g) = self.gesture {
             match event {
@@ -727,10 +741,34 @@ impl InputRouter {
                     grab.buttons.retain(|b| *b != button);
                     let target = grab.target;
                     let local = grab.last_local;
-                    if grab.buttons.is_empty() {
+                    let ungrabbed = grab.buttons.is_empty();
+                    if ungrabbed {
                         self.pointer_grab = None;
                     }
                     routes.push(pointer_route(target, local, event));
+                    if ungrabbed && !self.pointer_inside {
+                        if let InputTarget::Image(key) = target
+                            && self.wants_pointer(key.owner.id)
+                        {
+                            routes.push(Route::SurfacePointer {
+                                target: key,
+                                local: Point::default(),
+                                event: PointerEvent::Leave,
+                            });
+                        }
+                        self.last_hover = None;
+                    } else if ungrabbed
+                        && let InputTarget::Image(key) = target
+                        && self.canvas_input.contains(&key.owner.id)
+                        && hit.map(|h| h.target) != Some(InputTarget::Image(key))
+                    {
+                        routes.push(Route::SurfacePointer {
+                            target: key,
+                            local: Point::default(),
+                            event: PointerEvent::Leave,
+                        });
+                        self.last_hover = hit.map(|h| h.target);
+                    }
                 }
             }
             PointerEvent::Motion { .. } | PointerEvent::Scroll { .. } => {
@@ -770,6 +808,16 @@ impl InputRouter {
                             }
                         }
                     }
+                } else if let Some(InputTarget::Image(prev)) = self.last_hover.take()
+                    && self.canvas_input.contains(&prev.owner.id)
+                {
+                    routes.push(Route::SurfacePointer {
+                        target: prev,
+                        local: Point::default(),
+                        event: PointerEvent::Leave,
+                    });
+                } else {
+                    self.last_hover = None;
                 }
             }
             PointerEvent::Leave => {
@@ -1400,5 +1448,123 @@ mod tests {
 
         router.remove_surface(canvas.owner.id);
         assert!(!router.canvas_input.contains(&canvas.owner.id));
+    }
+
+    #[test]
+    fn input_canvas_leave_on_motion_to_empty_area() {
+        let mut router = InputRouter::new();
+        let canvas = img_key(6);
+        router.set_surface_kind(canvas.owner.id, SurfaceKind::Canvas);
+        router.set_canvas_input(canvas.owner.id);
+        let hit = Some(Hit {
+            target: InputTarget::Image(canvas),
+            local: Point { x: 10.0, y: 10.0 },
+        });
+        let motion = |x| {
+            PlatformEvent::Pointer(PointerEvent::Motion {
+                position: Point { x, y: 10.0 },
+            })
+        };
+        let leave = Route::SurfacePointer {
+            target: canvas,
+            local: Point::default(),
+            event: PointerEvent::Leave,
+        };
+
+        let PlatformEvent::Pointer(entered) = motion(10.0) else {
+            unreachable!()
+        };
+        assert_eq!(
+            router.handle(&motion(10.0), hit),
+            vec![Route::SurfacePointer {
+                target: canvas,
+                local: Point { x: 10.0, y: 10.0 },
+                event: entered,
+            }]
+        );
+        assert_eq!(router.handle(&motion(500.0), None), vec![leave]);
+        assert!(router.handle(&motion(510.0), None).is_empty());
+    }
+
+    #[test]
+    fn input_canvas_leave_deferred_until_ungrab_outside_window() {
+        let mut router = InputRouter::new();
+        let canvas = img_key(7);
+        router.set_surface_kind(canvas.owner.id, SurfaceKind::Canvas);
+        router.set_canvas_input(canvas.owner.id);
+        let hit = Some(Hit {
+            target: InputTarget::Image(canvas),
+            local: Point { x: 4.0, y: 5.0 },
+        });
+        let motion = |x| {
+            PlatformEvent::Pointer(PointerEvent::Motion {
+                position: Point { x, y: 5.0 },
+            })
+        };
+        let surface = |local, event| Route::SurfacePointer {
+            target: canvas,
+            local,
+            event,
+        };
+        let at = Point { x: 4.0, y: 5.0 };
+
+        router.handle(&motion(4.0), hit);
+        let PlatformEvent::Pointer(down) = left_click(true) else {
+            unreachable!()
+        };
+        assert_eq!(
+            router.handle(&left_click(true), hit),
+            vec![surface(at, down)]
+        );
+        assert!(
+            router
+                .handle(&PlatformEvent::Pointer(PointerEvent::Leave), None)
+                .is_empty()
+        );
+        let PlatformEvent::Pointer(up) = left_click(false) else {
+            unreachable!()
+        };
+        assert_eq!(
+            router.handle(&left_click(false), None),
+            vec![
+                surface(at, up),
+                surface(Point::default(), PointerEvent::Leave)
+            ]
+        );
+        assert!(router.handle(&motion(900.0), None).is_empty());
+    }
+
+    #[test]
+    fn input_canvas_leave_on_ungrab_over_other_target() {
+        let mut router = InputRouter::new();
+        let canvas = img_key(8);
+        router.set_surface_kind(canvas.owner.id, SurfaceKind::Canvas);
+        router.set_canvas_input(canvas.owner.id);
+        let hit = Some(Hit {
+            target: InputTarget::Image(canvas),
+            local: Point { x: 2.0, y: 3.0 },
+        });
+        let grid = Some(Hit {
+            target: InputTarget::Grid(GridId(3)),
+            local: Point { x: 1.0, y: 1.0 },
+        });
+        let surface = |local, event| Route::SurfacePointer {
+            target: canvas,
+            local,
+            event,
+        };
+        let at = Point { x: 2.0, y: 3.0 };
+
+        router.handle(&left_click(true), hit);
+        let PlatformEvent::Pointer(up) = left_click(false) else {
+            unreachable!()
+        };
+        assert_eq!(
+            router.handle(&left_click(false), grid),
+            vec![
+                surface(at, up),
+                surface(Point::default(), PointerEvent::Leave)
+            ]
+        );
     }
 }
