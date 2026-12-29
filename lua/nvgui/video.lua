@@ -338,7 +338,7 @@ local function cleanup_session(session)
   restore_fullscreen_state(session)
   restore_winbars(session)
   if session.player then
-    pcall(session.player.close, session.player)
+    pcall(session.player.close, session.player, { wiping = session.wiping })
     session.player = nil
   end
   if session.surface and vim.api.nvim_buf_is_valid(session.surface.buf) then
@@ -488,6 +488,13 @@ local function install_autocmds(session)
   })
 
   if session.backend == "ffmpeg" then
+    vim.api.nvim_buf_attach(buf, false, {
+      on_detach = function()
+        vim.schedule(function()
+          if not session.closed and not vim.api.nvim_buf_is_valid(buf) then cleanup_session(session) end
+        end)
+      end,
+    })
     vim.api.nvim_create_autocmd("VimLeavePre", {
       group = augroup,
       callback = function() cleanup_session(session) end,
@@ -831,6 +838,7 @@ function M.open(items, opts)
     session.playlist = type(val) == "table" and val or {}
   end)
   p:on("file-loaded", function()
+    if backend == "ffmpeg" then session.path = p._resume.path end
     session.failed = nil
     session.ended = false
     apply_winbar(session)
@@ -845,6 +853,7 @@ function M.open(items, opts)
         path = vim.fn.fnamemodify(item.filename, ":t")
       end
     end
+    path = path:gsub("%c", " ")
     session.failed = path
     notify_err("video açılamadı: " .. path .. " (" .. tostring(msg.file_error or "bilinmeyen hata") .. ")")
     apply_winbar(session)

@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use nvgui_core::{
     frame::{AlphaMode, PixelFormat},
-    geometry::Size,
+    geometry::{PixelRect, Size},
 };
 use nvgui_ipc::client::{CanvasClient, ClientError, Event};
 use serde_json::{Value, json};
@@ -67,7 +67,12 @@ impl Screen {
                     }
                 }
             }
-            slot.present(Vec::new())?;
+            slot.present(vec![PixelRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }])?;
             self.dirty = false;
         }
         Ok(())
@@ -89,6 +94,7 @@ struct Movie {
     gain: f64,
     restart: Option<Instant>,
     resize: Option<Instant>,
+    replacement: Option<Decoder>,
     first: bool,
     running: bool,
     ended: bool,
@@ -143,6 +149,7 @@ impl Movie {
             gain,
             restart: None,
             resize: None,
+            replacement: None,
             first: true,
             running: false,
             ended: false,
@@ -170,6 +177,7 @@ impl Movie {
         self.running = false;
         self.back = None;
         self.previous = None;
+        self.replacement = None;
         self.clock.reset(pos);
         self.ended = false;
         self.restart = Some(Instant::now() + delay);
@@ -215,11 +223,11 @@ impl Movie {
                 self.clock.paused = true;
                 self.audio = None;
                 self.running = false;
-                if self.restart.is_none() {
+                if self.restart.is_none() && self.info.video && !self.info.cover {
                     if dir < 0 {
                         self.schedule((self.last_pts - 0.5).max(0.), Duration::ZERO);
                         self.back = Some(self.last_pts);
-                    } else {
+                    } else if self.decoder.is_some() {
                         self.first = true;
                         self.ended = false;
                     }
@@ -256,7 +264,7 @@ impl Movie {
                 self.schedule(now, MS * 35);
             }
         }
-        if self.back.is_none() {
+        if self.back.is_none() && self.restart.is_none() {
             self.position(c)?;
         }
         Ok(())
@@ -284,6 +292,60 @@ impl Movie {
         }
         Ok(())
     }
+    fn resize_video(&mut self, size: Size) -> Result<Option<Duration>> {
+        if let Some(at) = self.resize
+            && self.probe.is_none()
+        {
+            let delay = at.saturating_duration_since(Instant::now());
+            if !delay.is_zero() {
+                return Ok(Some(delay));
+            }
+            self.resize = None;
+            if self.info.video {
+                if self.clock.paused || self.ended || self.info.cover {
+                    self.decode(size, self.last_pts)?;
+                } else {
+                    // Yeni çözünürlük saati yakalayana kadar eski akışı göstermeye devam et.
+                    self.replacement = Some(Decoder::start(
+                        &self.path,
+                        self.last_pts,
+                        size,
+                        self.options,
+                    )?);
+                }
+            }
+        }
+        if let Some(dec) = &self.replacement {
+            if self.clock.paused || self.ended {
+                self.replacement = None;
+                self.decode(size, self.last_pts)?;
+            } else if dec.started.elapsed() > Duration::from_secs(10) {
+                eprintln!("Yeni çözünürlük zaman aşımına uğradı");
+                self.replacement = None;
+            } else {
+                for _ in 0..8 {
+                    match dec.rx.try_recv() {
+                        Ok(frame) => {
+                            let frame = frame?;
+                            if frame.pts + 0.00001 < self.last_pts {
+                                continue;
+                            }
+                            self.next = Some(frame);
+                            self.decoder = self.replacement.take();
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            eprintln!("Yeni çözünürlükte kare yok");
+                            self.replacement = None;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
     fn tick(
         &mut self,
         screen: &mut Screen,
@@ -305,6 +367,7 @@ impl Movie {
                         self.decoder = None;
                         self.first = false;
                         screen.show(Picture {
+                            recycle: None,
                             pts: 0.,
                             size,
                             pixels: vec![0; size.width as usize * size.height as usize * 4],
@@ -326,22 +389,7 @@ impl Movie {
             self.resize = None;
             self.decode(size, self.clock.pos)?;
         }
-        let mut wait = None;
-        if let Some(t) = self.resize {
-            if Instant::now() >= t {
-                self.resize = None;
-                if self.info.video && self.probe.is_none() {
-                    let pos = if self.ended || self.clock.paused {
-                        self.last_pts
-                    } else {
-                        self.clock.pos
-                    };
-                    self.decode(size, pos)?;
-                }
-            } else {
-                wait = Some(t.saturating_duration_since(Instant::now()));
-            }
-        }
+        let mut wait = self.resize_video(size)?;
         if self.running {
             let elapsed = match &mut self.audio {
                 Some(a) => match a.time() {
@@ -370,6 +418,11 @@ impl Movie {
                     match dec.rx.try_recv() {
                         Ok(frame) => self.next = Some(frame?),
                         Err(TryRecvError::Empty) => {
+                            if self.first && self.options.hw && dec.started.elapsed() > MS * 500 {
+                                self.options.hw = false;
+                                self.decode(size, self.clock.pos)?;
+                                return Ok(Some(MS * 3));
+                            }
                             ensure!(
                                 !self.first || dec.started.elapsed() < Duration::from_secs(15),
                                 "ilk kare zaman aşımı"
@@ -378,7 +431,7 @@ impl Movie {
                             break;
                         }
                         Err(TryRecvError::Disconnected) => {
-                            if self.probe.is_some() {
+                            if self.probe.is_some() && !self.options.hw {
                                 return Ok(Some(MS * 3));
                             }
                             let failed = dec.jobs.failed()?;
@@ -386,12 +439,25 @@ impl Movie {
                             if self.first || failed {
                                 if self.options.hw {
                                     self.options.hw = false;
+                                    self.emit(c, "warning", json!("Yazılımsal çözücüye geçildi"))?;
                                 } else if self.options.hdr {
                                     self.options.hdr = false;
+                                    self.emit(
+                                        c,
+                                        "warning",
+                                        json!("HDR ton eşleme kullanılamıyor"),
+                                    )?;
                                 } else if self.options.sub.take().is_some() {
                                     self.emit(c, "warning", json!("Altyazı açılamadı"))?;
                                 } else if self.first && self.clock.pos > 0. && !failed {
                                     self.first = false;
+                                    self.back = None;
+                                    if let Some(prev) = self.previous.take() {
+                                        self.clock.reset(prev.pts);
+                                        self.last_pts = prev.pts;
+                                        screen.show(prev);
+                                        self.position(c)?;
+                                    }
                                     break;
                                 } else {
                                     anyhow::bail!("görüntü çözülemedi");
@@ -412,6 +478,13 @@ impl Movie {
                         wait = Some(MS);
                         continue;
                     }
+                    // Uzun aralıklı VFR kayıtta önceki kare yarım saniyeden de eski olabilir.
+                    if self.previous.is_none() && self.clock.pos > 0. {
+                        let start = (target - 2. * (target - self.clock.pos).max(0.5)).max(0.);
+                        self.clock.reset(start);
+                        self.decode(size, start)?;
+                        return Ok(Some(MS * 3));
+                    }
                     self.back = None;
                     if let Some(prev) = self.previous.take() {
                         self.next = Some(picture);
@@ -424,13 +497,23 @@ impl Movie {
                     wait = Some(Duration::from_secs_f64(delay.min(0.05)));
                     break;
                 }
-                if !self.first && delay < -0.040 && !self.info.cover {
-                    self.drops += 1;
-                    continue;
+                if !self.first
+                    && delay < -0.040
+                    && !self.info.cover
+                    && let Ok(next) = dec.rx.try_recv()
+                {
+                    self.next = Some(next?);
+                    if self.next.as_ref().is_some_and(|p| p.pts <= self.clock.pos) {
+                        self.drops += 1;
+                        continue;
+                    }
                 }
                 self.last_pts = picture.pts;
                 if self.first && self.clock.paused && !self.info.cover && !self.ended {
                     self.clock.reset(picture.pts);
+                }
+                if screen.dirty && screen.visible && !self.first {
+                    self.drops += 1;
                 }
                 screen.show(picture);
                 if self.first {
@@ -443,7 +526,7 @@ impl Movie {
                 }
             }
         }
-        if self.probe.is_some() || self.first {
+        if self.probe.is_some() || self.first || self.replacement.is_some() {
             return Ok(Some(wait.unwrap_or(MS * 3).min(MS * 3)));
         }
         if self.clock.paused || self.ended {
@@ -520,6 +603,7 @@ fn live(hw: bool) -> Result<()> {
                     screen.size = sz;
                     screen.dirty = true;
                     if let Some(m) = &mut movie {
+                        m.replacement = None;
                         m.resize = Some(Instant::now() + MS * 150);
                     }
                 }
@@ -532,7 +616,10 @@ fn live(hw: bool) -> Result<()> {
                         continue;
                     }
                 };
-                if matches!(r.cmd, Command::Open { .. }) && r.id > id {
+                if matches!(r.cmd, Command::Open { .. }) {
+                    if r.id <= id {
+                        continue;
+                    }
                     id = r.id;
                     let seq = r.seq;
                     movie = None;

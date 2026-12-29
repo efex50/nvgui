@@ -110,6 +110,7 @@ function Player:on(event, fn)
 end
 
 function Player:observe(prop, fn)
+  if self.props[prop] ~= nil then fn(self.props[prop], prop) end
   return self:on("prop:" .. prop, fn)
 end
 
@@ -126,13 +127,14 @@ end
 function Player:send(cmd)
   self.seq = self.seq + 1
   local raw = vim.json.encode({ v = 1, id = self.id, seq = self.seq, cmd = cmd })
-  if #raw > limit then return false end
+  if #raw > limit then warn("ileti fazla uzun") return false end
   if self.state == "baslatiliyor" then
-    if #self.queue >= 128 then return false end
+    if #self.queue >= 128 then warn("komut kuyruğu dolu") return false end
     table.insert(self.queue, raw)
     return true
   end
-  return self.surface:send(raw)
+  if not self.surface:send(raw) then warn("üreticiye ulaşılamadı") return false end
+  return true
 end
 
 function Player:load(index, restart)
@@ -177,6 +179,7 @@ end
 
 function Player:move(delta, automatic)
   local p = self.props
+  if not self.index then return false end
   local index = self.index + delta
   if automatic and p["loop-file"] == "inf" then index = self.index end
   if p["loop-playlist"] == "inf" then index = (index - 1) % #p.playlist + 1 end
@@ -222,7 +225,6 @@ function Player:receive(raw)
       if not self.surface:send(msg) then warn("üreticiye ulaşılamadı") break end
     end
     self.queue = {}
-    self:update("volume", self.props.volume)
     self:emit("connected", {})
     return
   end
@@ -271,6 +273,7 @@ function Player:apply(prop, value)
     local kind = prop == "aid" and "audio" or "sub"
     if value == "no" then value = false end
     if value ~= false and not vim.iter(p["track-list"]):any(function(t) return t.type == kind and t.id == value end) then return false end
+    if prop == "sid" and value then self:update("sub-visibility", true) end
     self:select(prop, value)
     if prop == "aid" then return self:send({ audio = value or 0 }) end
     return self:send({ subtitle = p["sub-visibility"] and value or 0 })
@@ -354,12 +357,15 @@ function Player:set(prop, value, cb)
   return self:command({ "set_property", prop, value }, cb)
 end
 
-function Player:close()
+function Player:close(opts)
   if self.state == "kapali" then return end
   self.state = "kapali"
   save(self)
   self:emit("state", self.state)
   self.queue, self.listeners = {}, {}
+  if not (opts and opts.wiping) and vim.api.nvim_buf_is_valid(self.surface.buf) then
+    self.surface:close()
+  end
 end
 
 function M.new(opts)
@@ -371,6 +377,13 @@ function M.new(opts)
   }, Player)
   self.surface = canvas.new({ name = opts.name, placement = opts.placement,
     argv = { "nvgui-video", "--hwaccel", opts.hwaccel or "none" } })
+  require("nvgui.lifecycle").on(self.surface.buf, "restart", function()
+    if self.state == "kapali" then return end
+    local paused = self.props.pause
+    self.state = "baslatiliyor"
+    self:load(self.index)
+    if paused then self:set("pause", true) end
+  end)
   self.surface:on("message", function(raw) self:receive(raw) end)
   self.surface:on("exit", function()
     if self.state ~= "kapali" then

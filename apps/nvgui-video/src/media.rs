@@ -7,6 +7,7 @@ use nvgui_core::geometry::Size;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read},
+    os::{fd::OwnedFd, unix::net::UnixStream},
     process::Stdio,
     sync::mpsc::{self, Receiver},
     time::Instant,
@@ -27,7 +28,6 @@ pub struct Info {
     pub bitmap: Vec<bool>,
     pub tracks: Vec<Value>,
     pub chapters: Vec<Value>,
-    pub size: Size,
 }
 
 fn label(v: &Value) -> String {
@@ -66,10 +66,6 @@ impl Info {
                         s["color_transfer"].as_str(),
                         Some("smpte2084" | "arib-std-b67")
                     );
-                    info.size = Size {
-                        width: s["width"].as_u64().unwrap_or_default().min(8192) as u32,
-                        height: s["height"].as_u64().unwrap_or_default().min(8192) as u32,
-                    };
                     continue;
                 }
                 Some("audio") => {
@@ -106,7 +102,7 @@ impl Probe {
     pub fn start(path: &str) -> Result<Self> {
         let mut jobs = Jobs::default();
         let mut cmd = process::command("ffprobe");
-        cmd.args(["-v","error","-show_entries","format=duration:stream=codec_type,codec_name,width,height,color_transfer:stream_tags=language,title:stream_disposition=attached_pic:chapter=start_time:chapter_tags=title","-of","json"]);
+        cmd.args(["-v","error","-show_entries","format=duration:stream=codec_type,codec_name,color_transfer:stream_tags=language,title:stream_disposition=attached_pic:chapter=start_time:chapter_tags=title","-of","json"]);
         process::source(&mut cmd, path);
         let stdout = jobs
             .spawn(&mut cmd)?
@@ -131,6 +127,16 @@ pub struct Picture {
     pub pts: f64,
     pub pixels: Vec<u8>,
     pub size: Size,
+    pub recycle: Option<mpsc::SyncSender<Vec<u8>>>,
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.recycle {
+            // Çözücü değiştiyse veya iki yedek de hazırsa bellek serbest kalır.
+            let _ = tx.try_send(std::mem::take(&mut self.pixels));
+        }
+    }
 }
 
 pub struct Decoder {
@@ -187,7 +193,10 @@ fn filters(path: &str, pos: f64, size: Size, opt: Options) -> String {
     )
 }
 
-pub const CAPACITY: usize = 2;
+type FrameResult = Result<Picture>;
+fn frame_queue() -> (mpsc::SyncSender<FrameResult>, Receiver<FrameResult>) {
+    mpsc::sync_channel(2)
+}
 impl Decoder {
     pub fn start(path: &str, pos: f64, size: Size, opt: Options) -> Result<Self> {
         let started = Instant::now();
@@ -236,8 +245,12 @@ impl Decoder {
             "pipe:1",
         ])
         .stderr(Stdio::piped());
+        // Küçük sistem borularında 4K kare başına binlerce uyanmayı önle.
+        let (mut out, writer) = UnixStream::pair()?;
+        rustix::net::sockopt::set_socket_send_buffer_size(&writer, 1024 * 1024)?;
+        cmd.stdout(OwnedFd::from(writer));
         let c = jobs.spawn(&mut cmd)?;
-        let mut out = c.stdout.take().context("görüntü kanalı yok")?;
+        drop(cmd);
         let err = c.stderr.take().context("zaman kanalı yok")?;
         let (stamps, pts) = mpsc::sync_channel(8);
         jobs.run(move || {
@@ -266,27 +279,27 @@ impl Decoder {
                 }
             }
         })?;
-        let (tx, rx) = mpsc::sync_channel(CAPACITY);
+        let (tx, rx) = frame_queue();
+        let (recycle, spare) = mpsc::sync_channel(2);
         jobs.run(move || {
             let count = size.width as usize * size.height as usize;
-            loop {
-                let mut pixels = vec![0; if opt.yuv { count * 3 / 2 } else { count * 4 }];
-                let result = (|| -> Result<Picture> {
-                    let micros = pts.recv().context("zaman damgası eksik")?;
-                    out.read_exact(&mut pixels)?;
-                    if opt.yuv {
-                        pixels = convert(&pixels, size);
-                    }
-                    Ok(Picture {
-                        pts: pos + micros.max(0) as f64 / 1e6,
-                        pixels,
-                        size,
-                    })
-                })();
-                if result.is_err() {
+            let bytes = if opt.yuv { count * 3 / 2 } else { count * 4 };
+            while let Ok(micros) = pts.recv() {
+                let mut pixels = spare.try_recv().unwrap_or_else(|_| vec![0; bytes]);
+                if let Err(e) = out.read_exact(&mut pixels) {
+                    let _ = tx.send(Err(e.into()));
                     break;
                 }
-                if tx.send(result).is_err() {
+                if opt.yuv {
+                    pixels = convert(&pixels, size);
+                }
+                let picture = Picture {
+                    pts: pos + micros.max(0) as f64 / 1e6,
+                    pixels,
+                    size,
+                    recycle: (!opt.yuv).then(|| recycle.clone()),
+                };
+                if tx.send(Ok(picture)).is_err() {
                     break;
                 }
             }
@@ -329,8 +342,22 @@ mod tests {
     }
     #[test]
     fn bounded_frames() {
-        let (tx, _rx) = mpsc::sync_channel(CAPACITY);
-        assert!(tx.try_send(1).is_ok() && tx.try_send(2).is_ok());
-        assert!(matches!(tx.try_send(3), Err(mpsc::TrySendError::Full(3))));
+        let (tx, _rx) = frame_queue();
+        let frame = || {
+            Ok(Picture {
+                pts: 1.,
+                size: Size {
+                    width: 1,
+                    height: 1,
+                },
+                pixels: vec![0; 4],
+                recycle: None,
+            })
+        };
+        assert!(tx.try_send(frame()).is_ok() && tx.try_send(frame()).is_ok());
+        assert!(matches!(
+            tx.try_send(frame()),
+            Err(mpsc::TrySendError::Full(_))
+        ));
     }
 }
