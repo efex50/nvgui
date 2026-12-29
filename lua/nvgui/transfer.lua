@@ -34,8 +34,25 @@ local function warn(msg)
   vim.notify("nvgui: " .. msg, vim.log.levels.WARN)
 end
 
+--- Uzakta çalışan uygulama (`:Nvgui remote`) izin yoksa panodan ve bırakmadan yalıtılır.
+local function isolated(entry)
+  return entry ~= nil and entry.remote == true and not require("nvgui").get_config().clipboard.remote
+end
+
+function M.isolate(buf)
+  if isolated(lifecycle.get(buf)) then
+    sync.notify("transfer", { op = "isolate", buf = buf })
+  end
+end
+
 function M.on_attach()
   require("nvgui.clipboard").install(sync.get_chan, vim.env.SSH_CONNECTION ~= nil)
+  -- Yeni GUI süreci yalıtımı bilmez; yüzeyleri devraldıktan sonra yeniden söylenir.
+  vim.schedule(function()
+    for _, surface in ipairs(lifecycle.get_surfaces()) do
+      M.isolate(surface.buf)
+    end
+  end)
 end
 
 local function app_name(entry)
@@ -60,6 +77,9 @@ end
 function M.paste(buf, register)
   if not sync.is_attached() then
     return warn("GUI bağlı değil")
+  end
+  if isolated(lifecycle.get(buf)) then
+    return warn("uzak uygulamayla pano paylaşımı kapalı (setup({ clipboard = { remote = true } }))")
   end
   local text = vim.fn.getreg(register, 1)
   if type(text) ~= "string" or text == "" then

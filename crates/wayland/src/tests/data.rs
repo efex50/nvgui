@@ -782,3 +782,42 @@ fn fullscreen_requests_are_reported_and_confirmed() {
     rig.handle.send(WaylandCmd::Fullscreen(sref(1, 0), false));
     a.until("sunucudan çıkış", |s| !s.fullscreen);
 }
+
+#[test]
+fn isolated_remote_app_neither_gets_nor_publishes_clipboard() {
+    let mut rig = Rig::new("clip-isolated");
+    let mut a = rig.client(1);
+    rig.handle.send(WaylandCmd::Isolate(sref(1, 0)));
+    rig.handle
+        .send(WaylandCmd::Data(Data::Offer(3, vec![TEXT.into()])));
+    rig.focus(1, &mut a);
+    for _ in 0..10 {
+        a.sync();
+    }
+    assert!(
+        a.state.selection.is_none(),
+        "masaüstü seçimi uzak uygulamaya gitti"
+    );
+    rig.settle();
+    rig.events.clear();
+    let _source = a.copy(&[TEXT], Serve::All(Arc::new(b"uzaktan".to_vec())));
+    rig.settle();
+    assert!(
+        !rig.events
+            .iter()
+            .any(|ev| matches!(ev, WaylandEvent::Data(Data::Offer(..)))),
+        "uzak uygulamanın kopyası dışarı bildirildi"
+    );
+    rig.handle.send(WaylandCmd::Drag(
+        8,
+        key(sref(1, 0)),
+        Point { x: 5.0, y: 5.0 },
+    ));
+    let yes = rig.event("ret", |ev| match ev {
+        WaylandEvent::Data(Data::Accept(8, yes)) => Some(*yes),
+        _ => None,
+    });
+    assert!(!yes);
+    a.sync();
+    assert!(a.state.drag.is_none());
+}

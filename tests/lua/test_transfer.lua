@@ -110,6 +110,22 @@ nvgui.setup({ clipboard = { remote = true } })
 assert(nvgui.get_config().clipboard.remote == true)
 step("yapıştırma: yazmaç, uçbirim tuşu, ayar")
 
+-- Uzak uygulama izin yoksa yalıtılır.
+nvgui.setup({ clipboard = { remote = false } })
+sent = {}
+local far = wayland.spawn({ argv = { "far" }, placement = "current", deferred = true, remote = true })
+far:start({ "far" })
+assert(#transfers("isolate") == 1 and transfers("isolate")[1].payload.buf == far.buf)
+transfer.paste(far.buf, '"')
+assert(#transfers("paste") == 0 and warnings[#warnings]:find("kapalı"), "uzak uygulamaya yapıştırıldı")
+nvgui.setup({ clipboard = { remote = true } })
+far:start({ "far" })
+assert(#transfers("isolate") == 1)
+far:close()
+vim.api.nvim_set_current_buf(app.buf)
+sent = {}
+step("uzak uygulama: izinsiz pano yok, izinle var")
+
 -- Düzenleme tuşları sessiz --------------------------------------------------------
 vim.api.nvim_set_current_buf(app.buf)
 local before = vim.api.nvim_buf_get_lines(app.buf, 0, -1, false)

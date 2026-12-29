@@ -133,6 +133,7 @@ pub(crate) fn run_loop(
             let mut arm_timer = false;
             for cmd in cmd_queue.drain(..) {
                 match cmd {
+                    WaylandCmd::Isolate(owner) => state.isolate(owner),
                     WaylandCmd::Data(data) => state.selection(data),
                     WaylandCmd::Paste(owner, shift) => state.paste(owner, shift),
                     WaylandCmd::Drag(id, key, p) => state.drag(id, key, p),

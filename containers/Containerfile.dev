@@ -15,4 +15,6 @@ RUN mkdir -p /opt/nvim-plugins \
     && git clone --depth 1 https://github.com/nvim-telescope/telescope.nvim /opt/nvim-plugins/telescope.nvim
 # sway'in cap_sys_nice işareti yetkisiz konteynerde exec'i engeller; test için gerekmez.
 RUN setcap -r /usr/bin/sway
+# Uzak ses testi: iki ayrı ses sunucusu.
+RUN dnf -y install --setopt=install_weak_deps=False pipewire pipewire-pulseaudio wireplumber pulseaudio-utils && dnf clean all
 WORKDIR /work

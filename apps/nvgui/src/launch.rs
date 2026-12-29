@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use rustix::fs::{FlockOperation, flock};
 
 use crate::cli::{SessionArgs, SessionMode, validate_session_name};
-use crate::{headless, relay};
+use crate::{audio, headless, relay};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -84,9 +84,12 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
     }
     let paths = SessionPaths::new(&args.name)?;
     if args.mode == SessionMode::Headless {
-        return headless::run(args, &paths);
+        let name = args.name.clone();
+        let result = headless::run(args, &paths);
+        audio::release(&name);
+        return result;
     }
-    if let SessionMode::Relay(version) = &args.mode {
+    if let SessionMode::Relay { version, audio } = &args.mode {
         if *version != relay::version() {
             return Ok(ExitCode::from(relay::EXIT_VERSION));
         }
@@ -96,7 +99,7 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
             eprintln!("nvgui: {err:#}");
             return Ok(ExitCode::from(relay::EXIT_START_FAILED));
         }
-        return relay::run(&paths.present);
+        return relay::run(&paths.present, audio.then_some(&args.name));
     }
     if paths.is_running() {
         if !args.files.is_empty() {
@@ -108,6 +111,8 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
     if args.mode == SessionMode::Start {
         return Ok(ExitCode::SUCCESS);
     }
+    // Ses en son uzağa gidiyorduysa yeniden buradan çalsın.
+    audio::release(&args.name);
     let err = match args.mode {
         SessionMode::Tty => Command::new(&args.nvim_prog)
             .arg("--server")
@@ -155,6 +160,9 @@ fn start_server(args: &SessionArgs, paths: &SessionPaths) -> Result<()> {
         cmd.arg("--clean");
     }
     cmd.arg("--").args(&args.files);
+    // Aktarım açılınca uygulamalar bu adla kurulan sanal çıkışı bulur; yoksa varsayılan çalar.
+    let sink = audio::sink_name(&args.name);
+    cmd.env("PULSE_SINK", &sink).env("PIPEWIRE_NODE", &sink);
     cmd.stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);

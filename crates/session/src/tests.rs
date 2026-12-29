@@ -1032,7 +1032,11 @@ fn neovim_register_and_desktop_clipboard_round_trip() {
             assert_eq!(got, "masaüstü metni");
         } else {
             // writefile satır sonunu NUL yazar.
-            assert_eq!(got.replace('\0', "\n"), "çay ğ 🙂\niki\n", "son bilinen değer");
+            assert_eq!(
+                got.replace('\0', "\n"),
+                "çay ğ 🙂\niki\n",
+                "son bilinen değer"
+            );
         }
     }
 }

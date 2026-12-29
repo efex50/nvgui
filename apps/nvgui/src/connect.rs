@@ -74,7 +74,7 @@ if [ -n "$found" ]; then
   if "$found" --help </dev/null 2>/dev/null | grep -q -e '--relay '; then
     # Oturum başlarken pencere de açılsın.
     echo nvgui-window
-    "$found" --session "$name" --font "$font" --font-size "$size" --relay "$relay"
+    "$found" --session "$name" --font "$font" --font-size "$size" --relay "$relay" $audio
     rc=$?
     case $rc in
       0|20) exit $rc;;
@@ -327,6 +327,7 @@ impl Ssh {
             ("font", &args.font_family),
             ("size", &args.font_size.to_string()),
             ("relay", &relay::version()),
+            ("audio", if args.audio { "--audio" } else { "" }),
             ("waypipe", if has_waypipe() { "1" } else { "0" }),
             (
                 "mode",
@@ -627,6 +628,7 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
         Mode::Auto
     };
     let mut bridge = Bridge::new(ssh.window.clone(), clipboard)?;
+    bridge.audio_allowed = args.audio;
     if mode != Mode::Plain && ssh.hint_path().is_some_and(|p| p.exists()) {
         bridge.open_window()?;
     }

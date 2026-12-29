@@ -40,6 +40,8 @@ pub enum WaylandCmd {
     Drag(u64, ImageKey, Point),
     EndDrag(bool),
     Fullscreen(SurfaceRef, bool),
+    /// Uzak uygulama: seçimi alamaz, bırakma kabul etmez, kopyası dışarı bildirilmez.
+    Isolate(SurfaceRef),
     Spawn(SurfaceRef, SpawnSpec),
     Configure(SurfaceRef, Size),
     Visible(SurfaceRef, bool),

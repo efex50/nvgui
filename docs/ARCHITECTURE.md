@@ -103,6 +103,8 @@ Terminal bağlıyken grafik pencere bunu yazıyla söyler ve girdi almaz. Kalıc
 
 **Uzak oturum:** `nvgui-present` kullanıcının bilgisayarında çalışır ve `bridge.rs`'in yerel soketine bağlanır; bu sunucuda daha önce tam oturum açıldıysa ssh beklenmeden açılır. Köprü tek ssh komutuyla betiği çalıştırır, betik sunucuda `nvgui --session … --relay <sürüm>` başlatır. `relay.rs` oturuma sıradan bir pencere gibi bağlanır, karenin değişen dikdörtgenlerini bağlantı boyunca süren tek zstd akışıyla (`crates/ipc/src/stream.rs`, 16 MiB pencere) yollar; kaydırılan metin önceki karelerden kopyalanır. `FrameDone` istemciyi beklemeden, en sık 16 ms'de bir ve yoldaki bayt ölçülen hıza sığdıkça verilir; yavaş hatta ara kareler hiç çizilmez.
 
+**Uzak ses** (`--audio`, `audio.rs`): sunucuda oturuma özel boş bir çıkış kurulur (`nvgui-<ad>`; oturum süreçleri `PULSE_SINK`/`PIPEWIRE_NODE` ile ona yönlenir), `parec` kaydı aynı akışta ham PCM olarak gelir, istemcide `pacat` çalar. Sessizlik taşınmaz; tıkanınca eski ses atılır. Yerel ses soketi uzağa açılmaz, çünkü o mikrofonu da verirdi. 40 ms gidiş dönüşte ses görüntüden ortanca 19 ms sonra gelir (`tests/e2e/audio.sh`).
+
 Akış ya da pencere protokolünün sürümü farklıysa eski yola düşülür: `waypipe --no-gpu ssh … nvgui --session`. ControlMaster aynı sunucuya açılan pencerelerce paylaşılır ve 10 dakika yaşar; 3 sn içinde ses vermeyen paylaşılan bağlantı ölü sayılıp yenilenir. Canlılık denetimi 5 sn × 2; kopunca pencere açık kalır ve 1–15 sn aralıkla yeniden denenir.
 
 40 ms gidiş dönüşte (yayın derlemesi, 1280x800, `tests/e2e/connect_time.sh`): pencere 978 → 25 ms, ilk içerik 1158 → 258 ms; tuş→ekran ortancası 97 → 65 ms, tuş başına ~0,35 KiB.

@@ -12,7 +12,7 @@ local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "float" }
+local SUBCOMMANDS = { "open", "run", "remote", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "float" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -43,9 +43,9 @@ local function safe_getcompletion(arg_lead, kind)
   return {}
 end
 
-function M.execute(fargs)
+function M.execute(fargs, args)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|pdf|music|video|list|close|zoom|fullscreen|float> ...")
+    notify_err("kullanım: :Nvgui <open|run|remote|canvas|triangle|typst|image|pdf|music|video|list|close|zoom|fullscreen|float> ...")
     return
   end
 
@@ -63,6 +63,18 @@ function M.execute(fargs)
       return
     end
     return wayland.spawn({ argv = argv })
+  elseif sub == "remote" then
+    if not ensure_attached() then
+      return
+    end
+    local remote = require("nvgui.remote")
+    -- Ham satır: tırnaklı argümanlar tek parça kalsın.
+    local words = args and remote.split_args(args) or fargs
+    if #words < 3 then
+      notify_err("kullanım: :Nvgui remote <hedef> <komut...>")
+      return
+    end
+    return remote.open({ host = words[2], argv = slice_from(words, 3) })
   elseif sub == "canvas" then
     if not ensure_attached() then
       return
@@ -193,6 +205,13 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
   local sub = tokens[2]
   if sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
     return safe_getcompletion(arg_lead, "file")
+  elseif sub == "remote" then
+    if arg_index ~= 3 then
+      return {}
+    end
+    return vim.tbl_filter(function(host)
+      return vim.startswith(host, arg_lead)
+    end, require("nvgui.remote").ssh_hosts())
   elseif sub == "music" then
     local matches = {}
     if arg_index == 3 then
@@ -235,14 +254,14 @@ end
 function M.setup(get_config)
   open.setup(get_config)
   vim.api.nvim_create_user_command("Nvgui", function(opts)
-    local ok, err = pcall(M.execute, opts.fargs)
+    local ok, err = pcall(M.execute, opts.fargs, opts.args)
     if not ok then
       notify_err(tostring(err))
     end
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, pdf, music, video, list, close, zoom, fullscreen, float)",
+    desc = "nvgui komutları (open, run, remote, canvas, triangle, typst, image, pdf, music, video, list, close, zoom, fullscreen, float)",
   })
 end
 

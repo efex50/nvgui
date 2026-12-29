@@ -21,6 +21,15 @@ function M.playback(cmd)
   end
 end
 
+function M.remote()
+  if vim.fn.executable("waypipe") ~= 1 then
+    return "requires waypipe (Fedora: sudo dnf install waypipe)"
+  end
+  if vim.fn.executable("ssh") ~= 1 then
+    return "requires ssh (Fedora: sudo dnf install openssh-clients)"
+  end
+end
+
 function M.preview(config, cmd)
   if vim.fn.executable(config.ffmpeg) ~= 1 or vim.fn.executable(config.ffprobe) ~= 1 then
     return message(true, vim.fn.executable(cmd) ~= 1 and cmd)

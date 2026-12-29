@@ -1837,10 +1837,13 @@ impl SeatHandler for State {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let client = focused
+            .filter(|s| !self.is_isolated(s))
+            .and_then(Resource::client);
         smithay::wayland::selection::data_device::set_data_device_focus(
             &self.display_handle,
             seat,
-            focused.and_then(Resource::client),
+            client,
         );
     }
 

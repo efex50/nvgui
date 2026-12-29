@@ -36,6 +36,16 @@ function WaylandSurface:close()
   return lifecycle.close(self.buf)
 end
 
+--- GUI'ye süreci başlattırır. Ertelenmiş (`deferred`) surface'te bir kez çağrılır.
+function WaylandSurface:start(argv)
+  sync.notify("spawn_wayland", {
+    buf = self.buf,
+    argv = copy_list(argv),
+    cwd = self.cwd,
+  })
+  require("nvgui.transfer").isolate(self.buf)
+end
+
 function WaylandSurface:on(event, fn)
   if not VALID_EVENTS[event] then
     error("nvgui: geçersiz wayland olayı: " .. tostring(event), 2)
@@ -110,13 +120,12 @@ function M.spawn(opts)
     cwd = entry.cwd,
   }, WaylandSurface)
 
+  entry.remote = opts.remote == true
   install_keymaps(obj)
 
-  sync.notify("spawn_wayland", {
-    buf = entry.buf,
-    argv = copy_list(entry.argv),
-    cwd = entry.cwd,
-  })
+  if not opts.deferred then
+    obj:start(entry.argv)
+  end
 
   local win = lifecycle.place(entry.buf, placement)
   obj.win = win

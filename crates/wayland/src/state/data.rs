@@ -1,5 +1,6 @@
 use super::*;
 use nvgui_core::clipboard::{Data, Pipe, URI, supported};
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::{
     input::pointer::GrabStartData,
     reexports::wayland_server::protocol::wl_data_device_manager::DndAction,
@@ -7,16 +8,17 @@ use smithay::{
         SelectionSource, SelectionTarget,
         data_device::{
             SourceMetadata, clear_data_device_selection, request_data_device_client_selection,
-            set_data_device_selection, start_dnd,
+            set_data_device_focus, set_data_device_selection, start_dnd,
         },
     },
 };
-use std::os::fd::OwnedFd;
+use std::{collections::HashSet, os::fd::OwnedFd};
 
 #[derive(Default)]
 pub(super) struct Transfer {
     seq: u64,
     drag: Option<(u64, ImageKey)>,
+    isolated: HashSet<SurfaceRef>,
     mime: bool,
     copy: bool,
 }
@@ -25,6 +27,13 @@ impl SelectionHandler for State {
     type SelectionUserData = u64;
     fn new_selection(&mut self, ty: SelectionTarget, src: Option<SelectionSource>, _: Seat<Self>) {
         if ty != SelectionTarget::Clipboard {
+            return;
+        }
+        // Yalnız klavye odağındaki istemci seçim koyabilir.
+        if self
+            .keyboard_owner
+            .is_some_and(|o| self.transfer.isolated.contains(&o))
+        {
             return;
         }
         self.transfer.seq = self.transfer.seq.wrapping_add(1);
@@ -51,6 +60,17 @@ impl SelectionHandler for State {
 }
 
 impl State {
+    pub(crate) fn isolate(&mut self, owner: SurfaceRef) {
+        self.transfer.isolated.insert(owner);
+        if self.keyboard_owner == Some(owner) {
+            set_data_device_focus(&self.display_handle, &self.seat, None);
+        }
+    }
+
+    pub(crate) fn is_isolated(&self, surface: &WlSurface) -> bool {
+        surface_ref_of_wl(surface).is_some_and(|o| self.transfer.isolated.contains(&o))
+    }
+
     pub(crate) fn selection(&mut self, data: Data) {
         match data {
             Data::Offer(_, m) if m.is_empty() => {
@@ -124,6 +144,12 @@ impl State {
     }
 
     pub(crate) fn drag(&mut self, id: u64, target: ImageKey, p: Point) {
+        if self.transfer.isolated.contains(&target.owner) {
+            self.end_drag(false);
+            self.events
+                .push(WaylandEvent::Data(Data::Accept(id, false)));
+            return;
+        }
         if self.transfer.drag.is_some_and(|(_, old)| old != target) {
             self.end_drag(false)
         }

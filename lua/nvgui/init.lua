@@ -345,6 +345,11 @@ function M.spawn(opts)
   return wayland.spawn(opts)
 end
 
+--- `{ host=, argv=, cwd=, placement=, name= }`: uzak uygulamayı yerel split'te açar.
+function M.remote(opts)
+  return require("nvgui.remote").open(opts)
+end
+
 function M.open(path, opts)
   return open.open(path, opts)
 end

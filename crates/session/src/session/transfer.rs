@@ -273,6 +273,11 @@ impl Session {
                     ));
                 }
             }
+            Some("isolate") => {
+                if let Some(sr) = owner {
+                    self.wl(WaylandCmd::Isolate(sr));
+                }
+            }
             Some("zoom") => {
                 if let Some(sr) = owner {
                     self.wl(WaylandCmd::Fullscreen(
