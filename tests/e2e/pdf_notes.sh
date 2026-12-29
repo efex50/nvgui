@@ -81,23 +81,36 @@ see not_tekrar green 1000
 
 # 6) X imleç altındaki çizimi siler, u geri alır.
 vkbd move 450 600
+sleep 0.5
 vkbd type X
 see not_silindi green 0 0
 vkbd type u
 see not_geri green 1000
 
 # 7) Alıntı: solda Markdown, sağda PDF.
+# Önizleme değil düz metin: ölçülen ilk satır PDF'in satırı olsun.
+nvim_lua "$SOCK" "require('nvgui').setup({ markdown = { auto = false } })"
 nvim_cmd "$SOCK" "leftabove vsplit yazi.md"
 nvim_lua "$SOCK" "vim.api.nvim_buf_set_lines(0, 0, -1, false, { '# Notlar' })"
 vkbd key ctrl+w; vkbd type l
-sleep 0.8
-line_box 1
+# Bölünen pencerede sayfa yeniden çizilene kadar ölçü değişir (yazılımsal çizimde yavaş).
+i=0; eski=
+while [ "$i" -lt 20 ]; do
+  sleep 0.5; line_box 1
+  [ "$X0 $Y0 $X1 $Y1" = "$eski" ] && break
+  eski="$X0 $Y0 $X1 $Y1"; i=$((i + 1))
+done
 vkbd type v
+bar "[seçim]"
 vkbd drag $((X0 + 2)) "$Y" $((X1 - 2)) "$Y"
 # Seçim vurgunun üstüne biner (renk karışır): kopyalayarak doğrulanır.
-sleep 1
 nvim_lua "$SOCK" "vim.fn.setreg('\"', '')"
-vkbd type y
+i=0
+while [ "$i" -lt 10 ]; do
+  sleep 1; vkbd type y; sleep 0.5
+  case "$(nvim_lua "$SOCK" "return vim.fn.getreg('\"') ~= ''")" in *rue*) break ;; esac
+  i=$((i + 1))
+done
 until_lua 5 "return vim.fn.getreg('\"'):find('ALINTI SATIRI BURADA', 1, true) ~= nil"
 shot alinti_secim
 vkbd type c
