@@ -12,7 +12,7 @@ podman run --rm -e NVGUI_BUILD="$build" --security-opt label=disable -v "$root:/
     cargo build --locked --release -p nvgui -p nvgui-present -p nvgui-canvas-triangle -p nvgui-typst -p nvgui-image -p nvgui-video -p nvgui-pdf -p nvgui-color -p nvgui-diff -p nvgui-mpris --features nvgui-typst/vendored-tls
     d=/work/target/dist; rm -rf $d; mkdir -p $d/nvgui/bin $d/nvgui/lib $d/nvgui/share/nvgui
     for b in nvgui nvgui-present nvgui-typst nvgui-image nvgui-video nvgui-pdf nvgui-color nvgui-diff nvgui-mpris nvgui-canvas-triangle; do strip -o $d/nvgui/bin/$b /target/release/$b; done
-    cp -r lua plugin python $d/nvgui/share/nvgui/; find $d/nvgui/share/nvgui -name __pycache__ -prune -exec rm -rf {} +; cp packaging/* LICENSE $d/nvgui/
+    cp -r lua plugin python $d/nvgui/share/nvgui/; rm -r $d/nvgui/share/nvgui/python/tests; cp -r examples/python-canvas examples/lua-plugin $d/nvgui/share/nvgui/python/; find $d/nvgui/share/nvgui -name __pycache__ -prune -exec rm -rf {} +; cp packaging/OKU.txt packaging/ornek.typ LICENSE $d/nvgui/
     cp target/pdfium/lib/libpdfium.so $d/nvgui/lib/; mkdir -p $d/nvgui/share/licenses/pdfium; cp -r target/pdfium/LICENSE target/pdfium/licenses $d/nvgui/share/licenses/pdfium/
     echo "en yüksek glibc: $(objdump -T $d/nvgui/bin/* | grep -o "GLIBC_2[.0-9]*" | sort -Vu | tail -1)"
     ! ldd $d/nvgui/bin/* | grep -E "libssl|libcrypto|not found"'

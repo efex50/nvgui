@@ -573,22 +573,30 @@ fn map_composite(mode: CompositeMode) -> BlendMode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cosmic_text::{Attrs, Buffer, Metrics, Shaping, Wrap};
+    use cosmic_text::{Attrs, Buffer, Family, Metrics, Shaping, Wrap};
 
     #[test]
     fn colrv1_emoji_rasterizes_in_color_when_present() {
         let mut font_system = FontSystem::new();
-        let has_noto = font_system
+        let Some(family) = font_system
             .db()
             .faces()
-            .any(|f| font_has_colrv1(&font_system, f.id));
-        if !has_noto {
+            .find(|f| font_has_colrv1(&font_system, f.id))
+            .and_then(|f| f.families.first())
+            .map(|(name, _)| name.clone())
+        else {
+            eprintln!("ATLANDI: COLRv1 yazı tipi kurulu değil");
             return;
-        }
+        };
         let mut buf = Buffer::new(&mut font_system, Metrics::new(20.0, 24.0));
         buf.set_wrap(Wrap::None);
         buf.set_size(None, None);
-        buf.set_text("😀", &Attrs::new(), Shaping::Advanced, None);
+        buf.set_text(
+            "😀",
+            &Attrs::new().family(Family::Name(&family)),
+            Shaping::Advanced,
+            None,
+        );
         buf.shape_until_scroll(&mut font_system, false);
         let run = buf.layout_runs().next().expect("layout run");
         let phys = run

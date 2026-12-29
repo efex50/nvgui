@@ -369,6 +369,8 @@ impl CanvasClient {
                 Some(Event::Closed)
             }
             ToProducer::Welcome { .. } | ToProducer::Buffers { .. } => None,
+            // Yalnızca sürüm 2 üreticilerine gönderilir; bu istemci sürüm 1'dir.
+            ToProducer::Pointer(_) | ToProducer::Scroll(_) | ToProducer::Focus(_) => None,
         }
     }
 

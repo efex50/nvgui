@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "examples/*", "tests/e2e/vkbd"]
-exclude = ["examples/markdown"]
+# Rust paketi olmayan örnekler.
+exclude = ["examples/python-canvas", "examples/lua-plugin", "examples/markdown"]
 
 [workspace.package]
 version = "0.1.0"

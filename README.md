@@ -85,6 +85,8 @@ Yerel dosyalar ve HTTP(S) adresleri aynı tuşları kullanır. `.` ve `,` bir ka
 
 **Çalışma alanları** · `:Nvgui workspace save|load|list|delete <ad>` sekmeleri, bölmeleri, dosyaları ve uygulamaları saklar ve geri açar. Başka yerden gelen ya da elle değiştirilen profil, onay vermeden program çalıştırmaz.
 
+Kendi grafik eklentiniz: `require('nvgui').canvas({ script = 'betik.py' })` Python üreticisini bölmede başlatır; fare, klavye, boyut ve ileti olayları `nvgui_canvas` SDK'sıyla gelir. Örnekler `examples/`, kılavuz [docs/CANVAS_SDK.md](docs/CANVAS_SDK.md).
+
 **Seçici önizlemesi** · `require('telescope').load_extension('nvgui')` ile resim, PDF, videodan bir kare ve müzik kapağı görünür. Kapak yoksa parça bilgileri gösterilir. Diğer seçiciler `require('nvgui.preview').attach(win, yol)` çağırabilir. Video ve müzik önizlemesi için `ffmpeg` ve `ffprobe`, müzik ve varsayılan video oynatıcısı için `mpv` ayrıca kurulur. Fedora'da `sudo dnf install ffmpeg-free mpv` yeterlidir. `preview = { telescope = false }` yalnızca video ve müzik önizlemesini kapatır.
 
 snacks.nvim, fzf-lua ve oil.nvim'de aynı önizleme için `require('nvgui').setup({ preview = { snacks = true, fzf_lua = true, oil = true } })` (ya da `require('nvgui.integrations.snacks').setup()`; `fzf_lua`, `oil` aynı biçimde). Eklenti yoksa ya da GUI bağlı değilse hiçbir şey değişmez.
@@ -139,6 +141,10 @@ nvgui beklenmedik biçimde kapanırsa kısa bir tanı raporu `stdpath("state")/n
 ## Fedora paketi
 
 `scripts/rpm` Fedora 44 ve 45 için `target/rpm` altında RPM üretir: `sudo dnf install ./target/rpm/nvgui-*.fc44.x86_64.rpm`. Neovim, mpv, ffmpeg ve waypipe Fedora'nın depolarından gelir.
+
+## Arch paketi
+
+`cd packaging/arch && makepkg -si`. Ayrıntı, sınama ve diğer dağıtımların değerlendirmesi: [docs/PACKAGING.md](docs/PACKAGING.md).
 
 ## Lisans
 

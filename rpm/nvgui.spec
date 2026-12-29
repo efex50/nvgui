@@ -30,7 +30,7 @@ Requires:       openssh-clients
 Requires:       tar
 Requires:       hicolor-icon-theme
 Recommends:     mesa-vulkan-drivers
-# Jupyter hücreleri ve .ipynb (share/nvgui/python); sanal ortam da kullanılabilir.
+# Canvas SDK (>= 3.10), Jupyter hücreleri ve .ipynb (share/nvgui/python); sanal ortam da kullanılabilir.
 Recommends:     python3
 Recommends:     python3-ipykernel
 Recommends:     python3-jupyter-client
@@ -38,6 +38,7 @@ Recommends:     python3-jupyter-client
 %description
 Neovim için GPU ile çizen grafik arayüz. Wayland uygulamalarını, resim, PDF, Typst,
 video ve müziği Neovim bölmelerinde gösterir; ssh üzerinden uzak oturum açar.
+Python Canvas SDK'sı %{_libdir}/nvgui/share/nvgui/python altındadır.
 
 %install
 test -x %{nvgui_dist}/bin/nvgui-video

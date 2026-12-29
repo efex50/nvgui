@@ -48,6 +48,7 @@ pub enum PointerEvent {
 pub enum PlatformEvent {
     Key(KeyEvent),
     Pointer(PointerEvent),
+    Modifiers(Modifiers),
     Focus(bool),
     Resize { size: Size, scale: f64 },
     ImeCommit(String),
