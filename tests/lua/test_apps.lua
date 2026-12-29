@@ -343,6 +343,232 @@ test("yeniden başlayan typst ve pdf üreticisine içerik yeniden gönderilir", 
   vim.fn.delete(dir, "rf")
 end)
 
+test("lifecycle.close geçersiz buffer için buf_wiped bildirir ve canvas viewport'unu temizler", function()
+  local cv = nvgui.canvas({ argv = { "cv" }, placement = "split" })
+  local buf, win = cv.buf, cv.win
+  cv:pan(12, 34, win)
+  -- Autocmd içindeymiş gibi BufWipeout tetiklemeden sil.
+  vim.cmd("noautocmd bwipeout! " .. buf)
+  ok(not vim.api.nvim_buf_is_valid(buf))
+  ok(lifecycle.is_proxy(buf))
+  sent = {}
+  ok(lifecycle.close(buf))
+  local wiped = of("buf_wiped")
+  eq(#wiped, 1)
+  eq(wiped[1].payload.buf, buf)
+  ok(not lifecycle.is_proxy(buf))
+  ok(not lifecycle.close(buf))
+  local canvas = require("nvgui.canvas")
+  eq(canvas._view(buf, win), { scroll_x = 0.0, scroll_y = 0.0, zoom = 1.0 })
+  canvas._on_buf_wiped(buf)
+end)
+
+test("silinmiş proxy buffer'da restart, place ve yöneticide r/<CR> temiz davranır", function()
+  local buf = spawn("olu")
+  vim.cmd("noautocmd bwipeout! " .. buf)
+  ok(not vim.api.nvim_buf_is_valid(buf))
+  ok(lifecycle.is_proxy(buf))
+  local wins_before = #vim.api.nvim_list_wins()
+  ok(not pcall(lifecycle.place, buf, "split"))
+  eq(#vim.api.nvim_list_wins(), wins_before)
+  sent, notices = {}, {}
+  ok(not lifecycle.restart(buf))
+  eq(#of("restart"), 0)
+  eq(#of("buf_wiped"), 1)
+  eq(of("buf_wiped")[1].payload.buf, buf)
+  ok(not lifecycle.is_proxy(buf))
+  ok(table.concat(notices):find("bulunamadı"), vim.inspect(notices))
+
+  local function open_and_wipe(name)
+    local b = spawn(name)
+    vim.cmd("Nvgui manager")
+    local p = vim.api.nvim_get_current_buf()
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(p, 0, -1, false)) do
+      if line:find(name, 1, true) then
+        vim.api.nvim_win_set_cursor(0, { i, 0 })
+        break
+      end
+    end
+    vim.cmd("noautocmd bwipeout! " .. b)
+    return b, p
+  end
+  local b1 = open_and_wipe("olu-r")
+  sent, notices = {}, {}
+  press("r")
+  eq(#of("restart"), 0)
+  eq(#of("buf_wiped"), 1)
+  eq(of("buf_wiped")[1].payload.buf, b1)
+  ok(not lifecycle.is_proxy(b1))
+  ok(table.concat(notices):find("bulunamadı"), vim.inspect(notices))
+
+  local b2, p2 = open_and_wipe("olu-cr")
+  local mgr_wins = #vim.api.nvim_list_wins()
+  sent, notices = {}, {}
+  press("<CR>")
+  eq(#vim.api.nvim_list_wins(), mgr_wins)
+  eq(vim.api.nvim_get_current_buf(), p2)
+  eq(#of("buf_wiped"), 1)
+  eq(of("buf_wiped")[1].payload.buf, b2)
+  ok(not lifecycle.is_proxy(b2))
+  ok(table.concat(notices):find("bulunamadı"), vim.inspect(notices))
+end)
+
+test("kapanmış canvas'ta açık pencere ile viewport metotları sızmaz ve başka yüzeyi kaydırmaz", function()
+  local cv1 = nvgui.canvas({ argv = { "cv1" }, placement = "current" })
+  local win, buf1 = cv1.win, cv1.buf
+  cv1:close()
+  ok(not vim.api.nvim_buf_is_valid(buf1))
+  local cv2 = nvgui.canvas({ argv = { "cv2" }, placement = "current" })
+  eq(cv2.win, win)
+  sent = {}
+  cv1:pan(10, 20, win)
+  cv1:zoom(2.0, win)
+  cv1:fit(win)
+  cv1:reset(win)
+  eq(cv1:view(win), { scroll_x = 0.0, scroll_y = 0.0, zoom = 1.0 })
+  eq(#of("viewport"), 0)
+  eq(cv2:view(win), { scroll_x = 0.0, scroll_y = 0.0, zoom = 1.0 })
+  -- Açık pencere başka buffer gösterirken geçerli canvas da kaydırılmaz.
+  local cv3 = nvgui.canvas({ argv = { "cv3" }, placement = "split" })
+  sent = {}
+  cv3:pan(5, 5, win)
+  cv3:zoom(3.0, win)
+  cv3:fit(win)
+  cv3:reset(win)
+  eq(cv3:view(win), { scroll_x = 0.0, scroll_y = 0.0, zoom = 1.0 })
+  eq(#of("viewport"), 0)
+  cv3:pan(5, 5, 999999)
+  eq(#of("viewport"), 0)
+end)
+
+test("wayland.spawn ve canvas.new bildirim ve yerleştirme hatalarında geri alır", function()
+  local orig_notify = vim.rpcnotify
+  local orig_place = lifecycle.place
+  local good, err = pcall(function()
+    for _, case in ipairs({
+      { label = "wayland", fn = function() return nvgui.spawn({ argv = { "w-err" }, placement = "split" }) end },
+      { label = "canvas", fn = function() return nvgui.canvas({ argv = { "c-err" }, placement = "split" }) end },
+    }) do
+      nvgui._attach(21, {})
+      local before_wins = #vim.api.nvim_list_wins()
+      local before_surfaces = #lifecycle.list()
+      vim.rpcnotify = function() error("Invalid channel id: 21") end
+      local ok_call = pcall(case.fn)
+      vim.rpcnotify = orig_notify
+      ok(not ok_call, case.label .. " notify hatasında başarısız olmalı")
+      eq(#lifecycle.list(), before_surfaces, case.label .. " proxy sızdı")
+      eq(#vim.api.nvim_list_wins(), before_wins, case.label .. " split açıldı")
+    end
+
+    nvgui._attach(21, {})
+    lifecycle.place = function() error("E11: komut satırı penceresinde geçersiz") end
+    for _, case in ipairs({
+      { label = "wayland", fn = function() return nvgui.spawn({ argv = { "w-place" }, placement = "split" }) end },
+      { label = "canvas", fn = function() return nvgui.canvas({ argv = { "c-place" }, placement = "split" }) end },
+    }) do
+      sent = {}
+      local before_surfaces = #lifecycle.list()
+      local ok_call, call_err = pcall(case.fn)
+      ok(not ok_call, case.label .. " place hatasında başarısız olmalı")
+      ok(tostring(call_err):find("E11", 1, true), tostring(call_err))
+      eq(#lifecycle.list(), before_surfaces, case.label .. " proxy geri alınmadı")
+      eq(#of("buf_wiped"), 1, case.label .. " buf_wiped gönderilmedi")
+    end
+  end)
+  vim.rpcnotify = orig_notify
+  lifecycle.place = orig_place
+  nvgui._attach(21, {})
+  if not good then error(err, 0) end
+end)
+
+test("stats.update geçersiz veya değiştirilmiş panel buffer'ında durur", function()
+  local function open_stats()
+    sent = {}
+    vim.cmd("Nvgui stats")
+    for _, win in ipairs(vim.api.nvim_list_wins()) do
+      local buf = vim.api.nvim_win_get_buf(win)
+      if vim.bo[buf].filetype == "nvgui_stats" then
+        return win, buf
+      end
+    end
+    error("stats paneli açılmadı")
+  end
+  local function sample(req)
+    return { request = req, fps = 60, avg = 1, p95 = 2, worst = 3, rss = 1024, active = 0, hidden = 0, surfaces = {} }
+  end
+
+  local _, buf1 = open_stats()
+  local req1 = of("stats")[#of("stats")].payload.request
+  vim.cmd("noautocmd bwipeout! " .. buf1)
+  sent = {}
+  stats.update(sample(req1))
+  eq(#of("stats"), 1)
+  eq(of("stats")[1].payload.active, false)
+  ok(not pcall(vim.api.nvim_get_autocmds, { group = "nvgui_stats" }))
+
+  local win2, buf2 = open_stats()
+  local req2 = of("stats")[#of("stats")].payload.request
+  local other = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf2].bufhidden = "hide"
+  local prev_ei = vim.o.eventignore
+  vim.o.eventignore = "all"
+  local swapped, swap_err = pcall(vim.api.nvim_win_set_buf, win2, other)
+  vim.o.eventignore = prev_ei
+  if not swapped then error(swap_err, 0) end
+  vim.api.nvim_win_set_height(win2, 5)
+  sent = {}
+  stats.update(sample(req2))
+  eq(#of("stats"), 1)
+  eq(of("stats")[1].payload.active, false)
+  eq(vim.api.nvim_win_get_height(win2), 5)
+  eq(text(other), "")
+  ok(not pcall(vim.api.nvim_get_autocmds, { group = "nvgui_stats" }))
+end)
+
+test("profiles ayrıştırıcısı çift tırnak kaçışlarını ve bitişik tırnakları doğru çözer", function()
+  local function argv_of(cmd)
+    sent = {}
+    vim.cmd(cmd)
+    local spawn_ev = of("spawn_wayland")[1]
+    ok(spawn_ev, cmd .. " başlatmadı: " .. vim.inspect(notices))
+    return spawn_ev.payload.argv
+  end
+  eq(argv_of([[Nvgui run sh -c "echo \'x\' a\ b"]]), { "sh", "-c", [[echo \'x\' a\ b]] })
+  eq(argv_of([[Nvgui run prog "a\"b\\c"]]), { "prog", [[a"b\c]] })
+  eq(argv_of([[Nvgui run prog "a b""c d"]]), { "prog", "a bc d" })
+  eq(argv_of([[Nvgui run prog "a"'b'"c"]]), { "prog", "abc" })
+  eq(argv_of([[Nvgui run prog --ad="a b""c d"]]), { "prog", "--ad=a bc d" })
+end)
+
+test("manager.open eski panelin BufWipeout olayında yeni paneli sıfırlamaz", function()
+  local buf = spawn("izlenen")
+  local panel1 = manager.open()
+  vim.bo[panel1].bufhidden = "hide"
+  local win1 = vim.fn.win_findbuf(panel1)[1]
+  local other = vim.api.nvim_create_buf(false, true)
+  local prev_ei = vim.o.eventignore
+  vim.o.eventignore = "all"
+  local swapped, swap_err = pcall(vim.api.nvim_win_set_buf, win1, other)
+  vim.o.eventignore = prev_ei
+  if not swapped then error(swap_err, 0) end
+  ok(vim.api.nvim_buf_is_valid(panel1))
+  eq(#vim.fn.win_findbuf(panel1), 0)
+
+  local panel2 = manager.open()
+  ok(panel2 ~= panel1)
+  ok(vim.api.nvim_buf_is_valid(panel2))
+  sent = {}
+  ok(manager.log(buf))
+  local req = of("log")[1].payload.request
+
+  vim.api.nvim_buf_delete(panel1, { force = true })
+  lifecycle._on_state(buf, "Ready", { generation = 1, width = 800, height = 600 })
+  ok(text(panel2):find("800x600", 1, true), text(panel2))
+  manager.on_log(req, buf, "gunluk satiri")
+  eq(vim.bo[vim.api.nvim_get_current_buf()].filetype, "nvgui_log")
+  ok(text(0):find("gunluk satiri", 1, true))
+end)
+
 print(string.format("Sonuç: %d geçti, %d kaldı", passed, failed))
 if failed > 0 then
   vim.cmd("cquit 1")

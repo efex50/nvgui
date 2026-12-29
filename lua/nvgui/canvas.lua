@@ -60,10 +60,16 @@ local function ensure_buf_viewports(buf)
 end
 
 local function resolve_win(buf, explicit_win)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return nil
+  end
   if explicit_win ~= nil then
     local w = sync.to_int(explicit_win)
     if not w or w <= 0 then
       error("nvgui: geçersiz pencere kimliği: " .. tostring(explicit_win), 2)
+    end
+    if not vim.api.nvim_win_is_valid(w) or vim.api.nvim_win_get_buf(w) ~= buf then
+      return nil
     end
     return w
   end
@@ -327,14 +333,22 @@ function M.new(opts)
 
   install_keymaps(obj)
 
-  sync.notify("create_canvas", {
+  local ok, err = sync.notify("create_canvas", {
     buf = entry.buf,
     argv = copy_list(entry.argv),
     cwd = entry.cwd,
     env = entry.env,
   })
+  if not ok then
+    lifecycle.close(entry.buf)
+    error("nvgui: GUI bağlı değil" .. (err and (": " .. tostring(err)) or ""), 2)
+  end
 
-  local win = lifecycle.place(entry.buf, placement)
+  local placed, win = pcall(lifecycle.place, entry.buf, placement)
+  if not placed then
+    lifecycle.close(entry.buf)
+    error(win, 0)
+  end
   obj.win = win
   ensure_buf_viewports(entry.buf)[win] = default_viewport()
   sync.sync_wins()

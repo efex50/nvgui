@@ -223,6 +223,10 @@ end
 
 function M.place(buf, placement)
   local p = M.validate_placement(placement)
+  local id = sync.to_int(buf)
+  if not id or id <= 0 or not vim.api.nvim_buf_is_valid(id) then
+    error("nvgui: geçersiz buffer: " .. tostring(buf), 2)
+  end
   if p == "vsplit" then
     vim.cmd("vsplit")
   elseif p == "split" then
@@ -231,7 +235,7 @@ function M.place(buf, placement)
     vim.cmd("tab split")
   end
   local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
+  vim.api.nvim_win_set_buf(win, id)
   return win
 end
 
@@ -328,6 +332,10 @@ end
 
 function M.restart(buf)
   local entry = M.get((buf and buf ~= 0) and buf or vim.api.nvim_get_current_buf())
+  if entry and not vim.api.nvim_buf_is_valid(entry.buf) then
+    M.sweep()
+    entry = nil
+  end
   if not entry or not sync.is_attached() then
     vim.notify(entry and "nvgui: GUI bağlı değil" or "nvgui: uygulama bulunamadı", vim.log.levels.ERROR)
     return false
@@ -370,7 +378,7 @@ function M.close(buf)
     return ok
   end
   if surfaces[id] then
-    M._on_buf_wiped(id)
+    sync.buf_wiped(id)
     return true
   end
   return false

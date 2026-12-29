@@ -114,15 +114,28 @@ end
 
 local function plain_file(path)
   assert(valid_path(path) and (vim.uv.fs_stat(path) or {}).type == "file", "dosya bulunamadı")
-  local buf = fn.bufadd(path)
-  assert(buf > 0 and vim.bo[buf].buftype == "", "dosya açılamadı")
-  vim.bo[buf].buflisted = true
-  if not api.nvim_buf_is_loaded(buf) then
-    vim.bo[buf].modeline = false
-    fn.bufload(buf)
-  end
-  assert(api.nvim_buf_is_loaded(buf), "dosya okunamadı")
-  return buf
+  -- BufReadCmd, otomatik komutlar ve modeline hiçbir zaman çalışmasın.
+  local ignore, models = vim.o.eventignore, vim.o.modelines
+  vim.o.eventignore, vim.o.modelines = "all", 0
+  local ok, res = pcall(function()
+    local buf = fn.bufadd(path)
+    assert(buf > 0 and vim.bo[buf].buftype == "", "dosya açılamadı")
+    vim.bo[buf].buflisted = true
+    if not api.nvim_buf_is_loaded(buf) then
+      vim.bo[buf].modeline = false
+      fn.bufload(buf)
+    end
+    assert(api.nvim_buf_is_loaded(buf), "dosya okunamadı")
+    return buf
+  end)
+  vim.o.eventignore, vim.o.modelines = ignore, models
+  assert(ok, res)
+  return res
+end
+
+local function pos_finite(v, fallback)
+  local n = tonumber(v)
+  return (n and n == n and n > 0 and n < math.huge) and n or fallback
 end
 
 local function launch(win, item)
@@ -148,8 +161,8 @@ local function launch(win, item)
   local url = kind == "video" and type(path) == "string" and path:match("^https?://")
   assert(url or valid_path(path) and fn.filereadable(path) == 1, "dosya bulunamadı")
   if kind == "image" or kind == "pdf" then
-    local zoom = tonumber(item.zoom) or 1
-    local restore = {page = tonumber(item.page) or 1, zoom = zoom}
+    local zoom = pos_finite(item.zoom, 1)
+    local restore = {page = math.max(1, math.floor(pos_finite(item.page, 1))), zoom = zoom}
     assert(require("nvgui." .. kind).attach(win, path, {zoom = zoom, restore = restore}))
   elseif kind == "typst" then
     assert(require("nvgui.typst").open(plain_file(path), {placement = "current"}))
@@ -190,7 +203,7 @@ local function restore(data, apps, splits, attempt)
     local item = node.item
     if item and item.kind == "file" then
       attempt(function()
-        -- Dosya açılışında modeline ve BufReadCmd dahil hiçbir otomatik komut çalıştırma.
+        -- Pencere geçişinde BufEnter/BufWinEnter dahil otomatik komutları sustur.
         local ignore = vim.o.eventignore
         vim.o.eventignore = "all"
         local ok, why = pcall(function() api.nvim_win_set_buf(win, plain_file(item.path)) end)
@@ -202,7 +215,7 @@ local function restore(data, apps, splits, attempt)
           local filetype = vim.filetype.match({ buf = buf })
           if filetype then vim.bo[buf].filetype = filetype end
         end
-        api.nvim_win_set_cursor(win, item.cursor)
+        if item.cursor then pcall(api.nvim_win_set_cursor, win, item.cursor) end
       end)
     elseif item then
       table.insert(apps, {win = win, buf = api.nvim_win_get_buf(win), item = item})
@@ -213,9 +226,11 @@ end
 
 function M.load(name)
   for _, buf in ipairs(api.nvim_list_bufs()) do
-    local buftype = vim.bo[buf].buftype
-    -- Uçbirim ve geçici buffer'lar silinmez, yalnızca gizlenir; kaybolacak verileri yoktur.
-    assert(not (vim.bo[buf].modified and (buftype == "" or buftype == "acwrite")), "kaydedilmemiş değişiklik var")
+    local buftype, bufhidden = vim.bo[buf].buftype, vim.bo[buf].bufhidden
+    -- Uçbirim yalnızca gizleniyorsa yaşar; nofile geçici buffer'lar engellenmez.
+    local dirty = vim.bo[buf].modified and (buftype == "" or buftype == "acwrite")
+    local wipes_term = buftype == "terminal" and (bufhidden == "wipe" or bufhidden == "delete")
+    assert(not dirty and not wipes_term, "kaydedilmemiş değişiklik veya silinecek uçbirim var")
   end
   local data, digest, trusted = store.read(name)
   assert(data.version == 1 and vim.islist(data.tabs) and #data.tabs > 0, "geçersiz çalışma alanı")
@@ -257,8 +272,25 @@ function M.load(name)
   if trusted or #apps == 0 then return finish(2) end
   local commands = {}
   for _, app in ipairs(apps) do
-    local item = app.item
-    commands[#commands+1] = vim.json.encode({item.kind, item.profile and ("@" .. tostring(item.profile)) or item.argv or item.path, item.extra or item.cwd, item.host})
+    local item, shown = app.item, nil
+    if item.kind == "wayland" then
+      if item.profile then
+        shown = {item.kind, "@" .. tostring(item.profile), item.extra}
+      else
+        local argv = item.argv == nil and item.cwd ~= nil and vim.NIL or item.argv
+        shown = {item.kind, argv, item.cwd}
+      end
+    elseif item.kind == "remote" then
+      local host = item.host == nil and (item.argv ~= nil or item.cwd ~= nil) and vim.NIL or item.host
+      local argv = item.argv == nil and item.cwd ~= nil and vim.NIL or item.argv
+      shown = {item.kind, host, argv, item.cwd}
+    elseif item.kind == "triangle" then
+      shown = {item.kind}
+    else
+      local kind = item.kind == nil and item.path ~= nil and vim.NIL or item.kind
+      shown = {kind, item.path}
+    end
+    commands[#commands+1] = vim.json.encode(shown)
   end
   vim.ui.select({"Çalıştırma", "Bir kez çalıştır", "Güven ve çalıştır"}, {
     prompt = "Güvenilmeyen çalışma alanı · " .. table.concat(commands, " · "),

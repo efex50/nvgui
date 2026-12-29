@@ -1,17 +1,22 @@
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use nvgui_core::geometry::{Point, Size};
-use nvgui_core::id::{BufId, SurfaceRef};
+use nvgui_core::frame::{
+    AlphaMode, BufferLease, CpuFrame, DmabufFrame, DmabufImage, PixelFormat, PixelLayout,
+};
+use nvgui_core::geometry::{Point, Rect, Size};
+use nvgui_core::id::{BufId, ImageKey, PartId, SurfaceRef};
 use nvgui_core::input::{InputMode, KeyEvent, Modifiers, PlatformEvent, PointerEvent};
 use nvgui_core::scene::Draw;
 use nvgui_core::surface::SurfaceState;
 use nvgui_core::ui::{Cell, InputConfig, LuaEvent, UiOp};
+use nvgui_ipc::server::CanvasEvent;
 use nvgui_nvim::{Endpoint, NvimEvent};
-use nvgui_wayland::WaylandEvent;
+use nvgui_wayland::{WaylandCmd, WaylandEvent};
 use rustix::process::{Pid, Signal, kill_process};
 
 use crate::{Engine, Session, SessionConfig, SessionEvent};
@@ -1125,4 +1130,279 @@ fn stats_cost_nothing_while_closed_and_split_hidden_surfaces() {
         "kapalı panel istek yapıyor"
     );
     assert_eq!(redraws, 0, "kapalı panel yeniden çizdiriyor");
+}
+
+fn test_cpu_frame(owner: SurfaceRef, seq: u64, valid: bool) -> CpuFrame {
+    let layout = PixelLayout {
+        width: 2,
+        height: 2,
+        stride: 8,
+        format: PixelFormat::Rgba8,
+        alpha: AlphaMode::Premultiplied,
+    };
+    let pixels: Arc<[u8]> = if valid {
+        Arc::from(vec![255u8; 16])
+    } else {
+        Arc::from(Vec::new())
+    };
+    CpuFrame {
+        key: ImageKey {
+            owner,
+            part: PartId(0),
+        },
+        seq,
+        layout,
+        pixels,
+        damage: Vec::new(),
+    }
+}
+
+fn test_dmabuf_frame(owner: SurfaceRef, seq: u64) -> (DmabufFrame, Arc<AtomicBool>) {
+    let file = fs::File::open("/dev/null").expect("/dev/null açılamadı");
+    let released = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&released);
+    let frame = DmabufFrame {
+        key: ImageKey {
+            owner,
+            part: PartId(0),
+        },
+        seq,
+        image: DmabufImage {
+            layout: PixelLayout {
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: PixelFormat::Bgra8,
+                alpha: AlphaMode::Premultiplied,
+            },
+            fd: Arc::new(OwnedFd::from(file)),
+            offset: 0,
+            modifier: 0,
+        },
+        lease: BufferLease::new(move || flag.store(true, Ordering::SeqCst)),
+    };
+    (frame, released)
+}
+
+#[test]
+fn late_wayland_events_after_exited_and_failed_are_ignored() {
+    let (mut session, _tmp) = new_test_session("rs1-wayland");
+    wait_ready_ui(&mut session);
+
+    // 1) Normal çıkış (Exited -> Disconnected) sonrasında gelen Layout/Frame/Dmabuf yok sayılır.
+    session.exec_lua_for_test(r#"require("nvgui").spawn({ argv = { "sh", "-c", "exit 0" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_some_and(|r| {
+            state_of(s, r) == Some(SurfaceState::Disconnected) && s.active_wayland_count() == 0
+        })
+    });
+    let sref = only_surface(&session).expect("ilk surface");
+    let buf = only_buf(&session);
+    assert!(session.table().is_current(sref));
+    let key = ImageKey {
+        owner: sref,
+        part: PartId(0),
+    };
+    let log_before = session.reports.text(buf);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+
+    session.wayland_event_for_test(WaylandEvent::Layout(
+        sref,
+        vec![(
+            PartId(0),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+        )],
+    ));
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(sref, 10, true)));
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(sref, 11, false)));
+    let (dmabuf, released) = test_dmabuf_frame(sref, 12);
+    session.wayland_event_for_test(WaylandEvent::Dmabuf(dmabuf));
+
+    assert!(session.parts_for_test(sref.id).is_none());
+    assert!(session.image_size_for_test(&key).is_none());
+    assert!(released.load(Ordering::SeqCst));
+    assert_eq!(state_of(&session, sref), Some(SurfaceState::Disconnected));
+    assert_eq!(session.active_wayland_count(), 0);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+    assert_eq!(session.reports.text(buf), log_before);
+
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_none());
+
+    // 2) Failed sonrasında gelen Layout/Frame/Dmabuf yok sayılır.
+    session.exec_lua_for_test(
+        r#"require("nvgui").spawn({ argv = { "/nvgui-olmayan-program-rs1" } })"#,
+    );
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_some_and(|r| {
+            matches!(state_of(s, r), Some(SurfaceState::Failed(_))) && s.active_wayland_count() == 0
+        })
+    });
+    let sref = only_surface(&session).expect("ikinci surface");
+    let buf = only_buf(&session);
+    assert!(session.table().is_current(sref));
+    let failed_state = state_of(&session, sref);
+    let key = ImageKey {
+        owner: sref,
+        part: PartId(0),
+    };
+    let log_before = session.reports.text(buf);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+
+    session.wayland_event_for_test(WaylandEvent::Layout(
+        sref,
+        vec![(
+            PartId(0),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 12.0,
+                height: 12.0,
+            },
+        )],
+    ));
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(sref, 20, true)));
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(sref, 21, false)));
+    let (dmabuf, released) = test_dmabuf_frame(sref, 22);
+    session.wayland_event_for_test(WaylandEvent::Dmabuf(dmabuf));
+
+    assert!(session.parts_for_test(sref.id).is_none());
+    assert!(session.image_size_for_test(&key).is_none());
+    assert!(released.load(Ordering::SeqCst));
+    assert_eq!(state_of(&session, sref), failed_state);
+    assert_eq!(session.active_wayland_count(), 0);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+    assert_eq!(session.reports.text(buf), log_before);
+}
+
+#[test]
+fn late_canvas_frame_after_disconnected_and_failed_are_ignored() {
+    let (mut session, _tmp) = new_test_session("rs1-canvas");
+    wait_ready_ui(&mut session);
+    let bin = lua_quote(&triangle_bin().to_string_lossy());
+
+    // 1) Disconnected sonrası geç kalan CanvasEvent::Frame yok sayılır.
+    session.exec_lua_for_test(&format!(
+        r#"require("nvgui").canvas({{ argv = {{ {bin} }} }})"#
+    ));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("ilk canvas");
+    let buf = only_buf(&session);
+    session.canvas_event_for_test(CanvasEvent::Disconnected(sref));
+    assert!(session.table().is_current(sref));
+    assert_eq!(state_of(&session, sref), Some(SurfaceState::Disconnected));
+    assert_eq!(session.active_canvas_count(), 0);
+    let key = ImageKey {
+        owner: sref,
+        part: PartId(0),
+    };
+    let log_before = session.reports.text(buf);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+
+    session.canvas_event_for_test(CanvasEvent::Frame(test_cpu_frame(sref, 100, true)));
+    session.canvas_event_for_test(CanvasEvent::Frame(test_cpu_frame(sref, 101, false)));
+
+    assert!(session.image_size_for_test(&key).is_none());
+    assert_eq!(state_of(&session, sref), Some(SurfaceState::Disconnected));
+    assert_eq!(session.active_canvas_count(), 0);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+    assert_eq!(session.reports.text(buf), log_before);
+
+    pump_until(&mut session, TIMEOUT, |s| {
+        !s.has_closing_producers_for_test()
+    });
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_none());
+
+    // 2) Failed sonrası geç kalan CanvasEvent::Frame yok sayılır.
+    session.exec_lua_for_test(&format!(
+        r#"require("nvgui").canvas({{ argv = {{ {bin} }} }})"#
+    ));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("ikinci canvas");
+    let buf = only_buf(&session);
+    let err = "canvas hata".to_owned();
+    session.canvas_event_for_test(CanvasEvent::Failed(sref, err.clone()));
+    assert!(session.table().is_current(sref));
+    assert_eq!(
+        state_of(&session, sref),
+        Some(SurfaceState::Failed(err.clone()))
+    );
+    assert_eq!(session.active_canvas_count(), 0);
+    let key = ImageKey {
+        owner: sref,
+        part: PartId(0),
+    };
+    let log_before = session.reports.text(buf);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+
+    session.canvas_event_for_test(CanvasEvent::Frame(test_cpu_frame(sref, 200, true)));
+    session.canvas_event_for_test(CanvasEvent::Frame(test_cpu_frame(sref, 201, false)));
+
+    assert!(session.image_size_for_test(&key).is_none());
+    assert_eq!(state_of(&session, sref), Some(SurfaceState::Failed(err)));
+    assert_eq!(session.active_canvas_count(), 0);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+    assert_eq!(session.reports.text(buf), log_before);
+
+    pump_until(&mut session, TIMEOUT, |s| {
+        !s.has_closing_producers_for_test()
+    });
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_none());
+}
+
+#[test]
+fn restart_sends_terminate_and_bwipeout_sends_close() {
+    let (mut session, _tmp) = new_test_session("rs3-terminate");
+    wait_ready_ui(&mut session);
+    session.exec_lua_for_test(r#"require("nvgui").spawn({ argv = { "sleep", "30" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_some() && s.active_wayland_count() == 1
+    });
+    let old = only_surface(&session).expect("ilk surface");
+    let buf = only_buf(&session);
+    session.take_stop_wayland_cmds_for_test();
+
+    session.exec_lua_for_test(&format!("require('nvgui').restart({})", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.table().surface_for_buf(buf).is_some_and(|n| n != old)
+    });
+    let new = session.table().surface_for_buf(buf).expect("yeni surface");
+    let restart_cmds = session.take_stop_wayland_cmds_for_test();
+    assert!(
+        restart_cmds
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Terminate(s) if *s == old)),
+        "restart Terminate göndermedi: {restart_cmds:?}"
+    );
+    assert!(
+        !restart_cmds
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Close(s) if *s == old)),
+        "restart Close gönderdi: {restart_cmds:?}"
+    );
+
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.table().surface_for_buf(buf).is_none()
+    });
+    let close_cmds = session.take_stop_wayland_cmds_for_test();
+    assert!(
+        close_cmds
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Close(s) if *s == new)),
+        "bwipeout Close göndermedi: {close_cmds:?}"
+    );
+    assert!(
+        !close_cmds
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Terminate(s) if *s == new)),
+        "bwipeout Terminate gönderdi: {close_cmds:?}"
+    );
 }

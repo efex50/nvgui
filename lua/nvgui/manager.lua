@@ -77,16 +77,29 @@ function M.refresh()
 end
 
 function M.open()
+  local old
   if panel and api.nvim_buf_is_valid(panel) then
     local win = vim.fn.win_findbuf(panel)[1]
     if win then api.nvim_set_current_win(win) return M.refresh() end
+    old = panel
   end
   help = false
-  panel = scratch("manager", {}, true)
-  api.nvim_create_autocmd("BufWipeout", {buffer = panel, once = true, callback = function()
+  local buf = scratch("manager", {}, true)
+  panel = buf
+  api.nvim_create_autocmd("BufWipeout", {buffer = buf, once = true, callback = function()
+    if panel ~= buf then return end
     panel, rows = nil, {}
     request = request + 1
   end})
+  -- Eski paneli eşzamanlı silmek nofile/BufWipeout bağlamında E937 üretebilir;
+  -- hâlâ gizli ve kullanılmıyorsa sonraki döngüde temizle.
+  if old then
+    vim.schedule(function()
+      if api.nvim_buf_is_valid(old) and old ~= api.nvim_get_current_buf() and not vim.fn.win_findbuf(old)[1] then
+        pcall(api.nvim_buf_delete, old, {force = true})
+      end
+    end)
+  end
   local function map(key, fn)
     vim.keymap.set("n", key, function()
       local item = rows[api.nvim_win_get_cursor(0)[1]]
@@ -97,6 +110,11 @@ function M.open()
   map("r", lifecycle.restart)
   map("l", M.log)
   map("<CR>", function(buf)
+    if not api.nvim_buf_is_valid(buf) then
+      lifecycle.sweep()
+      vim.notify("nvgui: uygulama bulunamadı", vim.log.levels.ERROR)
+      return
+    end
     local win = vim.fn.win_findbuf(buf)[1]
     if win then api.nvim_set_current_win(win) else lifecycle.place(buf, "split") end
     sync.sync_wins()

@@ -196,6 +196,8 @@ pub struct Session {
     image_sizes: HashMap<ImageKey, Size>,
     canvas_meta: HashMap<SurfaceRef, CanvasMeta>,
     wayland_meta: HashMap<SurfaceRef, WaylandMeta>,
+    #[cfg(test)]
+    stop_wayland_cmds_for_test: Vec<WaylandCmd>,
     closing_producers: Vec<CanvasProcess>,
     producer_viewports: HashMap<WinId, ViewportState>,
 
@@ -440,6 +442,8 @@ impl Session {
             image_sizes: HashMap::new(),
             canvas_meta: HashMap::new(),
             wayland_meta: HashMap::new(),
+            #[cfg(test)]
+            stop_wayland_cmds_for_test: Vec::new(),
             closing_producers: Vec::new(),
             producer_viewports: HashMap::new(),
             pending_requests: startup.pending,
@@ -602,6 +606,46 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn has_closing_producers_for_test(&self) -> bool {
         !self.closing_producers.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn canvas_event_for_test(&mut self, event: CanvasEvent) {
+        self.handle_canvas_event(event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_size_for_test(&self, key: &ImageKey) -> Option<Size> {
+        self.image_sizes.get(key).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parts_for_test(&self, id: SurfaceId) -> Option<&[(PartId, Rect)]> {
+        self.parts.get(&id).map(Vec::as_slice)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_stop_wayland_cmds_for_test(&mut self) -> Vec<WaylandCmd> {
+        std::mem::take(&mut self.stop_wayland_cmds_for_test)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats_surface_fps_for_test(&mut self, buf: BufId) -> Option<u64> {
+        let resp = self.reports.response(0, &self.table, &self.published_grids);
+        let Value::Map(top) = resp else {
+            return None;
+        };
+        let Some(Value::Array(rows)) = map_get(&top, "surfaces") else {
+            return None;
+        };
+        for row in rows {
+            let Value::Map(fields) = row else {
+                continue;
+            };
+            if map_get(fields, "buf").and_then(as_i64) == Some(buf.0 as i64) {
+                return map_get(fields, "fps").and_then(as_i64).map(|v| v as u64);
+            }
+        }
+        None
     }
 
     pub fn create_offscreen(&self, size: Size) -> Result<Offscreen, GpuError> {
@@ -899,7 +943,7 @@ impl Session {
                 let Some(kind) = self.table.entry(old.id).map(|e| e.kind) else {
                     return;
                 };
-                self.stop_surface(old);
+                self.stop_surface(old, true);
                 if self.table.entry(old.id).is_some_and(|e| {
                     matches!(
                         e.state,
@@ -1335,12 +1379,12 @@ impl Session {
         };
 
         self.reports.close(buf);
-        self.stop_surface(sref);
+        self.stop_surface(sref, false);
         self.notify_lua_state(buf, "Closing", Value::Map(Vec::new()));
         self.mark_scene_dirty_or_rebuild();
     }
 
-    fn stop_surface(&mut self, sref: SurfaceRef) {
+    fn stop_surface(&mut self, sref: SurfaceRef, terminate: bool) {
         self.release_surface_resources(sref);
 
         if let Some(mut meta) = self.canvas_meta.remove(&sref) {
@@ -1355,7 +1399,14 @@ impl Session {
         if self.wayland_meta.remove(&sref).is_some()
             && let Some(wl) = &self.wayland
         {
-            wl.send(WaylandCmd::Close(sref));
+            let cmd = if terminate {
+                WaylandCmd::Terminate(sref)
+            } else {
+                WaylandCmd::Close(sref)
+            };
+            #[cfg(test)]
+            self.stop_wayland_cmds_for_test.push(cmd.clone());
+            wl.send(cmd);
         }
     }
 
@@ -1411,7 +1462,7 @@ impl Session {
             }
             CanvasEvent::Frame(frame) => {
                 let sref = frame.key.owner;
-                if !self.table.is_current(sref) {
+                if !self.table.is_current(sref) || !self.canvas_meta.contains_key(&sref) {
                     return;
                 }
                 let Some(buf) = self.table.buf_for_surface(sref.id) else {
@@ -1602,7 +1653,7 @@ impl Session {
                 }
             }
             WaylandEvent::Layout(sref, part_rects) => {
-                if !self.table.is_current(sref) {
+                if !self.table.is_current(sref) || !self.wayland_meta.contains_key(&sref) {
                     return;
                 }
                 self.parts.insert(sref.id, part_rects);
@@ -1615,7 +1666,7 @@ impl Session {
                     _ => return,
                 };
                 let sref = key.owner;
-                if !self.table.is_current(sref) {
+                if !self.table.is_current(sref) || !self.wayland_meta.contains_key(&sref) {
                     return;
                 }
                 let Some(buf) = self.table.buf_for_surface(sref.id) else {

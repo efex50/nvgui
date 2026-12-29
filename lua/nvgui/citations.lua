@@ -17,12 +17,23 @@ local function skip_space(s, i)
 end
 
 --- `{...}` ya da `(...)` sonunu bulur; iç içe süslü parantez ve `\{` kaçışı sayılır.
-local function closing(s, i, close)
+local function closing(s, i, close, budget)
   local depth, quoted = 0, false
   local j = i
   while true do
+    local prev = j
     j = s:find('[\\{}%)"]', j)
-    if not j then return end
+    if not j then
+      if budget then
+        budget.left = budget.left - math.max(0, #s - prev + 1)
+        if budget.left < 0 then return nil, true end
+      end
+      return
+    end
+    if budget then
+      budget.left = budget.left - (j - prev + 1)
+      if budget.left < 0 then return nil, true end
+    end
     local c = s:sub(j, j)
     if c == "\\" then
       j = j + 1
@@ -30,13 +41,13 @@ local function closing(s, i, close)
       depth = depth + 1
     elseif c == "}" then
       if depth == 0 then
-        if close == "}" then return j end
+        if close == "}" and not quoted then return j end
       else
         depth = depth - 1
       end
     elseif c == ")" and close == ")" and depth == 0 and not quoted then
       return j
-    elseif c == '"' and close == ")" and depth == 0 then
+    elseif c == '"' and close ~= '"' and depth == 0 then
       quoted = not quoted
     elseif c == '"' and close == '"' and depth == 0 then
       return j
@@ -71,6 +82,7 @@ end
 function M.parse(text, strings)
   local entries = {}
   strings = strings or {}
+  local budget = { left = math.max(65536, 4 * #text) }
   local pos = 1
   while true do
     local at = text:find("@", pos, true)
@@ -83,7 +95,8 @@ function M.parse(text, strings)
     local c = open and text:sub(open, open)
     if not text:sub(line_start, at - 1):match("^%s*%%") and (c == "{" or c == "(") then
       local close = c == "{" and "}" or ")"
-      local stop = closing(text, open + 1, close)
+      local stop, exhausted = closing(text, open + 1, close, budget)
+      if exhausted then break end
       if stop then
         kind = kind:lower()
         local body = text:sub(open + 1, stop - 1)

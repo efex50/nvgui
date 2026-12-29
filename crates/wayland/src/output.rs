@@ -6,6 +6,7 @@ use std::{
     process::{Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use rustix::event::{PollFd, PollFlags, poll};
@@ -43,23 +44,43 @@ impl ProcessLog {
             (Vec::from(ring.bytes.clone()), ring.status, ring.error)
         };
         let mut text = String::new();
+        const MAX_SEQUENCE_CHARS: usize = 4096;
         enum Mode {
             Plain,
             Escape,
             Csi,
-            Sequence,
-            End,
+            Sequence(usize),
+            End(usize),
         }
         use Mode::*;
         let mut mode = Plain;
         for c in String::from_utf8_lossy(&bytes).chars() {
             mode = match (mode, c) {
-                (Sequence, '\x1b') => End,
-                (End, '\\') | (Sequence | End, '\x07' | '\u{9c}') => Plain,
-                (Sequence | End, _) => Sequence,
+                (Sequence(n) | End(n), '\x1b') => {
+                    if n >= MAX_SEQUENCE_CHARS {
+                        Escape
+                    } else {
+                        End(n + 1)
+                    }
+                }
+                (End(_), '\\') | (Sequence(_) | End(_), '\x07' | '\u{9c}') => Plain,
+                (Sequence(_) | End(_), '\n') => {
+                    text.push('\n');
+                    Plain
+                }
+                (Sequence(n) | End(n), c) => {
+                    if n >= MAX_SEQUENCE_CHARS {
+                        if !c.is_control() || c == '\t' {
+                            text.push(c);
+                        }
+                        Plain
+                    } else {
+                        Sequence(n + 1)
+                    }
+                }
                 (_, '\x1b') => Escape,
                 (Escape, '[') | (_, '\u{9b}') => Csi,
-                (Escape, ']' | 'P' | '^' | '_' | 'X') | (_, '\u{9d}') => Sequence,
+                (Escape, ']' | 'P' | '^' | '_' | 'X') | (_, '\u{9d}') => Sequence(0),
                 (Escape, ' '..='/') => Escape,
                 (Escape, _) | (Csi, '@'..='~') => Plain,
                 (Csi, _) => Csi,
@@ -140,11 +161,12 @@ impl Drop for OutputReader {
 
 fn pump(mut reader: PipeReader, stop: &PipeReader, dst: &ProcessLog) -> io::Result<()> {
     /// Durdurulurken boruda birikeni al; durmadan yazan bir torun thread'i tutamasın.
-    const LAST_READS: usize = 32;
+    const LAST_BYTES: usize = 1024 * 1024;
+    const LAST_TIME: Duration = Duration::from_millis(200);
     let mut block = [0; 16384];
-    let mut remaining = None;
+    let mut drain: Option<(usize, Instant)> = None;
     loop {
-        if remaining.is_none() {
+        if drain.is_none() {
             let mut fds = [
                 PollFd::new(&reader, PollFlags::IN),
                 PollFd::new(stop, PollFlags::IN),
@@ -155,14 +177,13 @@ fn pump(mut reader: PipeReader, stop: &PipeReader, dst: &ProcessLog) -> io::Resu
                 Err(e) => return Err(e.into()),
             }
             if !fds[1].revents().is_empty() {
-                remaining = Some(LAST_READS);
+                drain = Some((LAST_BYTES, Instant::now() + LAST_TIME));
             }
         }
-        if let Some(left) = &mut remaining {
-            if *left == 0 {
-                return Ok(());
-            }
-            *left -= 1;
+        if let Some((left, deadline)) = drain
+            && (left == 0 || Instant::now() >= deadline)
+        {
+            return Ok(());
         }
         match reader.read(&mut block) {
             Ok(0) => return Ok(()),
@@ -171,9 +192,12 @@ fn pump(mut reader: PipeReader, stop: &PipeReader, dst: &ProcessLog) -> io::Resu
                 let drop_count = (ring.bytes.len() + n).saturating_sub(LIMIT);
                 ring.bytes.drain(..drop_count);
                 ring.bytes.extend(&block[..n]);
+                if let Some((left, _)) = &mut drain {
+                    *left = left.saturating_sub(n);
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if remaining.is_some() {
+                if drain.is_some() {
                     return Ok(());
                 }
             }
@@ -186,7 +210,6 @@ fn pump(mut reader: PipeReader, stop: &PipeReader, dst: &ProcessLog) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     fn run(script: &str) -> (ProcessLog, ExitStatus, OutputReader) {
         let mut cmd = Command::new("sh");
@@ -243,5 +266,95 @@ mod tests {
         // Halkayı ebeveyn doldurur; torunun ne kadar yazabildiği yüke bağlıdır.
         let (log, _, _out) = run("head -c 200000 /dev/zero; (exec yes >&2) & sleep 0.1");
         assert_eq!(ring_len(&log).0, LIMIT);
+    }
+
+    fn log_text_from(bytes: &[u8]) -> String {
+        let log = ProcessLog::default();
+        log.lock().bytes.extend(bytes);
+        log.text()
+    }
+
+    #[test]
+    fn yarim_kacis_ve_cift_esc_st_sonraki_ciktiyi_yutmaz() {
+        assert_eq!(
+            log_text_from(b"\x1b]0;baslik\nError: fatal\n"),
+            "\nError: fatal\n"
+        );
+        assert_eq!(
+            log_text_from(b"once\x1b]0;baslik\x1b\x1b\\Error: fatal\n"),
+            "onceError: fatal\n"
+        );
+        assert_eq!(log_text_from(b"\x1b]0;baslik\x1b\nSON\n"), "\nSON\n");
+
+        let mut exact = b"\x1b]".to_vec();
+        exact.extend(std::iter::repeat_n(b'x', 4096));
+        exact.extend_from_slice(b"Error: fatal\n");
+        assert_eq!(log_text_from(&exact), "Error: fatal\n");
+
+        let mut over = b"\x1b]0;".to_vec();
+        over.extend(std::iter::repeat_n(b'x', 4100));
+        over.extend_from_slice(b"Error: fatal\n");
+        assert!(log_text_from(&over).ends_with("Error: fatal\n"));
+    }
+
+    #[test]
+    fn durdurma_sirasinda_cok_parca_ve_buyuk_boru_drenaj_edilir() {
+        use std::{io::Write, sync::mpsc};
+
+        // 1) 32'den fazla küçük parça durdurma sırasında kaybolmamalı.
+        let (reader, mut writer) = io::pipe().expect("boru");
+        let (stop_reader, stop_writer) = io::pipe().expect("stop borusu");
+        rustix::io::ioctl_fionbio(&reader, true).expect("nonblock");
+        for i in 0..64u32 {
+            write!(writer, "p{i:03} ").expect("yazma");
+        }
+        write!(writer, "KUCUK_SON\n").expect("son yazma");
+        drop(stop_writer);
+        let log = ProcessLog::default();
+        let log_dst = log.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = tx.send(pump(reader, &stop_reader, &log_dst));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pump zaman aşımı (küçük parçalar)");
+        handle.join().expect("pump thread");
+        drop(writer);
+        assert!(res.is_ok(), "{res:?}");
+        let text = log.text();
+        assert!(
+            text.contains("p000 ") && text.contains("KUCUK_SON\n"),
+            "{text:?}"
+        );
+
+        // 2) 512 KiB üstü veri (1 MiB boru) durdurma sırasında son satırı kaybetmemeli.
+        let (reader, mut writer) = io::pipe().expect("boru");
+        let (stop_reader, stop_writer) = io::pipe().expect("stop borusu");
+        rustix::io::ioctl_fionbio(&reader, true).expect("nonblock");
+        let actual =
+            rustix::pipe::fcntl_setpipe_size(&writer, 1024 * 1024).expect("boru 1 MiB yapılamadı");
+        assert!(actual > 32 * 16384, "boru boyutu küçük: {actual}");
+        let marker = b"BUYUK_SON\n";
+        let fill_len = (640 * 1024).min(actual - marker.len());
+        assert!(fill_len > 32 * 16384);
+        writer
+            .write_all(&vec![b'a'; fill_len])
+            .expect("dolgu yazma");
+        writer.write_all(marker).expect("son satır yazma");
+        drop(stop_writer);
+        let log = ProcessLog::default();
+        let log_dst = log.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = tx.send(pump(reader, &stop_reader, &log_dst));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pump zaman aşımı (büyük boru)");
+        handle.join().expect("pump thread");
+        drop(writer);
+        assert!(res.is_ok(), "{res:?}");
+        assert!(log.text().ends_with("BUYUK_SON\n"), "son satır kayboldu");
     }
 }

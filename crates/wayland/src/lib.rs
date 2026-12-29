@@ -66,6 +66,8 @@ pub enum WaylandCmd {
     Flush,
     /// xdg close -> süre dolarsa kendi başlattığımız sürece SIGTERM.
     Close(SurfaceRef),
+    /// Beklemeden süreç grubuna SIGTERM gönderir; süre dolarsa SIGKILL uygular.
+    Terminate(SurfaceRef),
     Shutdown,
 }
 
