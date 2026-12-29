@@ -1,10 +1,10 @@
 # nvgui için Arch paketi. Sabit commit ve sha256; güncellemek için ./update-source.sh <commit>.
 # Ayrıntı ve sınama: docs/PACKAGING.md, ./test.sh
 pkgname=nvgui
-_commit=2e1d1bcfc8998343fadff63239d1d2e3254ce340
-_count=61
+_commit=7ad097ffa4e87d425e1d96ee8331aacf0bc8acf0
+_count=91
 _pdfium=8230
-pkgver=0.1.0.r61
+pkgver=0.1.0.r91
 pkgrel=1
 pkgdesc='Wayland uygulamalarını bölmelere gömen Neovim arayüzü'
 arch=(x86_64)
@@ -27,7 +27,7 @@ source=("nvgui-$_commit.tar.gz::$url/archive/$_commit.tar.gz"
   # scripts/fetch-pdfium ile aynı dosya ve sha256 (test.sh eşleştiğini denetler).
   "pdfium-$_pdfium.tgz::https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/$_pdfium/pdfium-linux-x64.tgz")
 noextract=("pdfium-$_pdfium.tgz")
-sha256sums=('c718164fe7f5f49af627bcc970180a32aec4220c9850678308243f44478bbe47'
+sha256sums=('d2fd040938e3c5eabc515727e83aaa0ecb39934efb1dd18f36a8a298a8668db1'
   'c6574db9540041abed514ec5ab51a764a281b9c36bee764b81397ac39ead63a8')
 
 _bins=(nvgui nvgui-present nvgui-typst nvgui-image nvgui-pdf nvgui-canvas-triangle)
