@@ -2,12 +2,33 @@
 
 Neovim'i çalışma alanı yöneticisi olarak kullanan GUI. Wayland uygulamaları (PDF, video, tarayıcı) ve piksel canvas'ları Neovim split'lerinin içinde, buffer olarak yaşar. Rust, wgpu ve Smithay ile yazılır.
 
-**Durum:** M0–M5 kabul testlerini geçti. Ses ve video akışı henüz yok.
+**Durum:** günlük kullanıma hazır; yerel pencere, kalıcı oturum ve uzak oturum çalışır. Ayrıntı ve kalan işler [yol haritasında](docs/ROADMAP.md).
+
+| | Yerelde | Uzak oturumda (`--connect`) |
+|---|---|---|
+| Müzik ve video | `mpv` bu makinede çalar, ses doğrudan çıkar | `mpv` sunucuda çalışır; görüntü pencereyle birlikte kayıpsız akar, hareketli video bu yüzden çok bant ister |
+| Ses | Ayar gerekmez | Yalnız `--audio` ile bu bilgisayara gelir; mikrofon taşınmaz |
+| `:Nvgui remote` (tek uygulama) | — | Görüntü gelir, ses gelmez |
+
+## Gerekenler
+
+| Program | Ne için |
+|---|---|
+| Neovim ≥ 0.13, Vulkan sürücüsü (yazılımsal da olur) | zorunlu |
+| `mpv` | müzik ve video oynatma |
+| `ffmpeg`, `ffprobe` | seçicilerde video karesi, müzik kapağı ve bilgileri |
+| PDFium | PDF (pakette gelir; kaynaktan `scripts/fetch-pdfium`) |
+| `python3` + `jupyter_client`, `ipykernel` | Jupyter |
+| `git` | görsel karşılaştırma |
+| `ssh` | uzak oturum; tek uzak uygulama için iki uçta `waypipe` |
+| `pulseaudio-utils` | uzak ses (iki uçta) |
+
+Eksikleri ve etkilenen özelliği `:checkhealth nvgui` yazar. Typst önizlemesi ek program istemez.
 
 ## Deneme
 
 ```sh
-scripts/host cargo build --release -p nvgui -p nvgui-typst -p nvgui-canvas-triangle
+scripts/host cargo build --release --workspace
 target/release/nvgui --clean belge.typ
 ```
 
@@ -16,7 +37,8 @@ target/release/nvgui --clean belge.typ
 | `:Nvgui typst` | Canlı typst önizlemesi (kaydetmeden güncellenir) |
 | `:Nvgui markdown` | Markdown'da önizleme ile düz metin arasında geçiş |
 | `:Nvgui jupyter run` | `# %%` hücresini Jupyter çekirdeğinde çalıştırır |
-| `:Nvgui triangle` | RGBA üçgen, canvas testi |
+| `:Show <dosya>` | Dosyayı türüne göre açar (resim, PDF, video, müzik, Typst…) |
+| `:Nvgui manager` | Açık uygulamaları yönetir |
 | `:Nvgui run <program>` | Wayland uygulamasını split'te açar; `i` ile içine gir, `Esc Esc` ya da `Ctrl+\` ile çık |
 | `:Nvgui remote <hedef> <komut...>` | Yalnız o uygulamayı sunucuda çalıştırıp yerel split'te gösterir |
 

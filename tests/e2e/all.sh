@@ -54,6 +54,7 @@ fi
 
 PASS=0
 FAIL=0
+SKIP=0
 SUMMARY=""
 
 for s in $SCENARIOS; do
@@ -79,6 +80,12 @@ for s in $SCENARIOS; do
     SUMMARY="${SUMMARY}GEÇTİ  ${name} (${dur}s)\n"
   else
     rc=$?
+    # 77: gerekli program yok, senaryo koşmadı.
+    if [ "$rc" -eq 77 ] && [ -z "${E2E_STRICT:-}" ]; then
+      SKIP=$((SKIP + 1))
+      SUMMARY="${SUMMARY}ATLANDI ${name}\n"
+      continue
+    fi
     dur="$(($(date +%s) - start_ts))"
     FAIL=$((FAIL + 1))
     SUMMARY="${SUMMARY}KALDI  ${name} (rc=${rc}, ${dur}s)\n"
@@ -92,5 +99,5 @@ done
 echo ""
 echo "================ E2E ÖZET ================"
 printf "%b" "$SUMMARY"
-echo "Toplam: $PASS geçti, $FAIL kaldı"
+echo "Toplam: $PASS geçti, $FAIL kaldı, $SKIP atlandı"
 [ "$FAIL" -eq 0 ]

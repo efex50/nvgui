@@ -28,6 +28,9 @@ local root = vim.fn.tempname() .. " jp `x` 'ğ'"
 vim.fn.mkdir(root, "p")
 
 local kernel_python = vim.env.NVGUI_JUPYTER_PYTHON or (here .. "/target/tmp/jvenv/bin/python")
+if vim.fn.executable(kernel_python) == 0 then
+  kernel_python = vim.fn.exepath("python3")
+end
 local has_kernel = vim.fn.executable(kernel_python) == 1
   and vim.system({ kernel_python, "-c", "import ipykernel, matplotlib, pandas, nbformat" }):wait(20000).code == 0
 

@@ -48,15 +48,19 @@ jobs:
         run: scripts/fetch-pdfium
       - name: cargo test
         timeout-minutes: 25
-        run: scripts/dev cargo test --workspace --locked
+        # Oturum testleri örnek üreticiyi çalıştırır; `cargo test` ikililerini üretmeyebilir.
+        run: |
+          scripts/dev cargo build --locked -p nvgui-canvas-triangle -p nvgui-mpris
+          scripts/dev cargo test --workspace --locked --no-fail-fast
       - name: Lua testleri
         timeout-minutes: 8
         run: scripts/dev bash tests/lua/run.sh
 
-  # ubuntu-latest'te GPU yok; senaryolar lavapipe ile koşar. İkisi matris dışı, çünkü
-  # /dev/dri olmadan geçmiyor (elle, GPU'lu makinede `scripts/dev tests/e2e/all.sh dmabuf media`):
+  # ubuntu-latest'te GPU yok; senaryolar lavapipe ile koşar. Bunlar matris dışı, çünkü
+  # dmabuf ve media /dev/dri olmadan geçmiyor (elle, GPU'lu makinede `scripts/dev tests/e2e/all.sh dmabuf media`):
   #   dmabuf: nvgui DMA-BUF biçimi sunamaz (formats=0), mpv Vulkan aygıtı bulamaz.
   #   media: nvgui içindeki mpv görüntü çıkışı açamaz (Vulkan aygıtı yok, EGL yazılım çizici).
+  #   pickers: depoda olmayan üç eklentinin yerel kopyasını ister (NVGUI_PICKERS_DIR).
   e2e:
     name: e2e (${{ matrix.group }})
     runs-on: ubuntu-latest
@@ -72,7 +76,9 @@ jobs:
           - group: medya
             scenarios: triangle typst pan image pdf
           - group: arayuz
-            scenarios: window preview telescope
+            scenarios: window preview telescope manage color
+          - group: belge
+            scenarios: markdown jupyter gallery pdf_notes synctex gitdiff mpris
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,9 +97,10 @@ jobs:
         env:
           E2E_OUT: ${{ github.workspace }}/target/e2e
           SCENARIOS: ${{ matrix.scenarios }}
+        # Atlanan senaryo burada hata sayılır.
         run: |
           mkdir -p "$E2E_OUT"
-          scripts/dev tests/e2e/all.sh $SCENARIOS
+          scripts/dev env E2E_STRICT=1 tests/e2e/all.sh $SCENARIOS
       - name: Başarısızlık günlükleri ve ekran görüntüleri
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
