@@ -203,6 +203,155 @@ subgit("commit", "-q", "--allow-empty", "-m", "s2")
 refused({ "modul.png" }, "Alt modül modul.png")
 assert(not uv.fs_stat(root .. "/CALISTI"), "textconv ya da dış diff çalıştı")
 
+-- clean/process/required filtreleri çalıştırılmamalı ve required=true hata vermemeli.
+do
+  local froot = vim.fn.tempname() .. "-filter"
+  vim.fn.mkdir(froot, "p")
+  froot = uv.fs_realpath(froot)
+  local function fgit(...)
+    local out = vim.system({ "git", "-C", froot, ... }, { env = { GIT_CONFIG_GLOBAL = "/dev/null" } }):wait()
+    assert(out.code == 0, table.concat({ ... }, " ") .. ": " .. out.stderr)
+    return out.stdout
+  end
+  local function fwrite(rel, data)
+    local f = assert(io.open(froot .. "/" .. rel, "wb"))
+    f:write(data)
+    f:close()
+  end
+  local function shq(s)
+    return "'" .. s:gsub("'", "'\\''") .. "'"
+  end
+  local ok, err = pcall(function()
+    fgit("init", "-q", "-b", "main")
+    fgit("config", "user.name", "t")
+    fgit("config", "user.email", "t@example.invalid")
+    fwrite(".gitattributes", table.concat({
+      "clean.png filter=evil",
+      "eski-clean.png filter=evil",
+      "yeni-clean.png filter=evil",
+      "proc.png filter=evil2",
+    }, "\n") .. "\n")
+    fwrite("clean.png", "clean-1")
+    fwrite("proc.png", "proc-1")
+    fwrite("eski-clean.png", string.rep("tasinan-clean\n", 20))
+    fgit("add", "-A")
+    fgit("commit", "-q", "-m", "bir")
+    fgit("mv", "eski-clean.png", "yeni-clean.png")
+    fgit("config", "filter.evil.clean", "touch " .. shq(froot .. "/CLEAN_RAN") .. "; cat")
+    fgit("config", "filter.evil.required", "true")
+    fgit("config", "filter.evil2.process", "touch " .. shq(froot .. "/PROC_RAN") .. "; exit 1")
+    fgit("config", "filter.evil2.required", "true")
+    -- Dosya stat'ı indeksten farklılaştırılır (boyut ve içerik değişir).
+    fwrite("clean.png", "clean-22")
+    fwrite("proc.png", "proc-22")
+    fwrite("yeni-clean.png", string.rep("tasinan-clean\n", 20) .. "x")
+
+    local o1, n1 = opened({ froot .. "/clean.png" })
+    assert(read(o1) == "clean-1" and n1 == froot .. "/clean.png")
+    close("q", o1)
+    local o2, n2 = opened({ froot .. "/proc.png" })
+    assert(read(o2) == "proc-1" and n2 == froot .. "/proc.png")
+    close("q", o2)
+    -- required=true hata verseydi rename bulunamaz ve o3 == "-" olurdu.
+    local o3, n3 = opened({ froot .. "/yeni-clean.png" })
+    assert(o3 ~= "-" and read(o3):find("tasinan-clean", 1, true) and n3 == froot .. "/yeni-clean.png", o3 .. " " .. n3)
+    close("q", o3)
+    assert(not uv.fs_stat(froot .. "/CLEAN_RAN"), "clean filtresi çalıştı")
+    assert(not uv.fs_stat(froot .. "/PROC_RAN"), "process filtresi çalıştı")
+  end)
+  vim.fn.delete(froot, "rf")
+  assert(ok, err)
+end
+
+-- Boyut sınırını aşan blob git show çağrılmadan reddedilir; GIT_NO_LAZY_FETCH=1 ayarlı olmalı.
+do
+  local diff = require("nvgui.diff")
+  local real_system = vim.system
+  local real_max = diff._max_bytes
+  local calls = {}
+  vim.system = function(cmd, opts)
+    if cmd[1] == "git" then
+      calls[#calls + 1] = { cmd = cmd, env = opts and opts.env or {} }
+    end
+    return real_system(cmd, opts)
+  end
+  local ok, err = pcall(function()
+    vim.env.GIT_NO_LAZY_FETCH = "0"
+    diff._max_bytes = 3
+    refused({ "a.png" }, "boyut sınırını aşıyor")
+  end)
+  vim.system = real_system
+  diff._max_bytes = real_max
+  vim.env.GIT_NO_LAZY_FETCH = nil
+  assert(ok, err)
+  assert(#calls > 0, "git çağrısı yakalanmadı")
+  local saw_ls_tree_l = false
+  for _, call in ipairs(calls) do
+    assert(call.env.GIT_NO_LAZY_FETCH == "1", "GIT_NO_LAZY_FETCH eksik: " .. vim.inspect(call.cmd))
+    local sub
+    for i = 1, #call.cmd - 1 do
+      if call.cmd[i] == "core.fsmonitor=false" then
+        sub = call.cmd[i + 1]
+        break
+      end
+    end
+    assert(sub ~= "show", "boyut sınırı aşılınca git show çağrılmamalı")
+    if sub == "ls-tree" then
+      for i = 1, #call.cmd do
+        if call.cmd[i] == "-l" then
+          saw_ls_tree_l = true
+          break
+        end
+      end
+    end
+  end
+  assert(saw_ls_tree_l, "ls-tree -l çağrılmadı")
+end
+
+-- uv.fs_write kısmi yazma döndürse de geçici dosyanın tüm içeriği yazılmalı.
+do
+  local real_write = uv.fs_write
+  local writes = 0
+  uv.fs_write = function(fd, chunk, offset)
+    writes = writes + 1
+    local part = #chunk > 2 and chunk:sub(1, 2) or chunk
+    return real_write(fd, part, offset)
+  end
+  local o
+  local ok, err = pcall(function()
+    o = opened({ "a.png" })
+    assert(writes == 3, "beklenen kısmi yazma sayısı 3, gelen: " .. writes)
+    assert(read(o) == "IKI\0\n")
+  end)
+  uv.fs_write = real_write
+  if o and #gui.list() > 0 then
+    close("q", o)
+  end
+  assert(ok, err)
+end
+
+-- Pencere başka buffer'a geçtiğinde gelen durum mesajı o pencerenin winbar'ını ezmemeli.
+do
+  local o, _, cbuf = opened({ "a.png" })
+  local win = api.nvim_get_current_win()
+  local other = api.nvim_create_buf(false, true)
+  local ok, err = pcall(function()
+    api.nvim_win_set_buf(win, other)
+    vim.wo[win][0].winbar = "baska"
+    gui._on_message(cbuf, vim.json.encode({ view = 2, percent = 99, threshold = 10, page = 1, pages = 1, missing = vim.NIL, error = vim.NIL }))
+    assert(vim.wo[win][0].winbar == "baska", "winbar ezildi: " .. vim.wo[win][0].winbar)
+  end)
+  assert(vim.wait(1000, function() return #gui.list() == 0 end), "canvas kapanmadı")
+  assert(vim.wait(1000, function() return not uv.fs_stat(vim.fs.dirname(o)) end), "geçici dizin kaldı")
+  if api.nvim_win_is_valid(win) and #api.nvim_list_tabpages() > 1 then
+    api.nvim_win_close(win, true)
+  end
+  if api.nvim_buf_is_valid(other) then
+    api.nvim_buf_delete(other, { force = true })
+  end
+  assert(ok, err)
+end
+
 -- Üretici başarısız olursa ve çıkışta artık kalmaz.
 old, new, buf = opened({ "a.png" })
 gui._on_state(buf, "Failed", {})

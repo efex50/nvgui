@@ -55,14 +55,18 @@ local function dispatch(s, cmd)
   elseif op == "Shuffle" and s.shuffle ~= x then
     music.toggle_shuffle()
   elseif op == "LoopStatus" then
-    p:set("loop-file", x == "Track" and "inf" or "no")
-    p:set("loop-playlist", x == "Playlist" and "inf" or "no")
+    -- Ara "None" yayınlanmasın diye iki alanı mpv yanıtından önce güncelle.
+    s.loop_file = x == "Track" and "inf" or "no"
+    s.loop_playlist = x == "Playlist" and "inf" or "no"
+    p:set("loop-file", s.loop_file)
+    p:set("loop-playlist", s.loop_playlist)
   end
 end
 
 function M.attach(s, bin)
   local p = s.player
-  local job, scheduled, seeked, seeking, last
+  local job, scheduled, seeked, seeking, last, stop
+  local alive = {}
   local tags, rate = {}, 1
   local function publish()
     scheduled = false
@@ -79,7 +83,7 @@ function M.attach(s, bin)
       status = (not path or path == "") and "Stopped" or (s.paused and "Paused" or "Playing"),
       ["repeat"] = s.loop_file == "inf" and "Track" or (loop and "Playlist" or "None"),
       shuffle = s.shuffle, volume = s.mute and 0 or s.volume / 100, rate = rate,
-      track = track, play = n > 0, next = n > 0 and (loop or s.playing_pos < n - 1),
+      track = track, play = n > 0, next = n > 0 and (loop or (s.playing_pos >= 0 and s.playing_pos < n - 1)),
       previous = n > 0 and (loop or s.playing_pos > 0),
     }
     if not seeked and vim.deep_equal(last, snapshot) then return end
@@ -87,7 +91,10 @@ function M.attach(s, bin)
     snapshot.position = math.floor(s.time_pos * 1e6)
     snapshot.seeked = seeked == true
     seeked = false
-    if vim.fn.chansend(job, vim.json.encode(snapshot) .. "\n") == 0 then disabled() end
+    if vim.fn.chansend(job, vim.json.encode(snapshot) .. "\n") == 0 then
+      stop()
+      disabled()
+    end
   end
   local function update()
     if job and not scheduled then
@@ -95,11 +102,22 @@ function M.attach(s, bin)
       vim.schedule(publish)
     end
   end
-  local function stop()
+  stop = function()
     if not job then return end
     local id = job
     job, last, seeking, seeked = nil, nil, nil, nil
-    vim.fn.chanclose(id, "stdin")
+    pcall(vim.fn.chanclose, id, "stdin")
+    -- Yardımcı stdin kapanınca çıkar; 200 ms sonra hâlâ yaşıyorsa durdur.
+    vim.defer_fn(function()
+      if not alive[id] then return end
+      local ok_w, wait_res = pcall(vim.fn.jobwait, { id }, 0)
+      if ok_w and type(wait_res) == "table" and wait_res[1] ~= -1 then
+        alive[id] = nil
+        return
+      end
+      alive[id] = nil
+      pcall(vim.fn.jobstop, id)
+    end, 200)
   end
   local function start()
     if job or M.disabled then return end
@@ -119,6 +137,7 @@ function M.attach(s, bin)
         end
       end,
       on_exit = function(j)
+        alive[j] = nil
         if j == job then
           job = nil
           disabled()
@@ -127,6 +146,7 @@ function M.attach(s, bin)
     })
     if id <= 0 then return disabled() end
     job = id
+    alive[id] = true
     update()
   end
   p:on("state", function(state)
@@ -146,6 +166,7 @@ function M.attach(s, bin)
     update()
   end)
   p:on("seek", function() seeking = true end)
+  p:on("end-file", function() seeking, seeked = false, false end)
   p:on("playback-restart", function()
     if seeking then
       seeking, seeked = false, true
@@ -153,6 +174,7 @@ function M.attach(s, bin)
     end
   end)
   p:on("property-change", function(msg)
+    if msg.name == "path" then seeking, seeked = false, false end
     if msg.name ~= "time-pos" then update() end
   end)
   if p.state == "calisiyor" then start() end

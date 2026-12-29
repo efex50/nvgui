@@ -871,6 +871,26 @@ fn decode_static_with_orientation(
 }
 
 /// Dosyayı diskten güvenli biçimde çözer. Tüm panikler yakalanıp Türkçe hataya çevrilir.
+/// Çözmeden, yalnız başlıktan okunan boyut. SVG için `None`.
+pub fn probe_dimensions(path: &Path) -> Result<Option<(u32, u32)>, String> {
+    let (mut file, stamp) = open_regular_file(path)?;
+    let format = match sniff_header(&mut file, stamp.len)? {
+        Some(ImageFormatKind::Png) => image::ImageFormat::Png,
+        Some(ImageFormatKind::Jpeg) => image::ImageFormat::Jpeg,
+        Some(ImageFormatKind::Webp) => image::ImageFormat::WebP,
+        Some(ImageFormatKind::Gif) => image::ImageFormat::Gif,
+        Some(ImageFormatKind::Bmp) => image::ImageFormat::Bmp,
+        Some(ImageFormatKind::Svg) => return Ok(None),
+        None => return Err("desteklenmeyen veya tanınmayan resim biçimi".into()),
+    };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("dosya başa sarılamadı: {e}"))?;
+    image::ImageReader::with_format(BufReader::new(file), format)
+        .into_dimensions()
+        .map(Some)
+        .map_err(|e| format!("resim başlığı okunamadı: {e}"))
+}
+
 pub fn load_image_from_path(path: &Path) -> Result<LoadedImage, String> {
     let start = Instant::now();
     let res = catch_unwind(AssertUnwindSafe(|| load_inner(path, start)));

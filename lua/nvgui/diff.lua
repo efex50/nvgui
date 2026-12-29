@@ -4,6 +4,8 @@ local panel = require("nvgui.panel")
 local M = {}
 
 local EXTS = { png = true, jpg = true, jpeg = true, webp = true, gif = true, svg = true, pdf = true }
+local MAX_BYTES = 512 * 1024 * 1024
+M._max_bytes = MAX_BYTES
 local TIMEOUT_MS = 15000
 
 local function warn(msg)
@@ -16,19 +18,25 @@ local function ext_of(path)
 end
 
 --- Git'i kabuk, pager ve çağıranın GIT_* ortamı olmadan çalıştırır.
-local function git(dir, args)
+local function git(dir, args, extra_env)
   local env = vim.fn.environ()
   for name in pairs(env) do
     if name:match("^GIT_") then
       env[name] = nil
     end
   end
+  env.GIT_NO_LAZY_FETCH = "1"
+  if extra_env then
+    for name, value in pairs(extra_env) do
+      env[name] = value
+    end
+  end
   local argv = { "git", "-C", dir, "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false" }
   local out = vim.system(vim.list_extend(argv, args), { env = env, clear_env = true, timeout = TIMEOUT_MS }):wait()
   if out.code ~= 0 then
-    return nil, vim.trim(out.stderr or "")
+    return nil, vim.trim(out.stderr or ""), out.code
   end
-  return out.stdout or ""
+  return out.stdout or "", nil, 0
 end
 
 --- Depo kökü ve köke göre yol. Silinmiş dosyanın klasörü de silinmiş olabilir.
@@ -49,14 +57,49 @@ local function locate(path)
   return root, prefix .. rest
 end
 
+--- Depoda tanımlı clean/process/required filtrelerini boşaltan ortam değişkenlerini üretir.
+local function no_filter_env(root)
+  local out, _, code = git(root, { "config", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process|required)$" })
+  if not out then
+    return code == 1 and {} or nil
+  end
+  local seen, env, n = {}, {}, 0
+  for _, key in ipairs(vim.split(out, "\0", { plain = true, trimempty = true })) do
+    local drv = key:match("^filter%.(.+)%.[^.]+$")
+    if drv and not seen[drv] then
+      seen[drv] = true
+      for _, pair in ipairs({
+        { "clean", "" },
+        { "process", "" },
+        { "required", "false" },
+      }) do
+        env["GIT_CONFIG_KEY_" .. n] = "filter." .. drv .. "." .. pair[1]
+        env["GIT_CONFIG_VALUE_" .. n] = pair[2]
+        n = n + 1
+      end
+    end
+  end
+  if n > 0 then
+    env.GIT_CONFIG_COUNT = tostring(n)
+  end
+  return env
+end
+
 --- Sürümler arasında yeniden adlandırıldıysa {eski, yeni} adlarını bulur.
 local function names(root, rel, from, to)
-  local args = { "diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "-M", "--diff-filter=R", from }
+  local extra
+  if not to then
+    extra = no_filter_env(root)
+    if not extra then
+      return rel, rel
+    end
+  end
+  local args = { "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--name-status", "-z", "-M", "--diff-filter=R", from }
   if to then
     args[#args + 1] = to
   end
   args[#args + 1] = "--"
-  local out = git(root, args) or ""
+  local out = git(root, args, extra) or ""
   local fields = vim.split(out, "\0", { plain = true, trimempty = true })
   for i = 1, #fields - 2, 3 do
     local old, new = fields[i + 1], fields[i + 2]
@@ -69,9 +112,16 @@ end
 
 local function write(path, data)
   local fd = assert(uv.fs_open(path, "w", tonumber("600", 8)))
-  local n = uv.fs_write(fd, data, 0)
+  local pos = 0
+  while pos < #data do
+    local n, err = uv.fs_write(fd, pos == 0 and data or data:sub(pos + 1), pos)
+    if not n or n <= 0 then
+      uv.fs_close(fd)
+      error(err or "geçici dosya yazılamadı")
+    end
+    pos = pos + n
+  end
   uv.fs_close(fd)
-  assert(n == #data, "geçici dosya yazılamadı")
 end
 
 local function lfs(data)
@@ -108,11 +158,11 @@ local function side(root, rel, commit, label, tmp, slot)
     return { path = path }
   end
 
-  local entry, err = git(root, { "ls-tree", "-z", "--full-tree", commit, "--", rel })
+  local entry, err = git(root, { "ls-tree", "-z", "-l", "--full-tree", commit, "--", rel })
   if not entry then
     return nil, err
   end
-  local mode, kind, id = entry:match("^(%d+) (%a+) (%x+)\t")
+  local mode, kind, id, size = entry:match("^(%d+) (%a+) (%x+)%s+([%d-]+)\t")
   if not mode then
     return { missing = true }
   end
@@ -121,6 +171,10 @@ local function side(root, rel, commit, label, tmp, slot)
   end
   if kind ~= "blob" or mode == "120000" then
     return nil, label .. ": " .. rel .. " düzenli bir dosya değil"
+  end
+  local bytes = tonumber(size)
+  if bytes and bytes > (M._max_bytes or MAX_BYTES) then
+    return nil, label .. ": dosya boyut sınırını aşıyor (en fazla 512 MiB)"
   end
   local data, show_err = git(root, { "show", "--no-ext-diff", "--no-textconv", commit .. ":" .. rel, "--" })
   if not data then
@@ -236,7 +290,8 @@ local function show(old, new, labels, name, tmp)
 
   cv:on("message", function(data)
     local valid, status = pcall(vim.json.decode, data)
-    if valid and type(status) == "table" and type(status.view) == "number" and api.nvim_win_is_valid(win) then
+    if valid and type(status) == "table" and type(status.view) == "number"
+      and api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == cv.buf then
       vim.wo[win][0].winbar = winbar(status, labels)
       if type(status.error) == "string" and status.error ~= shown_error then
         shown_error = status.error

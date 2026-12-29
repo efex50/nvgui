@@ -68,6 +68,7 @@ local state = {
   shuffle = false,
   playing_pos = -1,
   playing_id = nil,
+  play_gen = 0,
   media_title = nil,
   current_path = nil,
   mpv_state = "kapali",
@@ -1248,6 +1249,7 @@ local function ensure_player(opts)
   p:observe("path", function(val)
     local next_path = type(val) == "string" and val or nil
     if next_path ~= state.current_path then
+      state.play_gen = state.play_gen + 1
       state.current_path = next_path
       update_cover_art(false)
     end
@@ -1405,6 +1407,7 @@ local function append_tracks(tracks)
   local buf = ensure_buffer()
   local was_empty = #state.mpv_items == 0
   local start_flag = was_empty and "append-play" or "append"
+  local gen = state.play_gen
 
   local added = {}
   state.in_flight_syncs = state.in_flight_syncs + #tracks
@@ -1418,7 +1421,8 @@ local function append_tracks(tracks)
       state.in_flight_syncs = math.max(0, state.in_flight_syncs - 1)
       if not err and type(data) == "table" and type(data.playlist_entry_id) == "number" then
         item.id = math.floor(data.playlist_entry_id)
-        if was_empty and i == 1 then
+        -- Uçuşta stop/play_index/close/path geldiyse eski yanıt durumu ezmesin.
+        if was_empty and i == 1 and state.play_gen == gen then
           state.playing_pos = 0
           state.playing_id = item.id
           state.current_path = item.path
@@ -1495,6 +1499,7 @@ function M.play_index(idx)
   if n < 0 then
     n = 0
   end
+  state.play_gen = state.play_gen + 1
   p:command({ "playlist-play-index", n })
   p:set("pause", false)
   return true
@@ -1533,6 +1538,7 @@ function M.stop()
     return false
   end
   p:command({ "stop", "keep-playlist" })
+  state.play_gen = state.play_gen + 1
   state.paused = false
   state.time_pos = 0
   state.duration = 0
@@ -1543,6 +1549,7 @@ function M.stop()
   close_cover_window()
   cleanup_cover_tmp()
   render_ui()
+  if state.publish then state.publish() end
   return true
 end
 
@@ -1674,6 +1681,7 @@ function M.close()
     pcall(state.player.close, state.player)
     state.player = nil
   end
+  state.play_gen = state.play_gen + 1
   state.publish, state.art, state.shuffle = nil, nil, false
   state.mpv_state = "kapali"
   state.mpv_items = {}
