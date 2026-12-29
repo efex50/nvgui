@@ -6,7 +6,7 @@ pub mod keymap;
 mod keys;
 
 use nvgui_core::geometry::{Point, Size};
-use nvgui_core::input::{PlatformEvent, PointerEvent};
+use nvgui_core::input::{Modifiers, PlatformEvent, PointerEvent};
 use tracing::level_filters::LevelFilter;
 use winit::event::{Ime, WindowEvent};
 use winit::window::{CursorIcon, Fullscreen, Window};
@@ -105,8 +105,14 @@ impl HostInput {
                 one(PlatformEvent::Focus(*focused))
             }
             WindowEvent::ModifiersChanged(mods) => {
-                self.translator.set_modifiers(mods.state());
-                Vec::new()
+                let m = mods.state();
+                self.translator.set_modifiers(m);
+                one(PlatformEvent::Modifiers(Modifiers {
+                    shift: m.shift_key(),
+                    ctrl: m.control_key(),
+                    alt: m.alt_key(),
+                    logo: m.super_key(),
+                }))
             }
             WindowEvent::KeyboardInput {
                 event,

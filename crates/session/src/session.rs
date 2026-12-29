@@ -25,6 +25,7 @@ use nvgui_gpu::{
     GpuError, Offscreen, Options as GpuOptions, Renderer, WgpuRenderer, WindowSurface,
 };
 use nvgui_ipc::canvas::Viewport as IpcViewport;
+use nvgui_ipc::canvas::{Pointer as CanvasPointer, PointerKind, Scroll as CanvasScroll};
 use nvgui_ipc::server::{CanvasCmd, CanvasEvent, CanvasServer};
 use nvgui_nvim::{Endpoint, MouseAction, MouseButton, NvimClient, NvimError, NvimEvent, RequestId};
 use nvgui_wayland::{Config as WaylandConfig, SpawnSpec, WaylandCmd, WaylandEvent, WaylandHandle};
@@ -35,6 +36,12 @@ use crate::{Engine, SessionEvent};
 
 const DEFAULT_TITLE: &str = "nvgui";
 const PROTOCOL_VERSION: u64 = 1;
+/// Kendiliğinden kopan üreticinin çıkış kodu için en uzun bekleme.
+const EXIT_CODE_GRACE: Duration = Duration::from_millis(100);
+/// Kendiliğinden kopan üreticinin çıkış kodunu yoklama aralığı.
+const EXIT_CODE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Tek `pump()` çağrısında işlenecek en fazla canvas olayı.
+const MAX_CANVAS_EVENTS_PER_PUMP: usize = 256;
 /// Neovim bu sürede yanıt vermezse açılış beklemeden sürer.
 const EARLY_ATTACH_WAIT: Duration = Duration::from_secs(1);
 const INIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -154,6 +161,14 @@ struct WaylandMeta {
     last_sent_visible: Option<bool>,
 }
 
+struct PendingDisconnect {
+    sref: SurfaceRef,
+    buf: BufId,
+    proc: CanvasProcess,
+    deadline: Instant,
+    next_poll: Instant,
+}
+
 pub struct Session {
     transfer: transfer::Transfer,
     nvim: Option<NvimClient>,
@@ -171,6 +186,7 @@ pub struct Session {
     lua_dir: Option<PathBuf>,
     share_clipboard: bool,
     ui_only: bool,
+    waker: Waker,
     output_size: Size,
     output_scale: f64,
     font_family: String,
@@ -207,6 +223,7 @@ pub struct Session {
     #[cfg(test)]
     stop_wayland_cmds_for_test: Vec<WaylandCmd>,
     closing_producers: Vec<CanvasProcess>,
+    pending_disconnects: Vec<PendingDisconnect>,
     producer_viewports: HashMap<WinId, ViewportState>,
 
     pending_requests: HashMap<RequestId, PendingRequest>,
@@ -219,6 +236,8 @@ pub struct Session {
     attached_grid_size: (u32, u32),
 
     last_pointer_pos: Point,
+    /// Odak bildirimi gönderilmiş canvas.
+    canvas_focus: Option<SurfaceRef>,
     last_mouse_cell: Option<(GridId, u32, u32)>,
     nvim_drag_button: Option<MouseButton>,
     /// Yüzen pencerenin kenarından başlayan sürükleme ekran koordinatıyla iletilir:
@@ -425,7 +444,7 @@ impl Session {
         let is_remote_server = matches!(config.endpoint, Endpoint::Socket(_));
 
         let mut session = Self {
-            transfer: transfer::Transfer::new(config.waker),
+            transfer: transfer::Transfer::new(config.waker.clone()),
             nvim: Some(startup.nvim),
             early_events: startup.events,
             created_at: startup.started_at,
@@ -440,6 +459,7 @@ impl Session {
             lua_dir: config.lua_dir,
             ui_only: config.ui_only,
             share_clipboard: config.share_clipboard,
+            waker: config.waker,
             output_size: config.output_size,
             output_scale: sanitize_scale(config.output_scale),
             initial_font: (
@@ -475,6 +495,7 @@ impl Session {
             #[cfg(test)]
             stop_wayland_cmds_for_test: Vec::new(),
             closing_producers: Vec::new(),
+            pending_disconnects: Vec::new(),
             producer_viewports: HashMap::new(),
             pending_requests: startup.pending,
             nvim_chan: startup.chan,
@@ -483,6 +504,7 @@ impl Session {
             output_visible: true,
             attached_grid_size: startup.attached_grid.unwrap_or((0, 0)),
             last_pointer_pos: Point::default(),
+            canvas_focus: None,
             last_mouse_cell: None,
             nvim_drag_button: None,
             nvim_screen_drag: false,
@@ -647,6 +669,20 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_pending_disconnects_for_test(&self) -> bool {
+        !self.pending_disconnects.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pump_canvas_for_test(
+        &mut self,
+        mut next: impl FnMut() -> Option<CanvasEvent>,
+    ) -> bool {
+        self.drain_canvas_events_with(|_| next());
+        std::mem::take(&mut self.redraw_needed)
+    }
+
+    #[cfg(test)]
     pub(crate) fn canvas_event_for_test(&mut self, event: CanvasEvent) {
         self.handle_canvas_event(event);
     }
@@ -745,12 +781,37 @@ impl Session {
         while let Some(ev) = self.wayland.as_ref().and_then(WaylandHandle::try_recv) {
             self.handle_wayland_event(ev);
         }
-        while let Some(ev) = self.canvas_server.as_ref().and_then(CanvasServer::try_recv) {
-            self.handle_canvas_event(ev);
-        }
+        self.drain_canvas_events_with(|s| {
+            s.canvas_server.as_ref().and_then(CanvasServer::try_recv)
+        });
         self.poll_data();
         self.poll_processes(Instant::now());
         std::mem::take(&mut self.redraw_needed)
+    }
+
+    fn drain_canvas_events_with(&mut self, mut try_recv: impl FnMut(&Self) -> Option<CanvasEvent>) {
+        let mut framed_surfaces: Vec<SurfaceRef> = Vec::new();
+        let mut canvas_events = 0usize;
+        while let Some(ev) = try_recv(self) {
+            let repeated = if let CanvasEvent::Frame(ref frame) = ev {
+                let sref = frame.key.owner;
+                if framed_surfaces.contains(&sref) {
+                    true
+                } else {
+                    framed_surfaces.push(sref);
+                    false
+                }
+            } else {
+                false
+            };
+            self.handle_canvas_event(ev);
+            canvas_events += 1;
+            if repeated || canvas_events >= MAX_CANVAS_EVENTS_PER_PUMP {
+                self.redraw_needed = true;
+                (self.waker)();
+                break;
+            }
+        }
     }
 
     fn send_attach_lua(&mut self, chan: u64) {
@@ -1051,7 +1112,7 @@ impl Session {
                     }
                     if let Some(action) = sample {
                         let pos = self.canvas_position(owner);
-                        self.send_canvas_pointer(owner, &action, pos);
+                        self.send_pointer_action(owner, &action, pos);
                     }
                 }
             }
@@ -1452,6 +1513,16 @@ impl Session {
                 self.closing_producers.push(proc);
             }
         }
+        let mut idx = 0;
+        while idx < self.pending_disconnects.len() {
+            if self.pending_disconnects[idx].sref == sref {
+                let mut pd = self.pending_disconnects.swap_remove(idx);
+                pd.proc.begin_graceful_stop(Instant::now());
+                self.closing_producers.push(pd.proc);
+            } else {
+                idx += 1;
+            }
+        }
         if self.wayland_meta.remove(&sref).is_some()
             && let Some(wl) = &self.wayland
         {
@@ -1489,6 +1560,13 @@ impl Session {
                     .visible_windows(sref.id, &self.published_grids)
                     .is_empty();
                 meta.visible = vis;
+                if self
+                    .canvas_server
+                    .as_ref()
+                    .is_some_and(|s| s.wants_input(sref))
+                {
+                    self.router.set_canvas_input(sref.id);
+                }
                 let sizing_win = self.table.sizing_window(sref.id);
                 let size = sizing_win
                     .and_then(|w| self.window_pixel_size(w))
@@ -1514,6 +1592,7 @@ impl Session {
                     meta.last_sent_visible = Some(vis);
                     meta.last_sent_vp = Some(ipc_vp);
                 }
+                self.sync_canvas_focus();
                 tracing::debug!(?sref, ?size, vis, "canvas üreticisi bağlandı");
             }
             CanvasEvent::Frame(frame) => {
@@ -1623,43 +1702,58 @@ impl Session {
             return;
         };
         let buf = meta.buf;
-        let exit_code = if let Some(mut proc) = meta.proc.take() {
-            match proc.try_reap() {
-                Some(code) => code,
-                None => {
-                    proc.begin_graceful_stop(Instant::now());
-                    self.closing_producers.push(proc);
-                    None
-                }
-            }
-        } else {
-            None
-        };
         if let Some(srv) = &self.canvas_server {
             let _ = srv.send(sref, CanvasCmd::Close);
         }
         self.release_surface_resources(sref);
 
-        let (target_state, lua_name, info) = match error {
-            Some(msg) => (
-                SurfaceState::Failed(msg.clone()),
-                "Failed",
-                Value::Map(vec![(Value::from("error"), Value::from(msg))]),
-            ),
-            None => {
-                let mut fields = vec![(Value::from("exited"), Value::from(true))];
-                if let Some(code) = exit_code {
-                    fields.push((Value::from("code"), Value::from(code)));
+        match error {
+            Some(msg) => {
+                if let Some(mut proc) = meta.proc.take()
+                    && proc.try_reap().is_none()
+                {
+                    proc.stop_at(Instant::now() + EXIT_CODE_GRACE);
+                    self.closing_producers.push(proc);
                 }
-                (
-                    SurfaceState::Disconnected,
-                    "Disconnected",
-                    Value::Map(fields),
-                )
+                let _ = self
+                    .table
+                    .transition(sref, SurfaceState::Failed(msg.clone()));
+                self.notify_lua_state(
+                    buf,
+                    "Failed",
+                    Value::Map(vec![(Value::from("error"), Value::from(msg))]),
+                );
             }
-        };
-        let _ = self.table.transition(sref, target_state);
-        self.notify_lua_state(buf, lua_name, info);
+            None => {
+                let _ = self.table.transition(sref, SurfaceState::Disconnected);
+                match meta.proc.take() {
+                    Some(mut proc) => match proc.try_reap() {
+                        Some(code) => {
+                            self.notify_lua_state(
+                                buf,
+                                "Disconnected",
+                                disconnected_info_value(code),
+                            );
+                        }
+                        None => {
+                            // Soket süreçten biraz önce kapandı; çıkış kodunu bloklamadan bekle.
+                            let now = Instant::now();
+                            let deadline = now + EXIT_CODE_GRACE;
+                            self.pending_disconnects.push(PendingDisconnect {
+                                sref,
+                                buf,
+                                proc,
+                                deadline,
+                                next_poll: (now + EXIT_CODE_POLL_INTERVAL).min(deadline),
+                            });
+                        }
+                    },
+                    None => {
+                        self.notify_lua_state(buf, "Disconnected", disconnected_info_value(None));
+                    }
+                }
+            }
+        }
         self.mark_scene_dirty_or_rebuild();
     }
 
@@ -2198,6 +2292,10 @@ impl Session {
                     }
                 }
             }
+            PlatformEvent::Modifiers(m) => {
+                self.current_modifiers = *m;
+                return;
+            }
             PlatformEvent::Focus(false) => {
                 self.current_modifiers = Modifiers::default();
                 self.last_mouse_cell = None;
@@ -2379,6 +2477,7 @@ impl Session {
         if let PlatformEvent::Pointer(PointerEvent::Scroll { .. }) = event
             && !self.router.is_pointer_grabbed()
             && let InputTarget::Image(key) = hit.target
+            && !self.router.wants_pointer(key.owner.id)
             && self
                 .table
                 .entry(key.owner.id)
@@ -2450,12 +2549,15 @@ impl Session {
                     local,
                     event,
                 } => {
+                    let canvas = self.canvas_meta.contains_key(&target.owner);
                     if matches!(event, PointerEvent::Button { pressed: true, .. })
-                        && self.router.keyboard_focus() == Some(target)
+                        && (canvas || self.router.keyboard_focus() == Some(target))
                     {
                         self.focus_window_under_pointer();
                     }
-                    if let Some(wl) = &self.wayland {
+                    if canvas {
+                        self.send_canvas_pointer(target.owner, local, event);
+                    } else if let Some(wl) = &self.wayland {
                         wl.send(WaylandCmd::Pointer {
                             target,
                             local,
@@ -2471,7 +2573,7 @@ impl Session {
                         .get_mut(&target.owner)
                         .and_then(|m| m.pointer_local.take())
                     {
-                        self.send_canvas_pointer(target.owner, "end", Some((target, local)));
+                        self.send_pointer_action(target.owner, "end", Some((target, local)));
                     }
                     if let Some(meta) = self.canvas_meta.get_mut(&target.owner) {
                         meta.pointer = None;
@@ -2511,6 +2613,64 @@ impl Session {
                 }
             }
         }
+        self.sync_canvas_focus();
+    }
+
+    fn send_canvas_pointer(&self, sref: SurfaceRef, local: Point, event: PointerEvent) {
+        let Some(srv) = &self.canvas_server else {
+            return;
+        };
+        let mods = self.current_modifiers;
+        let pointer = |kind, button| {
+            CanvasCmd::Pointer(CanvasPointer {
+                kind,
+                x: local.x,
+                y: local.y,
+                button,
+                mods,
+            })
+        };
+        let cmd = match event {
+            PointerEvent::Motion { .. } => pointer(PointerKind::Motion, 0),
+            PointerEvent::Button { button, pressed } => pointer(
+                if pressed {
+                    PointerKind::Press
+                } else {
+                    PointerKind::Release
+                },
+                button,
+            ),
+            PointerEvent::Leave => pointer(PointerKind::Leave, 0),
+            PointerEvent::Scroll { dx, dy } => CanvasCmd::Scroll(CanvasScroll {
+                x: local.x,
+                y: local.y,
+                dx,
+                dy,
+                mods,
+            }),
+        };
+        let _ = srv.send(sref, cmd);
+    }
+
+    /// Klavye odağı değiştiyse ilgili canvas üreticilerine bildirir.
+    fn sync_canvas_focus(&mut self) {
+        let now = (self.router.mode() == InputMode::Passthrough)
+            .then(|| self.router.keyboard_focus())
+            .flatten()
+            .map(|k| k.owner)
+            .filter(|s| self.canvas_meta.contains_key(s) && self.router.wants_pointer(s.id));
+        if now == self.canvas_focus {
+            return;
+        }
+        if let Some(srv) = &self.canvas_server {
+            if let Some(old) = self.canvas_focus {
+                let _ = srv.send(old, CanvasCmd::Focus(false));
+            }
+            if let Some(new) = now {
+                let _ = srv.send(new, CanvasCmd::Focus(true));
+            }
+        }
+        self.canvas_focus = now;
     }
 
     fn send_nvim_mouse(&mut self, grid: GridId, local: Point, event: PointerEvent) {
@@ -2601,7 +2761,7 @@ impl Session {
         }
     }
 
-    fn send_canvas_pointer(
+    fn send_pointer_action(
         &mut self,
         owner: SurfaceRef,
         action: &str,
@@ -2657,7 +2817,7 @@ impl Session {
             && let Some(meta) = self.canvas_meta.get_mut(&target.owner)
         {
             meta.pointer_local = Some(pos.1);
-            self.send_canvas_pointer(target.owner, "start", Some(pos));
+            self.send_pointer_action(target.owner, "start", Some(pos));
         } else if let Some(meta) = self.canvas_meta.get_mut(&target.owner)
             && meta.drag
         {
@@ -2712,7 +2872,7 @@ impl Session {
             local.x += delta.x / scale;
             local.y += delta.y / scale;
             let p = *local;
-            self.send_canvas_pointer(target.owner, "move", Some((target, p)));
+            self.send_pointer_action(target.owner, "move", Some((target, p)));
             return;
         }
         // Başlangıçtaki yüzeye kilitli kalır. Sıfır, yeni bir basış olmadan hareketi belirtir.
@@ -2754,7 +2914,7 @@ impl Session {
         {
             let drawing = meta.pointer_local.take().is_some();
             if self.current_modifiers.ctrl || drawing {
-                self.send_canvas_pointer(
+                self.send_pointer_action(
                     target.owner,
                     if self.current_modifiers.ctrl {
                         "reverse"
@@ -2807,6 +2967,29 @@ impl Session {
                     Value::Map(vec![("update".into(), true.into())]),
                 );
             }
+        }
+
+        let mut disconnect_notices = Vec::new();
+        let pending = std::mem::take(&mut self.pending_disconnects);
+        for mut pd in pending {
+            if !self.table.is_current(pd.sref) {
+                pd.proc.begin_graceful_stop(now);
+                self.closing_producers.push(pd.proc);
+                continue;
+            }
+            if let Some(code) = pd.proc.try_reap() {
+                disconnect_notices.push((pd.buf, code));
+            } else if now >= pd.deadline {
+                pd.proc.begin_graceful_stop(now);
+                self.closing_producers.push(pd.proc);
+                disconnect_notices.push((pd.buf, None));
+            } else {
+                pd.next_poll = (now + EXIT_CODE_POLL_INTERVAL).min(pd.deadline);
+                self.pending_disconnects.push(pd);
+            }
+        }
+        for (buf, code) in disconnect_notices {
+            self.notify_lua_state(buf, "Disconnected", disconnected_info_value(code));
         }
 
         let mut any_initializing = false;
@@ -3011,6 +3194,9 @@ impl Engine for Session {
             });
         };
 
+        for pd in &self.pending_disconnects {
+            push(pd.next_poll.min(pd.deadline));
+        }
         for proc in &self.closing_producers {
             if let Some(d) = proc.next_deadline() {
                 push(d);
@@ -3040,6 +3226,9 @@ impl Drop for Session {
             if let Some(mut proc) = meta.proc.take() {
                 proc.terminate_blocking();
             }
+        }
+        for mut pd in self.pending_disconnects.drain(..) {
+            pd.proc.terminate_blocking();
         }
         for mut proc in self.closing_producers.drain(..) {
             proc.terminate_blocking();
@@ -3084,6 +3273,14 @@ fn compute_grid_size(output: Size, cell: Size) -> (u32, u32) {
     let cols = output.width.checked_div(cell.width).unwrap_or(80).max(1);
     let rows = output.height.checked_div(cell.height).unwrap_or(24).max(1);
     (cols, rows)
+}
+
+fn disconnected_info_value(exit_code: Option<i32>) -> Value {
+    let mut fields = vec![(Value::from("exited"), Value::from(true))];
+    if let Some(code) = exit_code {
+        fields.push((Value::from("code"), Value::from(code)));
+    }
+    Value::Map(fields)
 }
 
 fn size_info_value(size: Option<Size>) -> Value {

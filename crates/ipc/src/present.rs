@@ -3,9 +3,9 @@
 use crate::shm::{self, MAX_SLOTS, ShmError, ShmRegion};
 use crate::transfer::{CHUNK, Wire};
 use crate::wire::{
-    self, WireError, decode_damage, decode_key, decode_layout, decode_size, encode_value_ref,
-    expect_bool, expect_f32, expect_f64, expect_str, expect_u32, expect_u64, read_root, v_damage,
-    v_key, v_layout, v_size, v_str, v_u32, v_u64,
+    self, WireError, decode_damage, decode_key, decode_layout, decode_mods, decode_size,
+    encode_value_ref, expect_bool, expect_f32, expect_f64, expect_str, expect_u32, expect_u64,
+    read_root, v_damage, v_key, v_layout, v_mods, v_size, v_str, v_u32, v_u64,
 };
 use nvgui_core::clipboard::supported;
 use nvgui_core::{
@@ -28,8 +28,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 /// Bilinmeyen ileti bağlantıyı keser; her yeni ileti sürümü artırır.
-/// v2: `ime_allowed`, v3: `fullscreen`, v4: pano ve dosya bırakma.
-pub const PRESENT_VERSION: u32 = 4;
+/// v2: `ime_allowed`, v3: `fullscreen`, v4: `modifiers`, v5: pano ve dosya bırakma.
+pub const PRESENT_VERSION: u32 = 5;
 
 /// Presenter okumayı bıraktıysa sunucuyu bundan uzun bekletemez.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -225,6 +225,7 @@ pub fn encode_to_server(msg: &ToServer) -> Result<Vec<u8>, WireError> {
                 ValueRef::F32(*dy),
             ]),
             PlatformEvent::Pointer(PointerEvent::Leave) => arr(vec![v_str("leave")]),
+            PlatformEvent::Modifiers(mods) => arr(vec![v_str("modifiers"), v_mods(*mods)]),
             PlatformEvent::Focus(on) => arr(vec![v_str("focus"), ValueRef::Boolean(*on)]),
             PlatformEvent::Resize { size, scale } => {
                 arr(vec![v_str("resize"), v_size(*size), ValueRef::F64(*scale)])
@@ -302,7 +303,7 @@ pub fn decode_to_server(bytes: &[u8]) -> Result<ToServer, WireError> {
             "attach" => 3,
             "key" => 4,
             "motion" | "button" | "scroll" | "resize" => 2,
-            "focus" | "ime" | "keymap" | "layout_group" | "release" => 1,
+            "focus" | "modifiers" | "ime" | "keymap" | "layout_group" | "release" => 1,
             "leave" | "close_requested" | "frame_done" | "detach" => 0,
             _ => return None,
         })
@@ -330,6 +331,7 @@ pub fn decode_to_server(bytes: &[u8]) -> Result<ToServer, WireError> {
             dy: expect_f32(&f[1])?,
         }),
         "leave" => pointer(PointerEvent::Leave),
+        "modifiers" => ToServer::Input(PlatformEvent::Modifiers(decode_mods(&f[0])?)),
         "focus" => ToServer::Input(PlatformEvent::Focus(expect_bool(&f[0])?)),
         "resize" => ToServer::Input(PlatformEvent::Resize {
             size: decode_size(&f[0])?,
@@ -618,6 +620,12 @@ mod tests {
                 dy: 15.0,
             })),
             input(PlatformEvent::Pointer(PointerEvent::Leave)),
+            input(PlatformEvent::Modifiers(Modifiers {
+                shift: true,
+                ctrl: false,
+                alt: true,
+                logo: true,
+            })),
             input(PlatformEvent::Focus(false)),
             input(PlatformEvent::Resize { size, scale: 2.0 }),
             input(PlatformEvent::ImeCommit("ğ".into())),
@@ -664,6 +672,10 @@ mod tests {
         }
         let bad = encode_value_ref(&arr(vec![v_str("focus")])).unwrap();
         assert!(decode_to_server(&bad).is_err());
+        let bad_mods = encode_value_ref(&arr(vec![v_str("modifiers")])).unwrap();
+        assert!(decode_to_server(&bad_mods).is_err());
+        let bad_mods_type = encode_value_ref(&arr(vec![v_str("modifiers"), v_str("x")])).unwrap();
+        assert!(decode_to_server(&bad_mods_type).is_err());
     }
 
     #[test]
