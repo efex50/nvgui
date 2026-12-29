@@ -6,10 +6,10 @@
 //! çalışır; `send` ve `try_recv` hiçbir zaman soket G/Ç'si üzerinde bloklanmaz, yavaş
 //! üreticiler sınırlı kuyruk taştığında düşürülür ve diğer surface'leri etkilemez.
 
-use crate::PROTOCOL_VERSION;
-use crate::canvas::{self, Lease, ToProducer, ToServer, Viewport};
+use crate::canvas::{self, Lease, Pointer, PointerKind, Scroll, ToProducer, ToServer, Viewport};
 use crate::shm::{self, MAX_SLOTS, ShmRegion};
 use crate::wire::{self, WireError};
+use crate::{CANVAS_INPUT_VERSION, PROTOCOL_VERSION};
 use nvgui_core::input::KeyEvent;
 use nvgui_core::{
     frame::{CpuFrame, PixelLayout},
@@ -27,7 +27,7 @@ use std::net::Shutdown;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -77,6 +77,11 @@ pub enum CanvasCmd {
         button: u32,
     },
     Key(KeyEvent),
+    /// Ardışık hareketler birleştirilir.
+    Pointer(Pointer),
+    /// Ardışık tekerlek adımları toplanır.
+    Scroll(Scroll),
+    Focus(bool),
     Close,
 }
 
@@ -118,6 +123,9 @@ enum Outgoing {
         button: u32,
     },
     Key(KeyEvent),
+    Pointer(Pointer),
+    Scroll(Scroll),
+    Focus(bool),
     Closed,
 }
 
@@ -165,6 +173,24 @@ impl Outbox {
         if let Outgoing::Viewport(vp) = msg {
             self.pending_viewport = Some(vp);
             return Ok(());
+        }
+        // Yavaş üretici hareket yağmuru yüzünden kuyruk taşırıp düşürülmesin.
+        match (&msg, self.items.back_mut()) {
+            (Outgoing::Pointer(new), Some(Outgoing::Pointer(last)))
+                if new.kind == PointerKind::Motion && last.kind == PointerKind::Motion =>
+            {
+                *last = *new;
+                return Ok(());
+            }
+            (Outgoing::Scroll(new), Some(Outgoing::Scroll(last))) if new.mods == last.mods => {
+                *last = Scroll {
+                    dx: last.dx + new.dx,
+                    dy: last.dy + new.dy,
+                    ..*new
+                };
+                return Ok(());
+            }
+            _ => {}
         }
         let is_close = matches!(msg, Outgoing::Closed);
         let size = msg.approx_bytes();
@@ -380,6 +406,8 @@ struct SurfaceShared {
     stopping: AtomicBool,
     closed_by_server: AtomicBool,
     terminated: AtomicBool,
+    /// `Hello` ile bildirilen sürüm; öncesinde 0.
+    version: AtomicU32,
     events: Arc<EventQueue>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -547,6 +575,7 @@ impl CanvasServer {
             stopping: AtomicBool::new(false),
             closed_by_server: AtomicBool::new(false),
             terminated: AtomicBool::new(false),
+            version: AtomicU32::new(0),
             events: Arc::clone(&self.events),
             threads: Mutex::new(Vec::new()),
         });
@@ -625,6 +654,27 @@ impl CanvasServer {
                     return Err(ServerError::QueueFull(surface));
                 }
             }
+            CanvasCmd::Pointer(p) => {
+                if shared.enqueue(Outgoing::Pointer(p)).is_err() {
+                    shared.fail("üretici çıkış kuyruğu taştı".into());
+                    self.remove_surface(surface);
+                    return Err(ServerError::QueueFull(surface));
+                }
+            }
+            CanvasCmd::Scroll(s) => {
+                if shared.enqueue(Outgoing::Scroll(s)).is_err() {
+                    shared.fail("üretici çıkış kuyruğu taştı".into());
+                    self.remove_surface(surface);
+                    return Err(ServerError::QueueFull(surface));
+                }
+            }
+            CanvasCmd::Focus(f) => {
+                if shared.enqueue(Outgoing::Focus(f)).is_err() {
+                    shared.fail("üretici çıkış kuyruğu taştı".into());
+                    self.remove_surface(surface);
+                    return Err(ServerError::QueueFull(surface));
+                }
+            }
             CanvasCmd::Close => {
                 shared.closed_by_server.store(true, Ordering::Release);
                 shared.events.mark_surface_closed(surface);
@@ -638,6 +688,13 @@ impl CanvasServer {
             }
         }
         Ok(())
+    }
+
+    /// Bağlı üretici işaretçi/tekerlek/odak olaylarını alan sürümde mi.
+    pub fn wants_input(&self, surface: SurfaceRef) -> bool {
+        lock_unpoison(&self.surfaces)
+            .get(&surface)
+            .is_some_and(|s| s.version.load(Ordering::Acquire) >= CANVAS_INPUT_VERSION)
     }
 
     /// Bekleyen bir olay varsa bloklamadan döndürür.
@@ -821,6 +878,18 @@ fn send_outgoing(stream: &UnixStream, msg: Outgoing) -> Result<(), WireError> {
             let bytes = wire::encode_to_producer(&ToProducer::Click { u, v, button })?;
             wire::send_frame(stream, &bytes, &[])
         }
+        Outgoing::Pointer(p) => {
+            let bytes = wire::encode_to_producer(&ToProducer::Pointer(p))?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Scroll(s) => {
+            let bytes = wire::encode_to_producer(&ToProducer::Scroll(s))?;
+            wire::send_frame(stream, &bytes, &[])
+        }
+        Outgoing::Focus(f) => {
+            let bytes = wire::encode_to_producer(&ToProducer::Focus(f))?;
+            wire::send_frame(stream, &bytes, &[])
+        }
         Outgoing::Closed => {
             let bytes = wire::encode_to_producer(&ToProducer::Closed)?;
             wire::send_frame(stream, &bytes, &[])
@@ -859,11 +928,26 @@ fn reader_loop(stream: UnixStream, shared: Arc<SurfaceShared>) {
                 return;
             }
         };
+        if let ToServer::Hello { version } = pkt
+            && !state.welcomed
+            && !supported_version(version)
+            && let Ok(bytes) = wire::encode_to_producer(&ToProducer::Welcome {
+                version: CANVAS_INPUT_VERSION,
+                surface: shared.surface,
+            })
+        {
+            // Üretici iki sürümü de söyleyebilsin; henüz yazıcı thread'i bir şey göndermedi.
+            let _ = wire::send_frame(&stream, &bytes, &[]);
+        }
         if let Err(reason) = handle_packet(&shared, &mut state, pkt) {
             shared.fail(reason);
             return;
         }
     }
+}
+
+fn supported_version(version: u32) -> bool {
+    (PROTOCOL_VERSION..=CANVAS_INPUT_VERSION).contains(&version)
 }
 
 fn handle_packet(
@@ -876,14 +960,15 @@ fn handle_packet(
             if state.welcomed {
                 return Err("yinelenen Hello".into());
             }
-            if version != PROTOCOL_VERSION {
+            if !supported_version(version) {
                 return Err(format!(
-                    "desteklenmeyen protokol sürümü: {version} (beklenen {PROTOCOL_VERSION})"
+                    "desteklenmeyen protokol sürümü: {version} (beklenen {PROTOCOL_VERSION}..={CANVAS_INPUT_VERSION}); nvgui ile SDK'yı aynı sürüme getirin"
                 ));
             }
             state.welcomed = true;
+            shared.version.store(version, Ordering::Release);
             if !shared.enqueue_welcome(Outgoing::Welcome {
-                version: PROTOCOL_VERSION,
+                version,
                 surface: shared.surface,
             }) {
                 return Err("bağlantı kapandı".into());
@@ -1909,5 +1994,79 @@ mod tests {
         .unwrap();
         wire::send_frame(&c, &stale, &[]).unwrap();
         assert!(wait_failed(&server, surf, Duration::from_secs(2)).contains("seq"));
+    }
+
+    fn raw_hello(path: &Path, version: u32) -> (UnixStream, ToProducer) {
+        let stream = UnixStream::connect(path).unwrap();
+        let hello = wire::encode_to_server(&ToServer::Hello { version }).unwrap();
+        wire::send_frame(&stream, &hello, &[]).unwrap();
+        let reply = wire::recv_frame(&stream).unwrap();
+        let msg = wire::decode_to_producer(&reply.payload).unwrap();
+        (stream, msg)
+    }
+
+    #[test]
+    fn input_version_is_opt_in_and_unsupported_version_is_named() {
+        let dir = TempRuntimeDir::new(0o700);
+        let server = CanvasServer::bind(&dir.0, Arc::new(|| {})).unwrap();
+
+        // Akışlar açık kalmalı; yoksa `Disconnected` olayları araya girer.
+        let mut open_streams = Vec::new();
+        for (id, version, wants) in [
+            (1, PROTOCOL_VERSION, false),
+            (2, CANVAS_INPUT_VERSION, true),
+        ] {
+            let surface = sref(id, 1);
+            let path = server.open(surface).unwrap();
+            let (stream, msg) = raw_hello(&path, version);
+            open_streams.push(stream);
+            assert!(matches!(msg, ToProducer::Welcome { version: v, .. } if v == version));
+            wait_event(&server, Duration::from_secs(2));
+            assert_eq!(server.wants_input(surface), wants);
+        }
+
+        let surface = sref(3, 1);
+        let path = server.open(surface).unwrap();
+        let (stream, msg) = raw_hello(&path, 9);
+        assert!(
+            matches!(msg, ToProducer::Welcome { version, .. } if version == CANVAS_INPUT_VERSION)
+        );
+        let reason = wait_failed(&server, surface, Duration::from_secs(2));
+        assert!(reason.contains('9'), "{reason}");
+        assert_peer_closed(&stream, "sürüm");
+    }
+
+    #[test]
+    fn pointer_motion_and_scroll_coalesce_but_buttons_do_not() {
+        let pointer = |kind, x| {
+            Outgoing::Pointer(Pointer {
+                kind,
+                x,
+                y: 0.0,
+                button: 0,
+                mods: Default::default(),
+            })
+        };
+        let scroll = |dy| {
+            Outgoing::Scroll(Scroll {
+                x: 0.0,
+                y: 0.0,
+                dx: 0.0,
+                dy,
+                mods: Default::default(),
+            })
+        };
+        let mut out = Outbox::new();
+        for i in 0..10_000 {
+            out.push(pointer(PointerKind::Motion, i as f32)).unwrap();
+        }
+        out.push(pointer(PointerKind::Press, 1.0)).unwrap();
+        out.push(pointer(PointerKind::Motion, 2.0)).unwrap();
+        for _ in 0..1000 {
+            out.push(scroll(2.0)).unwrap();
+        }
+        assert_eq!(out.items.len(), 4);
+        assert!(matches!(&out.items[0], Outgoing::Pointer(p) if p.x == 9999.0));
+        assert!(matches!(&out.items[3], Outgoing::Scroll(s) if s.dy == 2000.0));
     }
 }

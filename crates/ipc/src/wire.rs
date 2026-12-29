@@ -5,7 +5,7 @@
 //! aynı mesajla eşleşir. Tüm gelen FD'ler `MSG_CMSG_CLOEXEC` ile alınır ve beklenmeyen
 //! veya fazla FD'ler derhal kapatılır.
 
-use crate::canvas::{self, Lease, ToProducer, ToServer, Viewport};
+use crate::canvas::{self, Lease, Pointer, PointerKind, Scroll, ToProducer, ToServer, Viewport};
 use nvgui_core::input::{KeyEvent, Modifiers};
 use nvgui_core::{
     frame::{AlphaMode, PixelFormat, PixelLayout},
@@ -494,6 +494,44 @@ pub(crate) fn decode_key(arr: &[ValueRef<'_>]) -> Result<KeyEvent, WireError> {
     })
 }
 
+fn v_mods(m: Modifiers) -> ValueRef<'static> {
+    v_u32(
+        u32::from(m.shift)
+            | u32::from(m.ctrl) << 1
+            | u32::from(m.alt) << 2
+            | u32::from(m.logo) << 3,
+    )
+}
+
+fn decode_mods(val: &ValueRef<'_>) -> Result<Modifiers, WireError> {
+    let f = expect_u32(val)?;
+    Ok(Modifiers {
+        shift: f & 1 != 0,
+        ctrl: f & 2 != 0,
+        alt: f & 4 != 0,
+        logo: f & 8 != 0,
+    })
+}
+
+fn pointer_kind_name(kind: PointerKind) -> &'static str {
+    match kind {
+        PointerKind::Motion => "motion",
+        PointerKind::Press => "press",
+        PointerKind::Release => "release",
+        PointerKind::Leave => "leave",
+    }
+}
+
+fn decode_pointer_kind(s: &str) -> Result<PointerKind, WireError> {
+    match s {
+        "motion" => Ok(PointerKind::Motion),
+        "press" => Ok(PointerKind::Press),
+        "release" => Ok(PointerKind::Release),
+        "leave" => Ok(PointerKind::Leave),
+        _ => Err(WireError::Decode(format!("bilinmeyen işaretçi türü: {s}"))),
+    }
+}
+
 pub fn encode_to_server(msg: &ToServer) -> Result<Vec<u8>, WireError> {
     let val = match msg {
         ToServer::Hello { version } => ValueRef::Array(vec![v_str("hello"), v_u32(*version)]),
@@ -562,6 +600,23 @@ pub fn encode_to_producer(msg: &ToProducer) -> Result<Vec<u8>, WireError> {
             items.extend(v_key(key));
             ValueRef::Array(items)
         }
+        ToProducer::Pointer(p) => ValueRef::Array(vec![
+            v_str("pointer"),
+            v_str(pointer_kind_name(p.kind)),
+            ValueRef::F32(p.x),
+            ValueRef::F32(p.y),
+            v_u32(p.button),
+            v_mods(p.mods),
+        ]),
+        ToProducer::Scroll(s) => ValueRef::Array(vec![
+            v_str("scroll"),
+            ValueRef::F32(s.x),
+            ValueRef::F32(s.y),
+            ValueRef::F32(s.dx),
+            ValueRef::F32(s.dy),
+            v_mods(s.mods),
+        ]),
+        ToProducer::Focus(f) => ValueRef::Array(vec![v_str("focus"), ValueRef::Boolean(*f)]),
         ToProducer::Closed => ValueRef::Array(vec![v_str("closed")]),
     };
     encode_value_ref(&val)
@@ -877,6 +932,36 @@ pub fn decode_to_producer(bytes: &[u8]) -> Result<ToProducer, WireError> {
                 return Err(WireError::Decode("key 5 öğe olmalı".into()));
             }
             Ok(ToProducer::Key(decode_key(&arr[1..])?))
+        }
+        "pointer" => {
+            if arr.len() != 6 {
+                return Err(WireError::Decode("pointer 6 öğe olmalı".into()));
+            }
+            Ok(ToProducer::Pointer(Pointer {
+                kind: decode_pointer_kind(expect_str(&arr[1])?)?,
+                x: expect_f32(&arr[2])?,
+                y: expect_f32(&arr[3])?,
+                button: expect_u32(&arr[4])?,
+                mods: decode_mods(&arr[5])?,
+            }))
+        }
+        "scroll" => {
+            if arr.len() != 6 {
+                return Err(WireError::Decode("scroll 6 öğe olmalı".into()));
+            }
+            Ok(ToProducer::Scroll(Scroll {
+                x: expect_f32(&arr[1])?,
+                y: expect_f32(&arr[2])?,
+                dx: expect_f32(&arr[3])?,
+                dy: expect_f32(&arr[4])?,
+                mods: decode_mods(&arr[5])?,
+            }))
+        }
+        "focus" => {
+            if arr.len() != 2 {
+                return Err(WireError::Decode("focus 2 öğe olmalı".into()));
+            }
+            Ok(ToProducer::Focus(expect_bool(&arr[1])?))
         }
         "closed" => {
             if arr.len() != 1 {

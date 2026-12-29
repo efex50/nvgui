@@ -5,7 +5,7 @@ use crate::hit::Hit;
 use crate::id::{GridId, ImageKey, SurfaceId};
 use crate::input::{InputMode, InputTarget, KeyEvent, Modifiers, PlatformEvent, PointerEvent};
 use crate::surface::SurfaceKind;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub use crate::escape::EscapeKey;
@@ -127,6 +127,8 @@ pub struct InputRouter {
     held_until: Option<Instant>,
     click_to_focus: bool,
     surface_kinds: HashMap<SurfaceId, SurfaceKind>,
+    /// İşaretçi olaylarını kendisi alan canvas'lar; bunlarda sürükleme kaydırmaz.
+    canvas_input: HashSet<SurfaceId>,
     pressed_keys: Vec<PressedKey>,
     swallowed_escapes: Vec<(u32, String)>,
     pointer_grab: Option<PointerGrab>,
@@ -154,6 +156,7 @@ impl InputRouter {
             held_until: None,
             click_to_focus: true,
             surface_kinds: HashMap::new(),
+            canvas_input: HashSet::new(),
             pressed_keys: Vec::new(),
             swallowed_escapes: Vec::new(),
             pointer_grab: None,
@@ -203,10 +206,19 @@ impl InputRouter {
         self.surface_kinds.insert(surface, kind);
     }
 
+    pub fn set_canvas_input(&mut self, surface: SurfaceId) {
+        self.canvas_input.insert(surface);
+    }
+
+    pub fn wants_pointer(&self, surface: SurfaceId) -> bool {
+        self.surface_kind(surface) == SurfaceKind::Wayland || self.canvas_input.contains(&surface)
+    }
+
     /// Surface kapandığında veya yeniden başladığında odağı ve basılı tuş/düğmeleri temizler.
     pub fn remove_surface(&mut self, surface: SurfaceId) -> Vec<Route> {
         let mut routes = Vec::new();
         self.surface_kinds.remove(&surface);
+        self.canvas_input.remove(&surface);
 
         let mut remaining = Vec::with_capacity(self.pressed_keys.len());
         for pressed in self.pressed_keys.drain(..) {
@@ -642,6 +654,26 @@ impl InputRouter {
                                     event,
                                 });
                             }
+                            SurfaceKind::Canvas if self.canvas_input.contains(&key.owner.id) => {
+                                if self.click_to_focus
+                                    && button == BTN_LEFT
+                                    && self.keyboard_focus != Some(key)
+                                {
+                                    routes.extend(
+                                        self.transition_focus_and_mode(InputMode::Neovim, None),
+                                    );
+                                }
+                                self.pointer_grab = Some(PointerGrab {
+                                    target: hit.target,
+                                    last_local: hit.local,
+                                    buttons: vec![button],
+                                });
+                                routes.push(Route::SurfacePointer {
+                                    target: key,
+                                    local: hit.local,
+                                    event,
+                                });
+                            }
                             SurfaceKind::Canvas if button == BTN_LEFT => {
                                 // İçine girilmiş canvas'a tıklamak kullanıcıyı dışarı atmaz.
                                 if self.click_to_focus && self.keyboard_focus != Some(key) {
@@ -710,6 +742,17 @@ impl InputRouter {
                     }
                     routes.push(pointer_route(grab.target, grab.last_local, event));
                 } else if let Some(h) = hit {
+                    // Compositor'ı olmayan canvas'a ayrılma bilgisi buradan gider.
+                    if let Some(InputTarget::Image(prev)) = self.last_hover
+                        && self.canvas_input.contains(&prev.owner.id)
+                        && h.target != InputTarget::Image(prev)
+                    {
+                        routes.push(Route::SurfacePointer {
+                            target: prev,
+                            local: Point::default(),
+                            event: PointerEvent::Leave,
+                        });
+                    }
                     self.last_hover = Some(h.target);
                     match h.target {
                         InputTarget::Grid(grid) => routes.push(Route::NvimMouse {
@@ -718,7 +761,7 @@ impl InputRouter {
                             event,
                         }),
                         InputTarget::Image(key) => {
-                            if self.surface_kind(key.owner.id) == SurfaceKind::Wayland {
+                            if self.wants_pointer(key.owner.id) {
                                 routes.push(Route::SurfacePointer {
                                     target: key,
                                     local: h.local,
@@ -741,7 +784,7 @@ impl InputRouter {
                             routes.push(Route::NvimMouse { grid, local, event })
                         }
                         InputTarget::Image(key) => {
-                            if self.surface_kind(key.owner.id) == SurfaceKind::Wayland {
+                            if self.wants_pointer(key.owner.id) {
                                 routes.push(Route::SurfacePointer {
                                     target: key,
                                     local,
@@ -1299,5 +1342,63 @@ mod tests {
             );
             assert_eq!(router.mode(), InputMode::Passthrough);
         }
+    }
+
+    #[test]
+    fn input_canvas_gets_pointer_events_instead_of_pan_gestures() {
+        let mut router = InputRouter::new();
+        let canvas = img_key(5);
+        router.set_surface_kind(canvas.owner.id, SurfaceKind::Canvas);
+        router.set_canvas_input(canvas.owner.id);
+        let hit = |x, y| {
+            Some(Hit {
+                target: InputTarget::Image(canvas),
+                local: Point { x, y },
+            })
+        };
+        let motion = |x| {
+            PlatformEvent::Pointer(PointerEvent::Motion {
+                position: Point { x, y: 0.0 },
+            })
+        };
+        let surface = |local, event| Route::SurfacePointer {
+            target: canvas,
+            local,
+            event,
+        };
+        let at = |x| Point { x, y: 0.0 };
+
+        let PlatformEvent::Pointer(down) = left_click(true) else {
+            unreachable!()
+        };
+        assert_eq!(
+            router.handle(&left_click(true), hit(1.0, 0.0)),
+            vec![surface(at(1.0), down)]
+        );
+        let routes = router.handle(&motion(50.0), hit(50.0, 0.0));
+        let PlatformEvent::Pointer(moved) = motion(50.0) else {
+            unreachable!()
+        };
+        assert_eq!(routes, vec![surface(at(50.0), moved)]);
+        let PlatformEvent::Pointer(up) = left_click(false) else {
+            unreachable!()
+        };
+        assert_eq!(
+            router.handle(&left_click(false), hit(50.0, 0.0)),
+            vec![surface(at(50.0), up)]
+        );
+        assert_eq!(router.mode(), InputMode::Neovim);
+
+        // Canvas'tan grid'e geçince ayrılma bildirilir.
+        router.handle(&motion(51.0), hit(51.0, 0.0));
+        let grid = Some(Hit {
+            target: InputTarget::Grid(GridId(2)),
+            local: at(1.0),
+        });
+        let routes = router.handle(&motion(900.0), grid);
+        assert_eq!(routes[0], surface(Point::default(), PointerEvent::Leave));
+
+        router.remove_surface(canvas.owner.id);
+        assert!(!router.canvas_input.contains(&canvas.owner.id));
     }
 }

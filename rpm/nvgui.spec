@@ -29,10 +29,13 @@ Requires:       openssh-clients
 Requires:       tar
 Requires:       hicolor-icon-theme
 Recommends:     mesa-vulkan-drivers
+# share/nvgui/python altındaki Canvas SDK için (>= 3.10); Pillow isteğe bağlıdır.
+Recommends:     python3
 
 %description
 Neovim için GPU ile çizen grafik arayüz. Wayland uygulamalarını, resim, PDF, Typst,
 video ve müziği Neovim bölmelerinde gösterir; ssh üzerinden uzak oturum açar.
+Python Canvas SDK'sı %{_libdir}/nvgui/share/nvgui/python altındadır.
 
 %install
 install -d %{buildroot}%{_libdir}/nvgui %{buildroot}%{_bindir}

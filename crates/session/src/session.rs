@@ -24,6 +24,7 @@ use nvgui_gpu::{
     GpuError, Offscreen, Options as GpuOptions, Renderer, WgpuRenderer, WindowSurface,
 };
 use nvgui_ipc::canvas::Viewport as IpcViewport;
+use nvgui_ipc::canvas::{Pointer as CanvasPointer, PointerKind, Scroll as CanvasScroll};
 use nvgui_ipc::server::{CanvasCmd, CanvasEvent, CanvasServer};
 use nvgui_nvim::{Endpoint, MouseAction, MouseButton, NvimClient, NvimError, NvimEvent, RequestId};
 use nvgui_wayland::{Config as WaylandConfig, SpawnSpec, WaylandCmd, WaylandEvent, WaylandHandle};
@@ -34,6 +35,8 @@ use crate::{Engine, SessionEvent};
 
 const DEFAULT_TITLE: &str = "nvgui";
 const PROTOCOL_VERSION: u64 = 1;
+/// Kendiliğinden kopan üreticinin çıkış kodu için en uzun bekleme.
+const EXIT_CODE_GRACE: Duration = Duration::from_millis(100);
 /// Neovim bu sürede yanıt vermezse açılış beklemeden sürer.
 const EARLY_ATTACH_WAIT: Duration = Duration::from_secs(1);
 const INIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -204,6 +207,8 @@ pub struct Session {
     attached_grid_size: (u32, u32),
 
     last_pointer_pos: Point,
+    /// Odak bildirimi gönderilmiş canvas.
+    canvas_focus: Option<SurfaceRef>,
     last_mouse_cell: Option<(GridId, u32, u32)>,
     nvim_drag_button: Option<MouseButton>,
     current_modifiers: Modifiers,
@@ -442,6 +447,7 @@ impl Session {
             output_visible: true,
             attached_grid_size: startup.attached_grid.unwrap_or((0, 0)),
             last_pointer_pos: Point::default(),
+            canvas_focus: None,
             last_mouse_cell: None,
             nvim_drag_button: None,
             current_modifiers: Modifiers::default(),
@@ -1248,6 +1254,13 @@ impl Session {
                     .visible_windows(sref.id, &self.published_grids)
                     .is_empty();
                 meta.visible = vis;
+                if self
+                    .canvas_server
+                    .as_ref()
+                    .is_some_and(|s| s.wants_input(sref))
+                {
+                    self.router.set_canvas_input(sref.id);
+                }
                 let sizing_win = self.table.sizing_window(sref.id);
                 let size = sizing_win
                     .and_then(|w| self.window_pixel_size(w))
@@ -1379,7 +1392,14 @@ impl Session {
         };
         let buf = meta.buf;
         let exit_code = if let Some(mut proc) = meta.proc.take() {
-            match proc.try_reap() {
+            // Soket süreçten az önce kapanır; çıkış kodu Lua'nın hata kancasına gerekir.
+            let deadline = Instant::now() + EXIT_CODE_GRACE;
+            let mut reaped = proc.try_reap();
+            while reaped.is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+                reaped = proc.try_reap();
+            }
+            match reaped {
                 Some(code) => code,
                 None => {
                     proc.begin_graceful_stop(Instant::now());
@@ -2086,6 +2106,7 @@ impl Session {
         if let PlatformEvent::Pointer(PointerEvent::Scroll { .. }) = event
             && !self.router.is_pointer_grabbed()
             && let InputTarget::Image(key) = hit.target
+            && !self.router.wants_pointer(key.owner.id)
             && self
                 .table
                 .entry(key.owner.id)
@@ -2157,12 +2178,15 @@ impl Session {
                     local,
                     event,
                 } => {
+                    let canvas = self.canvas_meta.contains_key(&target.owner);
                     if matches!(event, PointerEvent::Button { pressed: true, .. })
-                        && self.router.keyboard_focus() == Some(target)
+                        && (canvas || self.router.keyboard_focus() == Some(target))
                     {
                         self.focus_window_under_pointer();
                     }
-                    if let Some(wl) = &self.wayland {
+                    if canvas {
+                        self.send_canvas_pointer(target.owner, local, event);
+                    } else if let Some(wl) = &self.wayland {
                         wl.send(WaylandCmd::Pointer {
                             target,
                             local,
@@ -2197,6 +2221,64 @@ impl Session {
                 }
             }
         }
+        self.sync_canvas_focus();
+    }
+
+    fn send_canvas_pointer(&self, sref: SurfaceRef, local: Point, event: PointerEvent) {
+        let Some(srv) = &self.canvas_server else {
+            return;
+        };
+        let mods = self.current_modifiers;
+        let pointer = |kind, button| {
+            CanvasCmd::Pointer(CanvasPointer {
+                kind,
+                x: local.x,
+                y: local.y,
+                button,
+                mods,
+            })
+        };
+        let cmd = match event {
+            PointerEvent::Motion { .. } => pointer(PointerKind::Motion, 0),
+            PointerEvent::Button { button, pressed } => pointer(
+                if pressed {
+                    PointerKind::Press
+                } else {
+                    PointerKind::Release
+                },
+                button,
+            ),
+            PointerEvent::Leave => pointer(PointerKind::Leave, 0),
+            PointerEvent::Scroll { dx, dy } => CanvasCmd::Scroll(CanvasScroll {
+                x: local.x,
+                y: local.y,
+                dx,
+                dy,
+                mods,
+            }),
+        };
+        let _ = srv.send(sref, cmd);
+    }
+
+    /// Klavye odağı değiştiyse ilgili canvas üreticilerine bildirir.
+    fn sync_canvas_focus(&mut self) {
+        let now = (self.router.mode() == InputMode::Passthrough)
+            .then(|| self.router.keyboard_focus())
+            .flatten()
+            .map(|k| k.owner)
+            .filter(|s| self.canvas_meta.contains_key(s) && self.router.wants_pointer(s.id));
+        if now == self.canvas_focus {
+            return;
+        }
+        if let Some(srv) = &self.canvas_server {
+            if let Some(old) = self.canvas_focus {
+                let _ = srv.send(old, CanvasCmd::Focus(false));
+            }
+            if let Some(new) = now {
+                let _ = srv.send(new, CanvasCmd::Focus(true));
+            }
+        }
+        self.canvas_focus = now;
     }
 
     fn send_nvim_mouse(&mut self, grid: GridId, local: Point, event: PointerEvent) {

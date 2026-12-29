@@ -7,7 +7,7 @@ use nvgui_core::{
     frame::PixelLayout,
     geometry::{PixelRect, Size},
     id::SurfaceRef,
-    input::KeyEvent,
+    input::{KeyEvent, Modifiers},
 };
 
 /// Bir tampon slotunun geçici sahipliği.
@@ -25,6 +25,36 @@ pub struct Viewport {
     pub scroll_y: f32,
     pub zoom: f32,
     pub size: Size,
+}
+
+/// İşaretçi olayının türü.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerKind {
+    Motion,
+    Press,
+    Release,
+    Leave,
+}
+
+/// Tampon pikseli cinsinden işaretçi olayı (yalnızca sürüm 2 üreticilerine).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pointer {
+    pub kind: PointerKind,
+    pub x: f32,
+    pub y: f32,
+    /// evdev düğme kodu; hareket ve ayrılmada 0.
+    pub button: u32,
+    pub mods: Modifiers,
+}
+
+/// Tekerlek; `dx`/`dy` piksel, +y aşağı.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scroll {
+    pub x: f32,
+    pub y: f32,
+    pub dx: f32,
+    pub dy: f32,
+    pub mods: Modifiers,
 }
 
 /// Mesaj gövdesi sınırı; aşan bağlantı kapatılır.
@@ -83,5 +113,9 @@ pub enum ToProducer {
         v: f32,
         button: u32,
     },
+    Pointer(Pointer),
+    Scroll(Scroll),
+    /// Klavye odağı (passthrough) bu surface'e geldi ya da ayrıldı.
+    Focus(bool),
     Closed,
 }

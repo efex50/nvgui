@@ -30,6 +30,7 @@ media.sh
 window.sh
 preview.sh
 pdf.sh
+pycanvas.sh
 "
 
 # Argüman verilirse yalnızca o senaryolar: all.sh popup workspace

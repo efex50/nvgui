@@ -10,3 +10,6 @@ pub mod shm;
 pub mod wire;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// İşaretçi, tekerlek ve odak olaylarını da alan canvas üreticilerinin sürümü.
+/// Sürüm 1 üreticileri aynen çalışır; sunucu ikisini de kabul eder.
+pub const CANVAS_INPUT_VERSION: u32 = 2;
