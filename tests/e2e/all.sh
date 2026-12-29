@@ -36,6 +36,7 @@ window.sh
 preview.sh
 telescope.sh
 pdf.sh
+pycanvas.sh
 gallery.sh
 pdf_notes.sh
 synctex.sh

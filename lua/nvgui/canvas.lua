@@ -17,9 +17,26 @@ local VALID_EVENTS = {
   message = true,
   state = true,
   exit = true,
+  error = true,
 }
 
+local DEAD_STATES = {
+  failed = true,
+  disconnected = true,
+  exited = true,
+  closed = true,
+  closing = true,
+}
+
+--- Python tarafındaki zarfla aynı (python/nvgui_canvas/canvas.py).
+local REQUEST = "\0nvgui-req:"
+local RESPONSE = "\0nvgui-res:"
+local DEFAULT_TIMEOUT = 5000
+
 local viewports = {}
+--- buf -> { [id] = { cb, timer } }
+local requests = {}
+local last_request = 0
 local keymaps_enabled_fn = function()
   return true
 end
@@ -216,6 +233,77 @@ function Canvas:send(data)
   return sync.notify("canvas_message", { buf = self.buf, data = data })
 end
 
+local function finish_request(buf, id, err, data)
+  local map = requests[buf]
+  local pending = map and map[id]
+  if not pending then
+    return
+  end
+  map[id] = nil
+  if next(map) == nil then
+    requests[buf] = nil
+  end
+  pending.timer:stop()
+  pending.timer:close()
+  vim.schedule(function()
+    local ok, cb_err = pcall(pending.cb, err, data)
+    if not ok then
+      vim.notify("nvgui: request geri çağrısı hatası: " .. tostring(cb_err), vim.log.levels.ERROR)
+    end
+  end)
+end
+
+local function fail_requests(buf, reason)
+  for _, id in ipairs(vim.tbl_keys(requests[buf] or {})) do
+    finish_request(buf, id, reason)
+  end
+end
+
+--- Üreticiye istek yollar; `cb(err, data)` tam bir kez, ana döngüde çağrılır.
+--- Üretici `canvas.reply(ileti, veri)` ile yanıtlar. `opts.timeout` milisaniyedir.
+function Canvas:request(data, cb, opts)
+  if type(data) ~= "string" then
+    error("nvgui: canvas mesajı dize (bayt dizisi) olmalı", 2)
+  end
+  if type(cb) ~= "function" then
+    error("nvgui: request() için geri çağrı fonksiyonu gerekir", 2)
+  end
+  local timeout = (opts or {}).timeout or DEFAULT_TIMEOUT
+  if not is_finite(timeout) or timeout <= 0 then
+    error("nvgui: timeout artı bir milisaniye değeri olmalı", 2)
+  end
+  local buf = self.buf
+  local entry = lifecycle.get(buf)
+  local state = entry and entry.state
+  local dead = not entry
+    or not vim.api.nvim_buf_is_valid(buf)
+    or (type(state) == "string" and DEAD_STATES[state:lower()])
+    or (entry.info and entry.info.exited == true)
+  last_request = last_request + 1
+  local id = last_request
+  if dead then
+    vim.schedule(function()
+      local ok, cb_err = pcall(cb, "üretici çalışmıyor")
+      if not ok then
+        vim.notify("nvgui: request geri çağrısı hatası: " .. tostring(cb_err), vim.log.levels.ERROR)
+      end
+    end)
+    return id
+  end
+  local timer = vim.uv.new_timer()
+  requests[buf] = requests[buf] or {}
+  requests[buf][id] = { cb = cb, timer = timer }
+  timer:start(math.floor(timeout), 0, function()
+    vim.schedule(function()
+      finish_request(buf, id, "zaman aşımı")
+    end)
+  end)
+  if not self:send(REQUEST .. id .. "\n" .. data) then
+    finish_request(buf, id, "GUI bağlı değil")
+  end
+  return id
+end
+
 function Canvas:on(event, fn)
   if not VALID_EVENTS[event] then
     error("nvgui: geçersiz canvas olayı: " .. tostring(event), 2)
@@ -302,6 +390,40 @@ function M.set_keymaps_enabled(fn)
   end
 end
 
+--- SDK bu dosyaya göre bulunur: <kök>/lua/nvgui/canvas.lua -> <kök>/python.
+local function sdk_dir()
+  local source = debug.getinfo(1, "S").source:sub(2)
+  local root = vim.fn.fnamemodify(source, ":p:h:h:h")
+  return root .. "/python"
+end
+
+--- `script = "x.py"` için argv: SDK `PYTHONPATH` ile verilir, kabuk kullanılmaz.
+local function script_argv(opts)
+  if opts.argv ~= nil then
+    error("nvgui: argv ve script birlikte verilemez", 3)
+  end
+  if type(opts.script) ~= "string" or opts.script == "" then
+    error("nvgui: script boş olmayan bir dosya yolu olmalı", 3)
+  end
+  local path = vim.fn.fnamemodify(opts.script, ":p")
+  if vim.fn.filereadable(path) ~= 1 then
+    error("nvgui: betik okunamıyor: " .. path, 3)
+  end
+  local python = opts.python or "python3"
+  if type(python) ~= "string" or vim.fn.executable(python) ~= 1 then
+    error("nvgui: Python bulunamadı: " .. tostring(python), 3)
+  end
+  local pythonpath = sdk_dir()
+  if vim.env.PYTHONPATH and vim.env.PYTHONPATH ~= "" then
+    pythonpath = pythonpath .. ":" .. vim.env.PYTHONPATH
+  end
+  local argv = { "env", "PYTHONPATH=" .. pythonpath, python, path }
+  for _, arg in ipairs(opts.args or {}) do
+    argv[#argv + 1] = arg
+  end
+  return argv
+end
+
 function M.new(opts)
   if not sync.is_attached() then
     error("nvgui: GUI bağlı değil", 2)
@@ -310,7 +432,16 @@ function M.new(opts)
     error("nvgui: canvas() tablo argümanı bekler", 2)
   end
 
-  local argv = lifecycle.validate_argv(opts.argv)
+  if opts.on_error ~= nil and type(opts.on_error) ~= "function" then
+    error("nvgui: on_error fonksiyon olmalı", 2)
+  end
+  local name = opts.name
+  local argv = opts.argv
+  if opts.script ~= nil then
+    argv = script_argv(opts)
+    name = name or vim.fn.fnamemodify(opts.script, ":t")
+  end
+  argv = lifecycle.validate_argv(argv)
   -- "hidden": pencereye yerleştirmeden (Markdown önizlemesi pencereyi kendisi eşler).
   local hidden = opts.placement == "hidden"
   local placement = not hidden and lifecycle.validate_placement(opts.placement)
@@ -318,7 +449,7 @@ function M.new(opts)
   local entry = lifecycle.create_proxy({
     kind = "canvas",
     argv = argv,
-    name = opts.name,
+    name = name,
     cwd = opts.cwd,
     env = opts.env, profile = opts.profile, extra = opts.extra,
   })
@@ -335,15 +466,17 @@ function M.new(opts)
 
   install_keymaps(obj)
 
-  local ok, err = sync.notify("create_canvas", {
-    buf = entry.buf,
-    argv = copy_list(entry.argv),
-    cwd = entry.cwd,
-    env = entry.env,
-  })
-  if not ok then
-    lifecycle.close(entry.buf)
-    error("nvgui: GUI bağlı değil" .. (err and (": " .. tostring(err)) or ""), 2)
+  lifecycle.on(entry.buf, "exit", function(state, info)
+    fail_requests(entry.buf, "üretici sonlandı")
+    if state == "Failed" or (info.code ~= nil and info.code ~= 0) then
+      lifecycle.emit(entry.buf, "error", state, info)
+    end
+  end)
+  lifecycle.on(entry.buf, "restart", function()
+    fail_requests(entry.buf, "üretici yeniden başlatıldı")
+  end)
+  if opts.on_error then
+    lifecycle.on(entry.buf, "error", opts.on_error)
   end
 
   if not hidden then
@@ -355,6 +488,17 @@ function M.new(opts)
     obj.win = win
     ensure_buf_viewports(entry.buf)[win] = default_viewport()
   end
+
+  local ok, err = sync.notify("create_canvas", {
+    buf = entry.buf,
+    argv = copy_list(entry.argv),
+    cwd = entry.cwd,
+    env = entry.env,
+  })
+  if not ok then
+    lifecycle.close(entry.buf)
+    error("nvgui: GUI bağlı değil" .. (err and (": " .. tostring(err)) or ""), 2)
+  end
   sync.sync_wins()
 
   return obj
@@ -365,6 +509,14 @@ function M._on_message(buf, data)
   local entry = lifecycle.get(buf)
   if not entry or entry.kind ~= "canvas" then
     return false
+  end
+  if type(data) == "string" and data:sub(1, #RESPONSE) == RESPONSE then
+    local id, body = data:sub(#RESPONSE + 1):match("^(%d+)\n(.*)$")
+    if id then
+      -- Zaman aşımından sonra gelen yanıt sessizce düşer.
+      finish_request(entry.buf, tonumber(id), nil, body)
+      return true
+    end
   end
   lifecycle.emit(entry.buf, "message", data)
   return true
@@ -381,25 +533,16 @@ function M._on_viewport(win, scroll_x, scroll_y, zoom)
     return false
   end
   local active = sync.win_buf(id)
-  if active ~= nil then
-    if viewports[active] or lifecycle.get(active) then
-      ensure_buf_viewports(active)[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
-      return true
+  if active == nil then
+    if not vim.api.nvim_win_is_valid(id) then
+      return false
     end
-    return false
+    active = sync.shown_buf(id)
   end
-  for _, map in pairs(viewports) do
-    if map[id] ~= nil then
-      map[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
-      return true
-    end
-  end
-  if vim.api.nvim_win_is_valid(id) then
-    local buf = vim.api.nvim_win_get_buf(id)
-    if lifecycle.get(buf) then
-      ensure_buf_viewports(buf)[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
-      return true
-    end
+  local entry = lifecycle.get(active)
+  if entry and entry.kind == "canvas" then
+    ensure_buf_viewports(active)[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
+    return true
   end
   return false
 end
@@ -418,6 +561,8 @@ function M._on_buf_wiped(buf)
   local id = sync.to_int(buf)
   if id then
     viewports[id] = nil
+    fail_requests(id, "canvas kapandı")
+    requests[id] = nil
   end
 end
 
