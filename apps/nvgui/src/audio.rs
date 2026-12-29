@@ -145,11 +145,21 @@ struct Queue {
 
 impl Queue {
     fn push(&mut self, pcm: &[u8]) {
-        self.bytes.extend(pcm);
-        if self.bytes.len() > MAX_QUEUED {
-            // Örnek çiftleri bölünmesin.
-            let extra = (self.bytes.len() - MAX_QUEUED / 2) & !3;
-            self.bytes.drain(..extra);
+        if pcm.len() > MAX_QUEUED {
+            // Büyük parça kuyruk kapasitesini şişirmesin; örnek çiftleri bölünmesin.
+            let keep = MAX_QUEUED & !3;
+            self.bytes.clear();
+            self.bytes.extend(&pcm[pcm.len() - keep..]);
+        } else {
+            self.bytes.extend(pcm);
+            if self.bytes.len() > MAX_QUEUED {
+                // Örnek çiftleri bölünmesin.
+                let extra = (self.bytes.len() - MAX_QUEUED / 2) & !3;
+                self.bytes.drain(..extra);
+            }
+        }
+        if self.bytes.capacity() > MAX_QUEUED * 4 {
+            self.bytes.shrink_to(MAX_QUEUED);
         }
     }
 }
@@ -286,5 +296,14 @@ mod tests {
             q.push(&[7; CHUNK]);
         }
         assert!(q.bytes.len() <= MAX_QUEUED && q.bytes.len() % 4 == 0);
+    }
+
+    #[test]
+    fn huge_audio_chunk_does_not_bloat_queue_capacity() {
+        let mut q = Queue::default();
+        q.push(&vec![5u8; 2 << 20]);
+        assert!(q.bytes.len() <= MAX_QUEUED);
+        assert!(q.bytes.len() % 4 == 0);
+        assert!(q.bytes.capacity() <= MAX_QUEUED * 4);
     }
 }

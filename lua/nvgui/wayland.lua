@@ -38,14 +38,14 @@ end
 
 --- GUI'ye süreci başlattırır. Ertelenmiş (`deferred`) surface'te bir kez çağrılır.
 function WaylandSurface:start(argv)
-  local sent = sync.notify("spawn_wayland", {
+  local entry = lifecycle.get(self.buf)
+  return sync.notify("spawn_wayland", {
     buf = self.buf,
     argv = copy_list(argv),
     cwd = self.cwd,
-    env = (lifecycle.get(self.buf) or {}).env,
+    env = (entry or {}).env,
+    isolated = require("nvgui.transfer").is_isolated(entry),
   })
-  require("nvgui.transfer").isolate(self.buf)
-  return sent
 end
 
 function WaylandSurface:on(event, fn)

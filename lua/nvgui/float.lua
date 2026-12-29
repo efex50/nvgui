@@ -155,13 +155,16 @@ end
 local function on_closed(win)
   for buf, item in pairs(floats) do
     if item.win == win then
+      local showing = vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf
       forget(buf)
-      -- WinClosed içinde buffer silinmez (E937).
-      vim.schedule(function()
-        if vim.api.nvim_buf_is_valid(buf) and lifecycle.is_proxy(buf) and #vim.fn.win_findbuf(buf) == 0 then
-          lifecycle.close(buf)
-        end
-      end)
+      -- WinClosed içinde buffer silinmez (E937); başka buffer gösteriliyorsa uygulama kapanmaz.
+      if showing then
+        vim.schedule(function()
+          if vim.api.nvim_buf_is_valid(buf) and lifecycle.is_proxy(buf) and #vim.fn.win_findbuf(buf) == 0 then
+            lifecycle.close(buf)
+          end
+        end)
+      end
     end
   end
 end
@@ -227,6 +230,13 @@ local function restore(buf, item)
   local focused = vim.api.nvim_get_current_win() == item.win
   -- Kayıt önce silinir: kapanış "kullanıcı kapattı" sayılmasın.
   forget(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    if vim.api.nvim_win_is_valid(item.win) and vim.api.nvim_win_get_buf(item.win) == buf then
+      vim.api.nvim_win_close(item.win, true)
+    end
+    require("nvgui.sync").sync_wins()
+    return false
+  end
   local orig = item.orig_win
   if orig and vim.api.nvim_win_is_valid(orig) then
     local shown = vim.api.nvim_win_get_buf(orig)
@@ -240,13 +250,14 @@ local function restore(buf, item)
   elseif orig then
     orig = vim.api.nvim_open_win(buf, false, { split = "right", win = -1 })
   end
-  if vim.api.nvim_win_is_valid(item.win) then
+  if vim.api.nvim_win_is_valid(item.win) and vim.api.nvim_win_get_buf(item.win) == buf then
     vim.api.nvim_win_close(item.win, true)
   end
-  if focused and orig then
+  if focused and orig and vim.api.nvim_win_is_valid(orig) then
     vim.api.nvim_set_current_win(orig)
   end
   require("nvgui.sync").sync_wins()
+  return true
 end
 
 --- Yüzen pencerede mi?
@@ -258,8 +269,7 @@ function M.toggle(buf)
   buf = (buf == nil or buf == 0) and vim.api.nvim_get_current_buf() or buf
   local item = floats[buf]
   if item then
-    restore(buf, item)
-    return true
+    return restore(buf, item)
   end
   if not vim.api.nvim_buf_is_valid(buf) then
     vim.notify("nvgui: geçersiz buffer: " .. tostring(buf), vim.log.levels.ERROR)
@@ -272,6 +282,14 @@ vim.api.nvim_create_autocmd("WinClosed", {
   group = group,
   callback = function(ev)
     on_closed(tonumber(ev.match))
+  end,
+})
+vim.api.nvim_create_autocmd("BufWipeout", {
+  group = group,
+  callback = function(ev)
+    if floats[ev.buf] then
+      forget(ev.buf)
+    end
   end,
 })
 vim.api.nvim_create_autocmd("VimResized", {

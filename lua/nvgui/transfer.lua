@@ -35,24 +35,18 @@ local function warn(msg)
 end
 
 --- Uzakta çalışan uygulama (`:Nvgui remote`) izin yoksa panodan ve bırakmadan yalıtılır.
-local function isolated(entry)
+function M.is_isolated(entry)
   return entry ~= nil and entry.remote == true and not require("nvgui").get_config().clipboard.remote
 end
 
 function M.isolate(buf)
-  if isolated(lifecycle.get(buf)) then
+  if M.is_isolated(lifecycle.get(buf)) then
     sync.notify("transfer", { op = "isolate", buf = buf })
   end
 end
 
 function M.on_attach()
   require("nvgui.clipboard").install(sync.get_chan, vim.env.SSH_CONNECTION ~= nil)
-  -- Yeni GUI süreci yalıtımı bilmez; yüzeyleri devraldıktan sonra yeniden söylenir.
-  vim.schedule(function()
-    for _, surface in ipairs(lifecycle.get_surfaces()) do
-      M.isolate(surface.buf)
-    end
-  end)
 end
 
 local function app_name(entry)
@@ -78,7 +72,7 @@ function M.paste(buf, register)
   if not sync.is_attached() then
     return warn("GUI bağlı değil")
   end
-  if isolated(lifecycle.get(buf)) then
+  if M.is_isolated(lifecycle.get(buf)) then
     return warn("uzak uygulamayla pano paylaşımı kapalı (setup({ clipboard = { remote = true } }))")
   end
   local text = vim.fn.getreg(register, 1)
@@ -114,13 +108,26 @@ local function keep_modified()
   end
 end
 
-local function open_one(path, split)
-  if split then
-    vim.cmd.split()
-  else
-    keep_modified()
+local function asks_system_open(open, path)
+  if type(path) ~= "string" or path:match("^%a[%w+.-]*://") then
+    return false
   end
-  local ok, err = pcall(require("nvgui.open").open, path, { placement = "current" })
+  local full = vim.fn.fnamemodify(path, ":p")
+  local ext = vim.fn.fnamemodify(full, ":e"):lower()
+  local handlers = require("nvgui").get_config().handlers or {}
+  return handlers[ext] == nil and open.kind(full) == "binary"
+end
+
+local function open_one(path, split)
+  local open = require("nvgui.open")
+  if not asks_system_open(open, path) then
+    if split then
+      vim.cmd.split()
+    else
+      keep_modified()
+    end
+  end
+  local ok, err = pcall(open.open, path, { placement = "current", no_system_open = true })
   if not ok then
     warn("açılamadı: " .. path .. ": " .. tostring(err))
   end

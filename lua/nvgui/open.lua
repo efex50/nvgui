@@ -108,6 +108,19 @@ local function system_open(target)
   vim.notify("nvgui: sistem uygulamasıyla açıldı: " .. target, vim.log.levels.INFO)
 end
 
+local function confirm_system_open(target)
+  local is_url = target:match("^%a[%w+.-]*://") ~= nil
+  local name = ((is_url and target or vim.fs.basename(target)):gsub("%c", "?"))
+  local label = is_url and "adres" or "ikili dosya"
+  vim.ui.select({ "Açma", "Sistem uygulamasıyla aç" }, {
+    prompt = string.format("nvgui: %s dış programla açılsın mı: %s", label, name),
+  }, function(_, choice)
+    if choice == 2 then
+      system_open(target)
+    end
+  end)
+end
+
 --- Dosyayı, dizini ya da URL'yi türüne göre açar. `raw` boşsa geçerli dosya.
 function M.open(raw, opts)
   opts = opts or {}
@@ -128,6 +141,9 @@ function M.open(raw, opts)
     elseif kind == "video" and sync.is_attached() then
       return require("nvgui.video").open({ raw })
     elseif scheme:lower() == "http" or scheme:lower() == "https" then
+      if opts.no_system_open then
+        return confirm_system_open(raw)
+      end
       return system_open(raw)
     end
     notify_err("desteklenmeyen adres: " .. raw)
@@ -165,6 +181,9 @@ function M.open(raw, opts)
   elseif kind == "music" then
     return require("nvgui.music").open({ path })
   elseif kind == "binary" then
+    if opts.no_system_open then
+      return confirm_system_open(path)
+    end
     return system_open(path)
   end
   edit(path)

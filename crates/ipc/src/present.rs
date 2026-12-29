@@ -34,6 +34,11 @@ pub const PRESENT_VERSION: u32 = 5;
 /// Presenter okumayı bıraktıysa sunucuyu bundan uzun bekletemez.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Yazma zaman aşımı (`WRITE_TIMEOUT`): karşı uç okumayı bırakmışsa çerçeve yarım kalabilir.
+pub fn is_write_timeout(err: &WireError) -> bool {
+    matches!(err, WireError::Io(rustix::io::Errno::AGAIN))
+}
+
 /// `connection` her bağlantıda artar; kopan bağlantının slotları geçersizdir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputLease {
@@ -514,6 +519,7 @@ impl PresentClient {
     pub fn connect(path: &Path) -> Result<Self, PresentError> {
         let stream =
             UnixStream::connect(path).map_err(|e| PresentError::Socket(path.to_path_buf(), e))?;
+        let _ = set_socket_timeout(&stream, Timeout::Send, Some(WRITE_TIMEOUT));
         Ok(Self { stream })
     }
 
@@ -729,5 +735,36 @@ mod tests {
         drop(server);
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_send_times_out_when_server_stops_reading() {
+        let dir = std::env::temp_dir().join(format!("nvgui-present-to-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = PresentClient::connect(&path).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        let payload = ToServer::Keymap("x".repeat(32 * 1024));
+        let start = std::time::Instant::now();
+        let mut last_err = None;
+        for _ in 0..512 {
+            if let Err(err) = client.send(&payload) {
+                last_err = Some(err);
+                break;
+            }
+        }
+        let elapsed = start.elapsed();
+        drop(client);
+        drop(server_stream);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = last_err.expect("yazma zaman aşımı bekleniyordu");
+        assert!(is_write_timeout(&err), "beklenmeyen yazma hatası: {err}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "çok uzun sürdü: {elapsed:?}"
+        );
     }
 }

@@ -17,6 +17,8 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Ağdan gelen büyük içerik de buna sığar.
 const TOTAL: Duration = Duration::from_secs(60);
+/// Tek kullanımlık yapıştırma teklifinin en uzun ömrü.
+const PRIVATE_TTL: Duration = Duration::from_secs(2);
 type Bytes = Arc<Vec<u8>>;
 type Fd = Arc<OwnedFd>;
 
@@ -115,10 +117,17 @@ enum Done {
     Image(u64, io::Result<Vec<u8>>),
 }
 
+struct PrivatePaste {
+    seq: u64,
+    target: SurfaceRef,
+    bytes: Bytes,
+    expires: Instant,
+}
+
 pub(super) struct Transfer {
     pub(super) out: VecDeque<Data>,
     current: Option<Clipboard>,
-    private: Option<(u64, Bytes)>,
+    private: Option<PrivatePaste>,
     seq: u64,
     pub(super) drag: Option<WinId>,
     embedded: bool,
@@ -168,16 +177,41 @@ impl Session {
     pub fn reset_presenter(&mut self) {
         self.drag_leave();
         self.transfer.out.clear();
-        if matches!(
+        let desktop = matches!(
             self.transfer.current.as_ref().map(|c| &c.source),
             Some(Source::Desktop(_))
-        ) {
+        );
+        if desktop {
             self.transfer.current = None;
+        }
+        if self.transfer.private.is_some() {
+            self.clear_private();
+        } else if desktop {
             self.wl(WaylandCmd::Data(Data::Offer(0, vec![])));
         }
     }
-    fn wl(&self, cmd: WaylandCmd) {
+    pub(super) fn private_target(&self) -> Option<SurfaceRef> {
+        self.transfer.private.as_ref().map(|p| p.target)
+    }
+    pub(super) fn private_deadline(&self) -> Option<Instant> {
+        self.transfer.private.as_ref().map(|p| p.expires)
+    }
+    pub(super) fn clear_private(&mut self) {
+        if self.transfer.private.take().is_none() {
+            return;
+        }
+        let offer = match &self.transfer.current {
+            Some(c) if !matches!(c.source, Source::Client(_)) => {
+                Data::Offer(c.seq, c.mimes.clone())
+            }
+            _ => Data::Offer(0, vec![]),
+        };
+        self.wl(WaylandCmd::Data(offer));
+    }
+    fn wl(&mut self, cmd: WaylandCmd) {
         if let Some(wl) = &self.wayland {
+            #[cfg(test)]
+            self.wayland_cmds_for_test.push(cmd.clone());
             wl.send(cmd)
         }
     }
@@ -214,12 +248,15 @@ impl Session {
                     Err(e) => return tracing::warn!(%e,"pano borusu açılamadı"),
                 };
                 let pipe = OwnedFd::from(write).into();
-                match *source {
-                    Source::Desktop(seq) => {
-                        self.transfer.out.push_back(Data::Read(seq, mime, pipe))
-                    }
-                    Source::Client(seq) => self.wl(WaylandCmd::Data(Data::Read(seq, mime, pipe))),
-                    Source::Local(_) => return,
+                let target = match *source {
+                    Source::Desktop(seq) => Some((true, seq)),
+                    Source::Client(seq) => Some((false, seq)),
+                    Source::Local(_) => None,
+                };
+                match target {
+                    Some((true, seq)) => self.transfer.out.push_back(Data::Read(seq, mime, pipe)),
+                    Some((false, seq)) => self.wl(WaylandCmd::Data(Data::Read(seq, mime, pipe))),
+                    None => return,
                 }
                 OwnedFd::from(read)
             }
@@ -262,11 +299,16 @@ impl Session {
                 if let (Some(b), Some(sr), Some(t)) = (buf, owner, text)
                     && self.wayland_meta.contains_key(&sr)
                 {
+                    self.handle_lua_focus(b);
                     self.transfer.seq += 1;
                     let seq = self.transfer.seq;
-                    self.transfer.private = Some((seq, Arc::new(t.to_vec())));
+                    self.transfer.private = Some(PrivatePaste {
+                        seq,
+                        target: sr,
+                        bytes: Arc::new(t.to_vec()),
+                        expires: Instant::now() + PRIVATE_TTL,
+                    });
                     self.wl(WaylandCmd::Data(Data::Offer(seq, texts())));
-                    self.handle_lua_focus(b);
                     self.wl(WaylandCmd::Paste(
                         sr,
                         get("shift").and_then(Value::as_bool) == Some(true),
@@ -308,11 +350,19 @@ impl Session {
         match d {
             Data::Offer(id, m) => self.offer(m, Source::Client(id)),
             Data::Read(id, m, Pipe(Some(fd))) => {
-                if let Some((seq, bytes)) = &self.transfer.private
-                    && id == *seq
-                    && TEXT.contains(&m.as_str())
-                {
-                    let bytes = bytes.clone();
+                let private = self
+                    .transfer
+                    .private
+                    .as_ref()
+                    .filter(|p| {
+                        id == p.seq
+                            && TEXT.contains(&m.as_str())
+                            && self.router.keyboard_focus().map(|k| k.owner) == Some(p.target)
+                    })
+                    .map(|p| p.bytes.clone());
+                if let Some(bytes) = private {
+                    // Boru zaten açık; pano hemen eski haline dönerken yazım tamamlanır.
+                    self.clear_private();
                     worker(move |end| write_pipe(&fd, &bytes, end));
                 } else {
                     self.read(id, m, Sink::Pipe(fd))
@@ -429,6 +479,14 @@ impl Session {
         }
     }
     pub(super) fn poll_data(&mut self) {
+        if self
+            .transfer
+            .private
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.expires)
+        {
+            self.clear_private();
+        }
         while let Ok(result) = self.transfer.rx.try_recv() {
             match result {
                 Done::Files(id, win, embedded, result) if id == self.transfer.motion => {
@@ -462,6 +520,20 @@ impl Session {
                 },
                 _ => {}
             }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn transfer_command_for_test(&mut self, val: Value) {
+        self.transfer_command(val);
+    }
+    #[cfg(test)]
+    pub(crate) fn embedded_data_for_test(&mut self, data: Data) {
+        self.embedded_data(data);
+    }
+    #[cfg(test)]
+    pub(crate) fn expire_private_for_test(&mut self) {
+        if let Some(p) = &mut self.transfer.private {
+            p.expires = Instant::now();
         }
     }
 }

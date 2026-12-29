@@ -354,14 +354,18 @@ function M.restart(buf)
     vim.notify("nvgui: bu yüzeyi " .. entry.managed .. " yönetiyor, çökerse kendisi yeniden başlatır", vim.log.levels.WARN)
     return false
   end
-  if not sync.notify("restart", { buf = entry.buf, argv = entry.spawn_argv or entry.argv, cwd = entry.cwd, env = entry.env }) then
+  if not sync.notify("restart", {
+    buf = entry.buf,
+    argv = entry.spawn_argv or entry.argv,
+    cwd = entry.cwd,
+    env = entry.env,
+    isolated = require("nvgui.transfer").is_isolated(entry),
+  }) then
     vim.notify("nvgui: yeniden başlatma gönderilemedi", vim.log.levels.ERROR)
     return false
   end
   entry.generation = entry.generation + 1
   entry.resolution = nil
-  -- Yeni yüzey yalıtımı bilmez.
-  require("nvgui.transfer").isolate(entry.buf)
   M._on_state(entry.buf, "Initializing", {})
   M.emit(entry.buf, "restart")
   return true
@@ -449,6 +453,7 @@ function M.get_surfaces()
         argv = copy_list(entry.spawn_argv or entry.argv),
         cwd = entry.cwd,
         env = entry.env,
+        isolated = require("nvgui.transfer").is_isolated(entry),
       }
     end
   end

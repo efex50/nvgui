@@ -5,7 +5,6 @@
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -74,7 +73,13 @@ impl SessionPaths {
     }
 
     fn is_running(&self) -> bool {
-        UnixStream::connect(&self.present).is_ok()
+        if !self.present.exists() {
+            return false;
+        }
+        let Ok(file) = File::open(self.dir.join("lock")) else {
+            return false;
+        };
+        flock(&file, FlockOperation::NonBlockingLockShared).is_err()
     }
 }
 
@@ -144,6 +149,18 @@ pub fn sibling(name: &str) -> Command {
 
 fn start_server(args: &SessionArgs, paths: &SessionPaths) -> Result<()> {
     paths.create()?;
+    // Çalışan sunucu yoksa bayat soketi sil; kilidi spawn öncesi bırak.
+    if let Ok(file) = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(paths.dir.join("lock"))
+        && flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
+    {
+        let _ = fs::remove_file(&paths.present);
+        drop(file);
+    }
     let log = OpenOptions::new()
         .create(true)
         .write(true)
@@ -208,4 +225,38 @@ fn list() -> Result<ExitCode> {
         println!("{name}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn is_running_checks_lock_without_connecting_to_socket() {
+        let dir = std::env::temp_dir().join(format!("nvgui-launch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = SessionPaths {
+            present: dir.join("present.sock"),
+            nvim: dir.join("nvim.sock"),
+            log: dir.join("log"),
+            dir: dir.clone(),
+        };
+
+        let lock = paths.lock().unwrap();
+        assert!(!paths.is_running());
+
+        let listener = UnixListener::bind(&paths.present).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(paths.is_running());
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        drop(lock);
+        assert!(!paths.is_running());
+
+        drop(listener);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

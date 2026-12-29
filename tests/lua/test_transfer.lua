@@ -110,21 +110,56 @@ nvgui.setup({ clipboard = { remote = true } })
 assert(nvgui.get_config().clipboard.remote == true)
 step("yapıştırma: yazmaç, uçbirim tuşu, ayar")
 
--- Uzak uygulama izin yoksa yalıtılır.
+-- Uzak uygulama izin yoksa yalıtılır; yalıtım Spawn/snapshot/restart yükünde gider.
+local function last_sent(kind)
+  local found
+  for i = #sent, 1, -1 do
+    if sent[i].kind == kind then
+      found = sent[i]
+      break
+    end
+  end
+  return found
+end
+local function surface_of(buf)
+  for _, surface in ipairs(lifecycle.get_surfaces()) do
+    if surface.buf == buf then
+      return surface
+    end
+  end
+end
 nvgui.setup({ clipboard = { remote = false } })
 sent = {}
 local far = wayland.spawn({ argv = { "far" }, placement = "current", deferred = true, remote = true })
+assert(transfer.is_isolated(lifecycle.get(far.buf)) == true)
 far:start({ "far" })
-assert(#transfers("isolate") == 1 and transfers("isolate")[1].payload.buf == far.buf)
+local sp = last_sent("spawn_wayland")
+assert(sp and sp.payload.buf == far.buf and sp.payload.isolated == true, "spawn_wayland isolated=true")
+assert(surface_of(far.buf).isolated == true, "get_surfaces isolated=true")
+assert(#transfers("isolate") == 0, "ayrı isolate bildirimi gerekmez")
+assert(lifecycle.restart(far.buf) == true)
+local rs = last_sent("restart")
+assert(rs and rs.payload.buf == far.buf and rs.payload.isolated == true, "restart isolated=true")
 transfer.paste(far.buf, '"')
 assert(#transfers("paste") == 0 and warnings[#warnings]:find("kapalı"), "uzak uygulamaya yapıştırıldı")
+
 nvgui.setup({ clipboard = { remote = true } })
+assert(transfer.is_isolated(lifecycle.get(far.buf)) == false)
+sent = {}
 far:start({ "far" })
-assert(#transfers("isolate") == 1)
+sp = last_sent("spawn_wayland")
+assert(sp and sp.payload.buf == far.buf and sp.payload.isolated == false, "spawn_wayland isolated=false")
+assert(surface_of(far.buf).isolated == false, "get_surfaces isolated=false")
+assert(lifecycle.restart(far.buf) == true)
+rs = last_sent("restart")
+assert(rs and rs.payload.buf == far.buf and rs.payload.isolated == false, "restart isolated=false")
+assert(#transfers("isolate") == 0)
+assert(transfer.is_isolated(lifecycle.get(app.buf)) == false, "yerel uygulama yalıtılmaz")
+assert(surface_of(app.buf).isolated == false, "yerel get_surfaces isolated=false")
 far:close()
 vim.api.nvim_set_current_buf(app.buf)
 sent = {}
-step("uzak uygulama: izinsiz pano yok, izinle var")
+step("uzak uygulama: izinsiz pano yok, spawn/snapshot/restart isolated alanı doğru")
 
 -- Düzenleme tuşları sessiz --------------------------------------------------------
 vim.api.nvim_set_current_buf(app.buf)
@@ -219,6 +254,108 @@ assert(#vim.api.nvim_tabpage_list_wins(0) == 13, "onayla hepsi: " .. #vim.api.nv
 vim.o.lines = 40
 step("dosya bırakma: hedef pencere, tuhaf adlar, kaydedilmemiş buffer, 10 sınırı")
 
+-- Bırakılan ikili dosya sorulmadan dış programla açılmaz; metin/medya akışı bozulmaz.
+local bin_path = dir .. "/uzantisiz_ikili"
+local bin_f = assert(io.open(bin_path, "wb"))
+bin_f:write("ab\0cd")
+bin_f:close()
+local png_path = dir .. "/resim.png"
+local png_f = assert(io.open(png_path, "wb"))
+png_f:write("\137PNG\r\n\26\n\0")
+png_f:close()
+local pdf_path = dir .. "/belge.pdf"
+local pdf_f = assert(io.open(pdf_path, "wb"))
+pdf_f:write("%PDF-1.7\n\0")
+pdf_f:close()
+local vid_path = dir .. "/video.mkv"
+local vid_f = assert(io.open(vid_path, "wb"))
+vid_f:write("\26\69\223\163")
+vid_f:close()
+
+local open_mod = require("nvgui.open")
+local orig_ui_open, orig_ui_select = vim.ui.open, vim.ui.select
+local orig_image, orig_pdf, orig_video = package.loaded["nvgui.image"], package.loaded["nvgui.pdf"], package.loaded["nvgui.video"]
+local ok_bin, err_bin = pcall(function()
+  local opened, prompts, media_calls = {}, {}, {}
+  local pick = 1
+  vim.ui.open = function(t)
+    opened[#opened + 1] = t
+  end
+  vim.ui.select = function(items, opts, cb)
+    prompts[#prompts + 1] = opts.prompt
+    if pick == "cancel" then
+      cb(nil, nil)
+    else
+      cb(items[pick], pick)
+    end
+  end
+  package.loaded["nvgui.image"] = {
+    attach = function(_, p)
+      media_calls[#media_calls + 1] = { "image", p }
+    end,
+  }
+  package.loaded["nvgui.pdf"] = {
+    attach = function(_, p)
+      media_calls[#media_calls + 1] = { "pdf", p }
+    end,
+  }
+  package.loaded["nvgui.video"] = {
+    open = function(list)
+      media_calls[#media_calls + 1] = { "video", list[1] }
+    end,
+  }
+
+  -- "Açma" ve iptal: vim.ui.open hiç çağrılmaz, fazladan split açılmaz.
+  vim.cmd("silent! only!")
+  vim.cmd("enew!")
+  vim.o.hidden = false
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "kirli" })
+  pick = 1
+  transfer.files(vim.api.nvim_get_current_win(), { bin_path })
+  assert(#prompts == 1 and prompts[1]:find("uzantisiz_ikili", 1, true), vim.inspect(prompts))
+  assert(#opened == 0 and #vim.api.nvim_tabpage_list_wins(0) == 1, "onaysız açılmamalı, split açılmamalı")
+  pick = "cancel"
+  transfer.files(vim.api.nvim_get_current_win(), { bin_path })
+  assert(#prompts == 2 and #opened == 0 and #vim.api.nvim_tabpage_list_wins(0) == 1, "iptalde açılmamalı")
+  vim.bo.modified = false
+  vim.o.hidden = true
+
+  -- Metin + ikili birlikte bırakılınca fazladan boş split açılmaz.
+  vim.cmd("silent! only!")
+  pick = 1
+  transfer.files(vim.api.nvim_get_current_win(), { paths[1], bin_path })
+  assert(#vim.api.nvim_tabpage_list_wins(0) == 1, "ikili için boş split açılmamalı")
+  assert(vim.api.nvim_buf_get_name(0) == paths[1], "metin dosyası açılmalı")
+  assert(#opened == 0 and #prompts == 3)
+
+  -- Kullanıcı onaylarsa vim.ui.open tam dosya yolu ile çağrılır.
+  pick = 2
+  transfer.files(vim.api.nvim_get_current_win(), { bin_path })
+  assert(#prompts == 4 and #opened == 1 and opened[1] == bin_path, vim.inspect(opened))
+
+  -- URL de no_system_open ile sorulmadan dış programla açılmaz.
+  pick = 1
+  open_mod.open("https://example.org/a", { no_system_open = true })
+  assert(#prompts == 5 and prompts[5]:find("https://example.org/a", 1, true) and #opened == 1)
+  pick = 2
+  open_mod.open("https://example.org/a", { no_system_open = true })
+  assert(#prompts == 6 and #opened == 2 and opened[2] == "https://example.org/a")
+
+  -- Resim, PDF ve video open.kind üzerinden kendi modüllerine gider; vim.ui.open'a düşmez.
+  vim.cmd("silent! only!")
+  transfer.files(vim.api.nvim_get_current_win(), { png_path, pdf_path, vid_path })
+  assert(#opened == 2 and #prompts == 6, "medya dosyaları sistem uygulamasına düşmemeli")
+  assert(#media_calls == 3)
+  assert(media_calls[1][1] == "image" and media_calls[1][2] == png_path)
+  assert(media_calls[2][1] == "pdf" and media_calls[2][2] == pdf_path)
+  assert(media_calls[3][1] == "video" and media_calls[3][2] == vid_path)
+end)
+vim.ui.open, vim.ui.select = orig_ui_open, orig_ui_select
+package.loaded["nvgui.image"], package.loaded["nvgui.pdf"], package.loaded["nvgui.video"] = orig_image, orig_pdf, orig_video
+vim.o.hidden = true
+assert(ok_bin, err_bin)
+step("dosya bırakma: ikili ve adres için onay, gereksiz split yok, medya kendi açıcısında")
+
 -- Uygulamanın tam ekran isteği ----------------------------------------------------
 vim.cmd("silent! only!")
 vim.cmd("enew!")
@@ -308,6 +445,80 @@ local tl = vim.api.nvim_win_get_config(floating()[1])
 assert(tl.col == 0 and tl.row == 0 and tl.width == 60, vim.inspect(tl))
 float.toggle(hidden_app.buf)
 step("yüzen pencere: köşe, tuşlarla taşıma/boyut, eski yerine dönme, kapatınca süreç kalmaz")
+
+-- Yüzen pencerede başka buffer açıldığında kapatma gizli uygulamayı öldürmez.
+local hidden_proxy = wayland.spawn({ argv = { "foot" }, placement = "vsplit" })
+float.toggle(hidden_proxy.buf)
+assert(float.is_floating(hidden_proxy.buf))
+local pwin = floating()[1]
+assert(vim.api.nvim_get_current_win() == pwin)
+vim.cmd("enew")
+assert(vim.api.nvim_get_current_buf() ~= hidden_proxy.buf)
+vim.cmd("q")
+vim.wait(150, function()
+  return false
+end)
+assert(vim.api.nvim_buf_is_valid(hidden_proxy.buf), "başka buffer kapanınca uygulama ölmemeli")
+assert(lifecycle.get(hidden_proxy.buf) ~= nil, "lifecycle kaydı kalmalı")
+assert(not float.is_floating(hidden_proxy.buf), "yüzen kaydı temizlenmeli")
+hidden_proxy:close()
+
+-- Yüzen pencerede değiştirilmiş başka buffer varken restore pencereyi zorla kapatmaz.
+for _, hid in ipairs({ true, false }) do
+  vim.o.hidden = hid
+  local keep_app = wayland.spawn({ argv = { "foot" }, placement = "vsplit" })
+  local keep_orig = vim.api.nvim_get_current_win()
+  float.toggle(keep_app.buf)
+  local keep_fwin = floating()[1]
+  vim.cmd("enew")
+  local dirty_alt = vim.api.nvim_get_current_buf()
+  vim.api.nvim_buf_set_lines(dirty_alt, 0, -1, false, { "kaydedilmemiş veri" })
+  assert(vim.bo[dirty_alt].modified)
+  assert(float.toggle(keep_app.buf) == true)
+  assert(not float.is_floating(keep_app.buf))
+  assert(vim.api.nvim_win_get_buf(keep_orig) == keep_app.buf, "eski pencereye dönmeli")
+  assert(vim.api.nvim_win_is_valid(keep_fwin), "başka buffer gösteren float kapanmamalı")
+  assert(vim.api.nvim_win_get_buf(keep_fwin) == dirty_alt and vim.bo[dirty_alt].modified, "değiştirilmiş buffer korunmalı")
+  vim.bo[dirty_alt].modified = false
+  vim.api.nvim_win_close(keep_fwin, true)
+  keep_app:close()
+end
+vim.o.hidden = true
+
+-- BufWipeout kaydı temizler; kayıt asılı kalmış geçersiz buffer'da toggle hata vermez.
+-- (Adsız boş buffer'da `enew` aynı buffer'ı kullanır; bu yüzden adı var.)
+vim.cmd("vnew silinecek.txt")
+local wiped_orig = vim.api.nvim_get_current_win()
+local wiped = vim.api.nvim_get_current_buf()
+assert(float.toggle(wiped) == true)
+local wiped_fwin = floating()[1]
+vim.cmd("enew")
+vim.api.nvim_buf_delete(wiped, { force = true })
+assert(not float.is_floating(wiped), "BufWipeout kaydı temizlemeli")
+assert(vim.api.nvim_win_is_valid(wiped_fwin), "başka buffer gösteren float kapanmamalı")
+vim.api.nvim_win_close(wiped_fwin, true)
+if vim.api.nvim_win_is_valid(wiped_orig) then
+  vim.api.nvim_win_close(wiped_orig, true)
+end
+
+vim.cmd("vnew")
+local stale_orig = vim.api.nvim_get_current_win()
+local stale = vim.api.nvim_get_current_buf()
+assert(float.toggle(stale) == true)
+assert(float.is_floating(stale))
+local stale_fwin = floating()[1]
+vim.cmd("noautocmd bwipeout! " .. stale)
+assert(not vim.api.nvim_buf_is_valid(stale))
+local ok_toggle, res_toggle = pcall(float.toggle, stale)
+assert(ok_toggle and res_toggle == false, "geçersiz buffer'da float.toggle hata vermemeli")
+assert(not float.is_floating(stale))
+if vim.api.nvim_win_is_valid(stale_fwin) then
+  vim.api.nvim_win_close(stale_fwin, true)
+end
+if vim.api.nvim_win_is_valid(stale_orig) then
+  vim.api.nvim_win_close(stale_orig, true)
+end
+step("yüzen pencere: gizli uygulama ölmez, değiştirilmiş buffer korunur, geçersiz buf güvenli")
 
 -- Fareyle taşıma ve boyutlama gerçek bir arayüz bağlı Neovim'de sınanır.
 local child = vim.fn.jobstart({ vim.v.progpath, "--clean", "-n", "--embed" }, { rpc = true })

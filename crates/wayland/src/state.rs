@@ -22,9 +22,9 @@ use nvgui_core::{
 use smithay::{
     backend::allocator::{Buffer as _, Format, Fourcc, Modifier, dmabuf::Dmabuf},
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_kde_decoration, delegate_output, delegate_seat, delegate_viewporter,
-    delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_dmabuf, delegate_kde_decoration,
+    delegate_output, delegate_seat, delegate_viewporter, delegate_xdg_decoration,
+    delegate_xdg_shell,
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
@@ -44,6 +44,8 @@ use smithay::{
             protocol::{
                 wl_buffer::WlBuffer,
                 wl_callback::WlCallback,
+                wl_data_device_manager::WlDataDeviceManager,
+                wl_data_source::WlDataSource,
                 wl_seat::WlSeat,
                 wl_shm::{self, WlShm},
                 wl_shm_pool::{self, WlShmPool},
@@ -68,7 +70,8 @@ use smithay::{
         selection::{
             SelectionHandler,
             data_device::{
-                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, DataSourceUserData,
+                ServerDndGrabHandler,
             },
         },
         shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState},
@@ -853,6 +856,7 @@ impl State {
             if let Some(mut record) = self.surfaces.remove(&sref) {
                 record.cleanup_socket(&mut self.pending_listener_removals);
             }
+            self.remove_isolated(sref);
             self.clear_focus_for_surface(sref);
             self.events.push(WaylandEvent::Exited {
                 surface: sref,
@@ -885,6 +889,7 @@ impl State {
             }
         }
         ChildProcess::terminate_all_blocking(&mut procs);
+        self.clear_isolated();
         self.pointer_lock = None;
         self.pressed_buttons.clear();
     }
@@ -900,6 +905,7 @@ impl State {
                 procs.push(proc);
             }
         }
+        self.clear_isolated();
         self.pointer_lock = None;
         self.pressed_buttons.clear();
         self.pending_listener_removals.clear();
@@ -2020,7 +2026,10 @@ delegate_dispatch!(State: [WlShm: ()] => ShmState);
 delegate_dispatch!(State: [WlBuffer: ShmBufferUserData] => ShmState);
 delegate_output!(State);
 delegate_seat!(State);
-delegate_data_device!(State);
+// `delegate_data_device!` yerine elle: yalıtılmış istemcinin seçimi süzülür (bkz. `state/data.rs`).
+delegate_global_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
+delegate_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
+delegate_dispatch!(State: [WlDataSource: DataSourceUserData] => DataDeviceState);
 delegate_viewporter!(State);
 delegate_cursor_shape!(State);
 

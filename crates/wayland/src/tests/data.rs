@@ -338,11 +338,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                     offer.set_actions(DndAction::Copy, DndAction::Copy);
                 }
             }
-            wl_data_device::Event::Leave => {
-                if !s.dropped {
-                    s.drag = None;
-                }
-            }
+            wl_data_device::Event::Leave if !s.dropped => s.drag = None,
             wl_data_device::Event::Drop => s.dropped = true,
             _ => {}
         }
@@ -820,4 +816,112 @@ fn isolated_remote_app_neither_gets_nor_publishes_clipboard() {
     assert!(!yes);
     a.sync();
     assert!(a.state.drag.is_none());
+}
+
+#[test]
+fn isolated_before_spawn_and_after_focus_blocks_selection_and_old_offer() {
+    let mut rig = Rig::new("clip-isolated-order");
+    // Isolate komutu Spawn öncesinde gönderildiğinde istemci pano alamaz/yayınlayamaz.
+    rig.handle.send(WaylandCmd::Isolate(sref(1, 0)));
+    let mut a = rig.client(1);
+    rig.handle
+        .send(WaylandCmd::Data(Data::Offer(11, vec![TEXT.into()])));
+    rig.focus(1, &mut a);
+    for _ in 0..10 {
+        a.sync();
+    }
+    assert!(
+        a.state.selection.is_none(),
+        "spawn öncesi yalıtılan uygulamaya seçim gitti"
+    );
+    rig.settle();
+    rig.events.clear();
+    let _src_a = a.copy(&[TEXT], Serve::All(Arc::new(b"gizli-a".to_vec())));
+    rig.settle();
+    assert!(
+        !rig.events
+            .iter()
+            .any(|ev| matches!(ev, WaylandEvent::Data(Data::Offer(..)))),
+        "spawn öncesi yalıtılan uygulamanın kopyası bildirildi"
+    );
+
+    // Odaklanmış istemci sonradan yalıtılınca drag iptal edilir ve eski teklif okunamaz.
+    let mut b = rig.client(2);
+    rig.focus(2, &mut b);
+    b.until("masaüstü seçimi yerinde", |s| s.selection.is_some());
+    let read = b.receive(TEXT);
+    let fd = rig.event("yalıtılmışın kopyası seçim oldu", |ev| match ev {
+        WaylandEvent::Data(Data::Read(11, _, Pipe(Some(fd)))) => Some(fd.clone()),
+        _ => None,
+    });
+    drop(fd);
+    drop(read);
+    rig.handle
+        .send(WaylandCmd::Data(Data::Offer(12, vec![TEXT.into()])));
+    b.until("ilk seçim", |s| {
+        s.selection
+            .as_ref()
+            .is_some_and(|(_, m)| m == &[TEXT.to_string()])
+    });
+    let old_offer = b.state.selection.as_ref().unwrap().0.clone();
+    rig.handle.send(WaylandCmd::Drag(
+        21,
+        key(sref(2, 0)),
+        Point { x: 5.0, y: 5.0 },
+    ));
+    b.until("yalıtım öncesi sürükleme", |s| s.drag.is_some());
+
+    rig.settle();
+    rig.events.clear();
+    rig.handle.send(WaylandCmd::Isolate(sref(2, 0)));
+    b.until("yalıtım sonrası drag iptali", |s| s.drag.is_none());
+    b.sync();
+
+    let (mut read, write) = std::io::pipe().unwrap();
+    old_offer.receive(TEXT.into(), write.as_fd());
+    b.conn.flush().unwrap();
+    drop(write);
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        read.read_to_end(&mut out).unwrap();
+        out
+    });
+    let end = Instant::now() + WAIT;
+    while !reader.is_finished() {
+        assert!(Instant::now() < end, "eski teklif borusu kapanmadı");
+        b.sync();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        reader.join().unwrap().is_empty(),
+        "yalıtılan istemci eski WlDataOffer ile veri okuyabildi"
+    );
+    rig.settle();
+    assert!(
+        !rig.events
+            .iter()
+            .any(|ev| matches!(ev, WaylandEvent::Data(Data::Read(12, ..)))),
+        "yalıtılan istemci için Data::Read üretildi"
+    );
+
+    b.state.selection = None;
+    rig.handle
+        .send(WaylandCmd::Data(Data::Offer(13, vec![TEXT.into()])));
+    rig.settle();
+    for _ in 0..10 {
+        b.sync();
+    }
+    assert!(
+        b.state.selection.is_none(),
+        "yalıtılan istemciye yeni seçim gitti"
+    );
+    rig.events.clear();
+    let _src_b = b.copy(&[TEXT], Serve::All(Arc::new(b"gizli-b".to_vec())));
+    rig.settle();
+    assert!(
+        !rig.events
+            .iter()
+            .any(|ev| matches!(ev, WaylandEvent::Data(Data::Offer(..)))),
+        "yalıtılan istemcinin kopyası bildirildi"
+    );
 }

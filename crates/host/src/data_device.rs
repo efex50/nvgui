@@ -1,7 +1,8 @@
 //! winit bağlantısında bağımsız Wayland kuyruğu.
 use calloop::{
-    EventLoop,
+    EventLoop, Interest, Mode, PostAction,
     channel::{self, Event},
+    generic::Generic,
 };
 use calloop_wayland_source::WaylandSource;
 use nvgui_core::{
@@ -9,11 +10,15 @@ use nvgui_core::{
     geometry::Point,
 };
 use std::{
-    collections::HashMap,
-    io::{Read, Write},
+    collections::VecDeque,
+    io::{self, PipeReader, PipeWriter, Read, Write},
     os::fd::{AsFd, OwnedFd},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
+    time::{Duration, Instant},
 };
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
@@ -34,10 +39,17 @@ use winit::{
     window::Window,
 };
 
+const MAX_DROPS: usize = 4;
+const MAX_OFFERS: usize = 16;
+const DROP_IDLE: Duration = Duration::from_secs(5);
+const DROP_TOTAL: Duration = Duration::from_secs(30);
+const DROP_READ_CHUNK: usize = 16 * 1024;
+const DROP_WRITE_CHUNK: usize = 4096;
+
 enum Command {
     Data(Data),
-    /// Bırakılan içerik okundu; kaynağa bitti denebilir.
-    Read,
+    /// Bırakılan içerik okundu; kimlik eşleşirse kaynağa bitti denebilir.
+    Read(u64),
     Stop,
 }
 
@@ -93,7 +105,7 @@ impl Device {
                         .handle()
                         .insert_source(rx, move |msg, _, s| match msg {
                             Event::Msg(Command::Data(data)) => s.command(data, &qh),
-                            Event::Msg(Command::Read) => s.finish_drop(),
+                            Event::Msg(Command::Read(id)) => s.finish_drop(Some(id)),
                             _ => s.stop = true,
                         })
                         .is_err()
@@ -105,6 +117,18 @@ impl Device {
                         tracing::warn!(%e,"pano kuyruğu kapandı");
                         break;
                     }
+                }
+                for offer in state.offers.drain_offers() {
+                    offer.destroy();
+                }
+                if let Some(sel) = state.selection {
+                    sel.destroy();
+                }
+                if let Some((offer, _)) = state.drag {
+                    offer.destroy();
+                }
+                if let Some((_, offer)) = state.dropped {
+                    offer.destroy();
                 }
                 if let Some(src) = state.source {
                     src.destroy()
@@ -140,14 +164,181 @@ impl Device {
     }
 }
 
+struct DropGuard(Arc<AtomicUsize>);
+
+impl DropGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let prev = active.fetch_add(1, Ordering::AcqRel);
+        if prev >= max {
+            active.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(Arc::clone(active)))
+    }
+}
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Bekleyen `WlDataOffer` nesneleri ve MIME listeleri; üst sınır dolunca en eski atılır.
+struct OfferStore<T> {
+    items: VecDeque<(u32, T, Vec<String>)>,
+}
+
+impl<T> Default for OfferStore<T> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> OfferStore<T> {
+    fn insert(&mut self, id: u32, offer: T) -> Option<T> {
+        let evicted = (self.items.len() >= MAX_OFFERS)
+            .then(|| self.items.pop_front().map(|(_, old, _)| old))
+            .flatten();
+        self.items.push_back((id, offer, Vec::new()));
+        evicted
+    }
+    fn add_mime(&mut self, id: u32, mime: String) {
+        if let Some((_, _, mimes)) = self.items.iter_mut().find(|(k, _, _)| *k == id)
+            && !mimes.contains(&mime)
+        {
+            mimes.push(mime);
+        }
+    }
+    fn remove(&mut self, id: u32) -> Option<Vec<String>> {
+        let pos = self.items.iter().position(|(k, _, _)| *k == id)?;
+        self.items.remove(pos).map(|(_, _, mimes)| mimes)
+    }
+    fn drain_offers(&mut self) -> impl Iterator<Item = T> + '_ {
+        self.items.drain(..).map(|(_, offer, _)| offer)
+    }
+}
+
+fn take_matching<T>(slot: &mut Option<(u64, T)>, expected: Option<u64>) -> Option<T> {
+    if expected.is_none() || slot.as_ref().is_some_and(|(id, _)| Some(*id) == expected) {
+        slot.take().map(|(_, item)| item)
+    } else {
+        None
+    }
+}
+
+fn calloop_io_err(e: calloop::Error) -> io::Error {
+    match e {
+        calloop::Error::IoError(err) => err,
+        other => io::Error::other(other.to_string()),
+    }
+}
+
+fn wait_ready(el: &mut EventLoop<'_, bool>, idle: Duration, deadline: Instant) -> io::Result<()> {
+    let Some(remaining) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(io::ErrorKind::TimedOut.into());
+    };
+    let mut ready = false;
+    el.dispatch(Some(idle.min(remaining)), &mut ready)
+        .map_err(calloop_io_err)?;
+    if ready {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::TimedOut.into())
+    }
+}
+
+fn read_drop_pipe(
+    source: &PipeReader,
+    limit: usize,
+    idle: Duration,
+    total: Duration,
+) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + total;
+    let mut el = EventLoop::<bool>::try_new().map_err(calloop_io_err)?;
+    el.handle()
+        .insert_source(
+            Generic::new(source.as_fd(), Interest::READ, Mode::Level),
+            |_, _, ready| {
+                *ready = true;
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|e| calloop_io_err(e.error))?;
+    let mut reader = source;
+    let mut out = Vec::new();
+    let mut buf = [0u8; DROP_READ_CHUNK];
+    loop {
+        wait_ready(&mut el, idle, deadline)?;
+        let room = limit.saturating_add(1).saturating_sub(out.len());
+        let max = buf.len().min(room);
+        match reader.read(&mut buf[..max]) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "bırakılan içerik sınırı aşıyor",
+                    ));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn write_drop_pipe(
+    sink: &PipeWriter,
+    mut rest: &[u8],
+    idle: Duration,
+    total: Duration,
+) -> io::Result<()> {
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let deadline = Instant::now() + total;
+    let mut el = EventLoop::<bool>::try_new().map_err(calloop_io_err)?;
+    el.handle()
+        .insert_source(
+            Generic::new(sink.as_fd(), Interest::WRITE, Mode::Level),
+            |_, _, ready| {
+                *ready = true;
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|e| calloop_io_err(e.error))?;
+    let mut writer = sink;
+    while !rest.is_empty() {
+        wait_ready(&mut el, idle, deadline)?;
+        let chunk = &rest[..rest.len().min(DROP_WRITE_CHUNK)];
+        match writer.write(chunk) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct State {
     stop: bool,
     share: bool,
     emit: Option<Box<dyn Fn(Data) + Send>>,
     commands: Option<channel::Sender<Command>>,
-    /// Bırakılan ama henüz okunmakta olan teklif.
-    dropped: Option<WlDataOffer>,
+    drop_id: u64,
+    active_drops: Arc<AtomicUsize>,
+    /// Bırakılan ama henüz okunmakta olan teklif ve kimliği.
+    dropped: Option<(u64, WlDataOffer)>,
     manager: Option<WlDataDeviceManager>,
     seat: Option<WlSeat>,
     device: Option<WlDataDevice>,
@@ -156,7 +347,7 @@ struct State {
     serial: Option<u32>,
     pending: Option<(u64, Vec<String>)>,
     source: Option<WlDataSource>,
-    offers: HashMap<u32, Vec<String>>,
+    offers: OfferStore<WlDataOffer>,
     selection: Option<WlDataOffer>,
     seq: u64,
     drag: Option<(WlDataOffer, u32)>,
@@ -223,12 +414,26 @@ impl State {
             }
         }
     }
+    /// Masaüstü seçimi bizim değilse ve paylaşım açıksa bekleyen teklifi siler.
+    fn clear_pending_for_selection(&mut self, mimes: &[String]) -> bool {
+        let own = marker();
+        if !self.share || mimes.contains(&own) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
     /// Kaynak `finish` alınca göndermeyi bırakabilir (GTK boş boru kapatır); bu yüzden
     /// içerik önce bu uçta okunur, sonra bitti denir.
     fn receive_drop(&mut self, offer: WlDataOffer) {
-        self.finish_drop();
+        self.finish_drop(None);
+        let Some(guard) = DropGuard::try_acquire(&self.active_drops, MAX_DROPS) else {
+            tracing::warn!("bırakma sınırı dolu ({MAX_DROPS}), bırakma yok sayıldı");
+            offer.destroy();
+            return self.emit(Data::Leave);
+        };
         let pipes = std::io::pipe().and_then(|from| Ok((from, std::io::pipe()?)));
-        let ((mut source, source_write), (sink_read, mut sink)) = match pipes {
+        let ((source, source_write), (sink_read, sink)) = match pipes {
             Ok(pipes) => pipes,
             Err(e) => {
                 tracing::warn!(%e, "bırakma borusu açılamadı");
@@ -240,27 +445,36 @@ impl State {
             return offer.destroy();
         };
         offer.receive(URI.to_owned(), source_write.as_fd());
-        self.dropped = Some(offer);
+        self.drop_id = self.drop_id.wrapping_add(1);
+        let id = self.drop_id;
+        self.dropped = Some((id, offer));
         self.emit(Data::Drop(OwnedFd::from(sink_read).into()));
         let spawned = thread::Builder::new()
             .name("nvgui-birakma".into())
             .spawn(move || {
-                let mut bytes = Vec::new();
-                let read = (&mut source).take(LIMIT as u64 + 1).read_to_end(&mut bytes);
-                if commands.send(Command::Read).is_err() {
+                let _guard = guard;
+                let read = read_drop_pipe(&source, LIMIT, DROP_IDLE, DROP_TOTAL);
+                drop(source);
+                if let Err(e) = &read {
+                    tracing::debug!(%e, "bırakılan içerik okunamadı");
+                }
+                if commands.send(Command::Read(id)).is_err() {
                     return;
                 }
                 // Yarım ya da aşırı büyük liste hiç verilmez.
-                if read.is_ok() && bytes.len() <= LIMIT && sink.write_all(&bytes).is_err() {
-                    tracing::debug!("bırakılan liste okunmadı");
+                if let Ok(bytes) = read
+                    && let Err(e) = write_drop_pipe(&sink, &bytes, DROP_IDLE, DROP_TOTAL)
+                {
+                    tracing::debug!(%e, "bırakılan liste okunmadı");
                 }
             });
         if let Err(e) = spawned {
             tracing::warn!(%e, "bırakma okunamadı");
+            self.finish_drop(Some(id));
         }
     }
-    fn finish_drop(&mut self) {
-        if let Some(offer) = self.dropped.take() {
+    fn finish_drop(&mut self, expected: Option<u64>) {
+        if let Some(offer) = take_matching(&mut self.dropped, expected) {
             if offer.version() >= 3 {
                 offer.finish();
             }
@@ -403,10 +617,7 @@ impl Dispatch<WlDataOffer, ()> for State {
         if let wl_data_offer::Event::Offer { mime_type } = e
             && (supported(&mime_type) || mime_type == marker())
         {
-            let m = s.offers.entry(o.id().protocol_id()).or_default();
-            if !m.contains(&mime_type) {
-                m.push(mime_type)
-            }
+            s.offers.add_mime(o.id().protocol_id(), mime_type);
         }
     }
 }
@@ -422,12 +633,18 @@ impl Dispatch<WlDataDevice, ()> for State {
     ) {
         use wl_data_device::Event::*;
         match e {
+            DataOffer { id } => {
+                let pid = id.id().protocol_id();
+                if let Some(old) = s.offers.insert(pid, id) {
+                    old.destroy();
+                }
+            }
             Selection { id } => {
                 let m = id
                     .as_ref()
-                    .and_then(|o| s.offers.remove(&o.id().protocol_id()))
+                    .and_then(|o| s.offers.remove(o.id().protocol_id()))
                     .unwrap_or_default();
-                if !s.share || m.contains(&marker()) {
+                if !s.clear_pending_for_selection(&m) {
                     if let Some(o) = id {
                         o.destroy()
                     }
@@ -448,7 +665,7 @@ impl Dispatch<WlDataDevice, ()> for State {
             } => {
                 let file = s
                     .offers
-                    .remove(&o.id().protocol_id())
+                    .remove(o.id().protocol_id())
                     .is_some_and(|m| m.iter().any(|t| t == URI));
                 if !file {
                     o.accept(serial, None);
@@ -478,5 +695,163 @@ impl Dispatch<WlDataDevice, ()> for State {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_race_ignores_stale_read_id() {
+        let mut dropped = Some((2u64, "ikinci"));
+        assert_eq!(take_matching(&mut dropped, Some(1)), None);
+        assert_eq!(dropped, Some((2, "ikinci")));
+        assert_eq!(take_matching(&mut dropped, Some(2)), Some("ikinci"));
+        assert_eq!(dropped, None);
+
+        let mut forced = Some((3u64, "ucuncu"));
+        assert_eq!(take_matching(&mut forced, None), Some("ucuncu"));
+        assert_eq!(forced, None);
+    }
+
+    #[test]
+    fn drop_read_times_out_when_source_stays_open() {
+        let (source, _writer) = std::io::pipe().unwrap();
+        let start = Instant::now();
+        let err = read_drop_pipe(
+            &source,
+            1024,
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn drop_write_times_out_when_sink_is_full() {
+        let (_reader, sink) = std::io::pipe().unwrap();
+        let payload = vec![0x5au8; 2 * 1024 * 1024];
+        let start = Instant::now();
+        let err = write_drop_pipe(
+            &sink,
+            &payload,
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn drop_pipe_transfers_large_payload_and_rejects_over_limit() {
+        let io_timeout = Duration::from_secs(1);
+        let total = Duration::from_secs(2);
+
+        let (empty_r, empty_w) = std::io::pipe().unwrap();
+        drop(empty_w);
+        assert!(
+            read_drop_pipe(&empty_r, 16, io_timeout, total)
+                .unwrap()
+                .is_empty()
+        );
+
+        let expected: Vec<u8> = (0..(128 * 1024 + 137)).map(|i| (i % 251) as u8).collect();
+        let sent = expected.clone();
+        let (reader, writer) = std::io::pipe().unwrap();
+        let t = thread::spawn(move || {
+            let res = write_drop_pipe(&writer, &sent, io_timeout, total);
+            drop(writer);
+            res
+        });
+        let got = read_drop_pipe(&reader, expected.len(), io_timeout, total).unwrap();
+        drop(reader);
+        assert!(t.join().unwrap().is_ok());
+        assert_eq!(got, expected);
+
+        const SMALL_LIMIT: usize = 70 * 1024;
+        let over = vec![b'x'; SMALL_LIMIT + 1];
+        let (reader, writer) = std::io::pipe().unwrap();
+        let t = thread::spawn(move || {
+            let _ = write_drop_pipe(&writer, &over, io_timeout, total);
+        });
+        let err = read_drop_pipe(&reader, SMALL_LIMIT, io_timeout, total).unwrap_err();
+        drop(reader);
+        t.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn drop_guard_enforces_limit_and_releases() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_DROPS {
+            guards.push(DropGuard::try_acquire(&active, MAX_DROPS).unwrap());
+        }
+        assert_eq!(active.load(Ordering::Acquire), MAX_DROPS);
+        assert!(DropGuard::try_acquire(&active, MAX_DROPS).is_none());
+        assert_eq!(active.load(Ordering::Acquire), MAX_DROPS);
+
+        drop(guards.pop());
+        assert_eq!(active.load(Ordering::Acquire), MAX_DROPS - 1);
+        let replacement = DropGuard::try_acquire(&active, MAX_DROPS).unwrap();
+        assert_eq!(active.load(Ordering::Acquire), MAX_DROPS);
+
+        drop(replacement);
+        drop(guards);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn selection_clears_pending_only_for_foreign_shared_selection() {
+        let mut state = State {
+            share: true,
+            pending: Some((7, vec!["text/plain".into()])),
+            ..Default::default()
+        };
+
+        assert!(!state.clear_pending_for_selection(&["text/plain".into(), marker()]));
+        assert!(state.pending.is_some());
+
+        state.share = false;
+        assert!(!state.clear_pending_for_selection(&["text/plain".into()]));
+        assert!(state.pending.is_some());
+
+        state.share = true;
+        assert!(state.clear_pending_for_selection(&["text/plain".into()]));
+        assert!(state.pending.is_none());
+    }
+
+    #[test]
+    fn offer_store_ignores_late_mimes_bounds_capacity_and_removes() {
+        let mut store: OfferStore<u32> = OfferStore::default();
+        store.add_mime(42, "text/plain".into());
+        assert_eq!(store.remove(42), None);
+        assert!(store.items.is_empty());
+
+        let mut evicted = Vec::new();
+        for i in 0..(MAX_OFFERS + 10) as u32 {
+            if let Some(old) = store.insert(i, i) {
+                evicted.push(old);
+            }
+        }
+        assert_eq!(store.items.len(), MAX_OFFERS);
+        assert_eq!(evicted, (0..10u32).collect::<Vec<_>>());
+
+        let id = MAX_OFFERS as u32;
+        store.add_mime(id, URI.into());
+        store.add_mime(id, URI.into());
+        assert_eq!(store.remove(id), Some(vec![URI.into()]));
+        assert_eq!(store.remove(id), None);
+
+        store.add_mime(id, "text/plain".into());
+        assert_eq!(store.items.len(), MAX_OFFERS - 1);
+
+        let drained: Vec<u32> = store.drain_offers().collect();
+        assert_eq!(drained.len(), MAX_OFFERS - 1);
+        assert!(store.items.is_empty());
     }
 }

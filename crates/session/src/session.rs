@@ -222,6 +222,8 @@ pub struct Session {
     wayland_meta: HashMap<SurfaceRef, WaylandMeta>,
     #[cfg(test)]
     stop_wayland_cmds_for_test: Vec<WaylandCmd>,
+    #[cfg(test)]
+    wayland_cmds_for_test: Vec<WaylandCmd>,
     closing_producers: Vec<CanvasProcess>,
     pending_disconnects: Vec<PendingDisconnect>,
     producer_viewports: HashMap<WinId, ViewportState>,
@@ -494,6 +496,8 @@ impl Session {
             wayland_meta: HashMap::new(),
             #[cfg(test)]
             stop_wayland_cmds_for_test: Vec::new(),
+            #[cfg(test)]
+            wayland_cmds_for_test: Vec::new(),
             closing_producers: Vec::new(),
             pending_disconnects: Vec::new(),
             producer_viewports: HashMap::new(),
@@ -700,6 +704,27 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn take_stop_wayland_cmds_for_test(&mut self) -> Vec<WaylandCmd> {
         std::mem::take(&mut self.stop_wayland_cmds_for_test)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_wayland_cmds_for_test(&mut self) -> Vec<WaylandCmd> {
+        std::mem::take(&mut self.wayland_cmds_for_test)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_attach_snapshot_for_test(&mut self, snapshot: &Value) {
+        self.apply_attach_snapshot(snapshot);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lua_event_for_test(&mut self, event: LuaEvent) {
+        self.handle_lua_event(event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_keyboard_focus_for_test(&mut self) {
+        let routes = self.router.set_keyboard_focus(None);
+        self.apply_routes(routes);
     }
 
     #[cfg(test)]
@@ -991,9 +1016,12 @@ impl Session {
             let Some(env) = nvgui_nvim::lua::parse_env(entry) else {
                 continue;
             };
+            let isolated = map_get(entry, "isolated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             match kind {
                 "canvas" => self.create_canvas_surface(buf, argv, cwd, env),
-                "wayland" => self.spawn_wayland_surface(buf, argv, cwd, env),
+                "wayland" => self.spawn_wayland_surface(buf, argv, cwd, env, isolated),
                 other => tracing::debug!(kind = other, "snapshot'ta bilinmeyen surface türü"),
             }
         }
@@ -1033,8 +1061,9 @@ impl Session {
                 argv,
                 cwd,
                 env,
+                isolated,
             } => {
-                self.spawn_wayland_surface(buf, argv, cwd, env);
+                self.spawn_wayland_surface(buf, argv, cwd, env, isolated);
             }
             LuaEvent::CreateCanvas {
                 buf,
@@ -1049,6 +1078,7 @@ impl Session {
                 argv,
                 cwd,
                 env,
+                isolated,
             } => {
                 let Some(old) = self.table.surface_for_buf(buf) else {
                     return;
@@ -1070,7 +1100,7 @@ impl Session {
                 };
                 match kind {
                     SurfaceKind::Canvas => self.start_canvas(sref, buf, argv, cwd, env),
-                    SurfaceKind::Wayland => self.start_wayland(sref, buf, argv, cwd, env),
+                    SurfaceKind::Wayland => self.start_wayland(sref, buf, argv, cwd, env, isolated),
                 }
                 self.sync_surfaces();
                 self.mark_scene_dirty_or_rebuild();
@@ -1405,12 +1435,13 @@ impl Session {
         argv: Vec<String>,
         cwd: String,
         env: Environment,
+        isolated: bool,
     ) {
         if self.table.surface_for_buf(buf).is_some() {
             return;
         }
         let sref = self.table.allocate(SurfaceKind::Wayland, buf);
-        self.start_wayland(sref, buf, argv, cwd, env);
+        self.start_wayland(sref, buf, argv, cwd, env, isolated);
     }
 
     fn start_wayland(
@@ -1420,6 +1451,7 @@ impl Session {
         argv: Vec<String>,
         cwd: String,
         env: Environment,
+        isolated: bool,
     ) {
         self.reports.begin(buf, &env);
         self.router.set_surface_kind(sref.id, SurfaceKind::Wayland);
@@ -1441,7 +1473,13 @@ impl Session {
         };
 
         if let Some(wl) = &self.wayland {
-            wl.send(WaylandCmd::Spawn(
+            // Yalıtım, istemci sokete bağlanıp seçim görmeden önce compositor'a ulaşmalı.
+            if isolated {
+                #[cfg(test)]
+                self.wayland_cmds_for_test.push(WaylandCmd::Isolate(sref));
+                wl.send(WaylandCmd::Isolate(sref));
+            }
+            let cmd = WaylandCmd::Spawn(
                 sref,
                 SpawnSpec {
                     argv: resolved_argv,
@@ -1449,7 +1487,10 @@ impl Session {
                     env: env.0,
                     size: spawn_size,
                 },
-            ));
+            );
+            #[cfg(test)]
+            self.wayland_cmds_for_test.push(cmd.clone());
+            wl.send(cmd);
         }
 
         self.wayland_meta.insert(
@@ -1538,6 +1579,9 @@ impl Session {
     }
 
     fn release_surface_resources(&mut self, sref: SurfaceRef) {
+        if self.private_target() == Some(sref) {
+            self.clear_private();
+        }
         self.renderer.release(sref);
         self.image_sizes.retain(|k, _| k.owner != sref);
         self.parts.remove(&sref.id);
@@ -2602,7 +2646,17 @@ impl Session {
                 Route::KeyboardFocus(focus) => {
                     // Compositor canvas'ları tanımaz; onların tuşları soketten gider.
                     let focus = focus.filter(|k| self.wayland_meta.contains_key(&k.owner));
+                    // Odak hedef dışına kaymadan önce özel teklifi kaldır.
+                    if self
+                        .private_target()
+                        .is_some_and(|target| focus.map(|k| k.owner) != Some(target))
+                    {
+                        self.clear_private();
+                    }
                     if let Some(wl) = &self.wayland {
+                        #[cfg(test)]
+                        self.wayland_cmds_for_test
+                            .push(WaylandCmd::KeyboardFocus(focus));
                         wl.send(WaylandCmd::KeyboardFocus(focus));
                     }
                 }
@@ -3206,6 +3260,9 @@ impl Engine for Session {
             push(d);
         }
         if let Some(d) = self.router.escape_deadline() {
+            push(d);
+        }
+        if let Some(d) = self.private_deadline() {
             push(d);
         }
         if self.has_visible_wayland_callbacks() {

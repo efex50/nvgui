@@ -84,7 +84,22 @@ pub fn read_record(input: &mut impl Read) -> io::Result<Record> {
     let mut head = [0u8; 5];
     input.read_exact(&mut head)?;
     let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
-    if len > MAX_RECORD {
+    // Gövdeyi okumadan önce türe göre uzunluk sınırı uygula.
+    let max_len = match head[0] {
+        0 => crate::wire::MAX_FRAME_BYTES,
+        1 => MAX_RECORD,
+        2 => {
+            if len == 8 {
+                8
+            } else {
+                return Err(invalid("bozuk onay"));
+            }
+        }
+        3 => 8 << 20,
+        4 => AUDIO_BYTES_PER_SEC / 4,
+        _ => return Err(invalid("bilinmeyen kayıt türü")),
+    };
+    if len > max_len {
         return Err(invalid("kayıt çok büyük"));
     }
     let mut body = Vec::new();
@@ -316,6 +331,10 @@ impl FrameDecoder {
                 at += n;
             }
         }
+        // Küçük kareye geçildiyse önceki büyük ham tamponu tutma.
+        if self.raw.capacity() > len.saturating_mul(2) {
+            self.raw.shrink_to(len);
+        }
         Ok(())
     }
 }
@@ -438,5 +457,65 @@ mod tests {
                 Record::Message(bytes)
             );
         }
+    }
+
+    #[test]
+    fn read_record_rejects_oversized_and_unknown_before_reading_body() {
+        let cases: [(u8, usize); 5] = [
+            (2, 100 << 20),
+            (99, 100 << 20),
+            (4, AUDIO_BYTES_PER_SEC / 4 + 1),
+            (0, crate::wire::MAX_FRAME_BYTES + 1),
+            (3, (8 << 20) + 1),
+        ];
+        for (kind, len) in cases {
+            let mut head = [0u8; 5];
+            head[0] = kind;
+            head[1..].copy_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
+            let err = read_record(&mut head.as_slice()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidData,
+                "kind={kind} len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_shrinks_raw_buffer_when_frame_shrinks() {
+        let (mut enc, mut dec) = (FrameEncoder::new().unwrap(), FrameDecoder::new().unwrap());
+        let full = |s: Size| PixelRect {
+            x: 0,
+            y: 0,
+            width: s.width,
+            height: s.height,
+        };
+        let big_size = Size {
+            width: 1280,
+            height: 720,
+        };
+        let big_len = big_size.width as usize * big_size.height as usize * 4;
+        let big_px = vec![1u8; big_len];
+        let big_packet = enc
+            .encode(0, big_size, &big_px, vec![full(big_size)])
+            .unwrap();
+        let mut got = Vec::new();
+        dec.decode(&big_packet, &mut got).unwrap();
+        let big_cap = dec.raw.capacity();
+        assert!(big_cap >= big_len);
+
+        let small_size = Size {
+            width: 16,
+            height: 16,
+        };
+        let small_len = small_size.width as usize * small_size.height as usize * 4;
+        let small_px = vec![2u8; small_len];
+        let small_packet = enc
+            .encode(1, small_size, &small_px, vec![full(small_size)])
+            .unwrap();
+        dec.decode(&small_packet, &mut got).unwrap();
+        assert_eq!(got, small_px);
+        assert!(dec.raw.capacity() < big_cap);
+        assert!(dec.raw.capacity() <= small_len * 2);
     }
 }

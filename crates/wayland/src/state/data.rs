@@ -1,14 +1,22 @@
 use super::*;
 use nvgui_core::clipboard::{Data, Pipe, URI, supported};
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle,
+    backend::ClientId,
+    protocol::{
+        wl_data_device::{self, WlDataDevice},
+        wl_surface::WlSurface,
+    },
+};
 use smithay::{
     input::pointer::GrabStartData,
     reexports::wayland_server::protocol::wl_data_device_manager::DndAction,
     wayland::selection::{
         SelectionSource, SelectionTarget,
         data_device::{
-            SourceMetadata, clear_data_device_selection, request_data_device_client_selection,
-            set_data_device_focus, set_data_device_selection, start_dnd,
+            DataDeviceUserData, SourceMetadata, clear_data_device_selection,
+            request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
+            start_dnd,
         },
     },
 };
@@ -29,13 +37,6 @@ impl SelectionHandler for State {
         if ty != SelectionTarget::Clipboard {
             return;
         }
-        // Yalnız klavye odağındaki istemci seçim koyabilir.
-        if self
-            .keyboard_owner
-            .is_some_and(|o| self.transfer.isolated.contains(&o))
-        {
-            return;
-        }
         self.transfer.seq = self.transfer.seq.wrapping_add(1);
         let mut mimes = src.map(|s| s.mime_types()).unwrap_or_default();
         mimes.retain(|m| supported(m));
@@ -52,10 +53,50 @@ impl SelectionHandler for State {
         _: Seat<Self>,
         id: &u64,
     ) {
-        if ty == SelectionTarget::Clipboard && supported(&mime) {
+        if ty == SelectionTarget::Clipboard
+            && supported(&mime)
+            && self
+                .keyboard_owner
+                .is_some_and(|o| !self.transfer.isolated.contains(&o))
+        {
             self.events
                 .push(WaylandEvent::Data(Data::Read(*id, mime, fd.into())));
         }
+    }
+}
+
+/// Smithay seçimi `new_selection` ne derse desin kurar ve öbür uygulamalara sunar;
+/// yalıtılmış istemcinin isteği bu yüzden ona hiç ulaşmaz.
+impl Dispatch<WlDataDevice, DataDeviceUserData> for State {
+    fn request(
+        state: &mut Self,
+        client: &Client,
+        device: &WlDataDevice,
+        request: wl_data_device::Request,
+        data: &DataDeviceUserData,
+        dh: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        let isolated = client
+            .get_data::<ClientState>()
+            .is_some_and(|c| state.transfer.isolated.contains(&c.surface));
+        if isolated && matches!(request, wl_data_device::Request::SetSelection { .. }) {
+            return;
+        }
+        <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, Self>>::request(
+            state, client, device, request, data, dh, init,
+        );
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        client: ClientId,
+        device: &WlDataDevice,
+        data: &DataDeviceUserData,
+    ) {
+        <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, Self>>::destroyed(
+            state, client, device, data,
+        );
     }
 }
 
@@ -65,6 +106,17 @@ impl State {
         if self.keyboard_owner == Some(owner) {
             set_data_device_focus(&self.display_handle, &self.seat, None);
         }
+        if self.transfer.drag.is_some_and(|(_, k)| k.owner == owner) {
+            self.end_drag(false);
+        }
+    }
+
+    pub(super) fn remove_isolated(&mut self, owner: SurfaceRef) {
+        self.transfer.isolated.remove(&owner);
+    }
+
+    pub(super) fn clear_isolated(&mut self) {
+        self.transfer.isolated.clear();
     }
 
     pub(crate) fn is_isolated(&self, surface: &WlSurface) -> bool {
