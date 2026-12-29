@@ -23,18 +23,29 @@ local function encode(value)
 end
 
 local function read(file)
-  local stat = uv.fs_lstat(file)
-  assert(stat and stat.type == "file" and stat.size < 8388608, "çalışma alanı okunamadı")
+  local lstat = uv.fs_lstat(file)
+  assert(lstat and lstat.type == "file" and lstat.size < 8388608, "çalışma alanı okunamadı")
   local fd = assert(uv.fs_open(file, "r", 0))
-  local data, err = uv.fs_read(fd, stat.size, 0)
-  assert(uv.fs_close(fd))
-  assert(data, err)
+  local ok, data = pcall(function()
+    local fstat = uv.fs_fstat(fd)
+    assert(
+      fstat and fstat.type == "file" and fstat.size < 8388608 and fstat.ino == lstat.ino and fstat.dev == lstat.dev,
+      "çalışma alanı okunamadı"
+    )
+    return assert(uv.fs_read(fd, fstat.size, 0))
+  end)
+  local closed, close_err = uv.fs_close(fd)
+  assert(ok, data)
+  assert(closed, close_err)
   return data
 end
 
 local function write(file, data)
   assert(#data < 8388608, "çalışma alanı çok büyük")
   vim.fn.mkdir(dir, "p", 448)
+  local dstat = uv.fs_lstat(dir)
+  assert(dstat and dstat.type == "directory", "çalışma alanı dizini geçersiz")
+  if dstat.mode % 512 ~= 448 then assert(uv.fs_chmod(dir, 448)) end
   local fd, temp = assert(uv.fs_mkstemp(dir .. "/.yeni-XXXXXX"))
   local ok, err = pcall(function()
     assert(uv.fs_fchmod(fd, 384))
@@ -60,7 +71,7 @@ end
 function M.trust(name, digest)
   local map = hashes()
   map[name] = digest
-  write(trust, encode(map))
+  write(trust, next(map) == nil and "{}" or encode(map))
 end
 
 function M.save(name, layout)

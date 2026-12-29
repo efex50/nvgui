@@ -68,11 +68,18 @@ pub enum WaylandCmd {
     Keymap(String),
     /// Host klavye düzen grubu (XKB locked layout indeksi, ör. tr=0, us=1).
     LayoutGroup(u32),
+    /// Uygulamalara bildirilen tuş tekrarı; host'unkiyle aynı olur.
+    RepeatInfo {
+        rate: i32,
+        delay: i32,
+    },
     FrameTick,
     /// Bırakılan tamponların `release` iletilerini hemen gönder.
     Flush,
     /// xdg close -> süre dolarsa kendi başlattığımız sürece SIGTERM.
     Close(SurfaceRef),
+    /// Beklemeden süreç grubuna SIGTERM gönderir; süre dolarsa SIGKILL uygular.
+    Terminate(SurfaceRef),
     Shutdown,
 }
 

@@ -1,0 +1,54 @@
+{
+  "gecikmeler": {
+    "0 ms": {
+      "acilis_ms": 466,
+      "tus_ekran_ms": {
+        "n": 25,
+        "p50": 15.93,
+        "p95": 16.68,
+        "p99": 16.89,
+        "max": 16.89
+      },
+      "ekran_okuma_ms": 7.4,
+      "bosta_bayt_sn": 0,
+      "tus_basina_bayt": 1300,
+      "kaydirma_bayt_sn": 1403630
+    },
+    "20 ms": {
+      "acilis_ms": 1194,
+      "tus_ekran_ms": {
+        "n": 25,
+        "p50": 75.91,
+        "p95": 77.02,
+        "p99": 77.51,
+        "max": 77.51
+      },
+      "ekran_okuma_ms": 9.3,
+      "bosta_bayt_sn": 0,
+      "tus_basina_bayt": 1302,
+      "kaydirma_bayt_sn": 1207721
+    },
+    "50 ms": {
+      "acilis_ms": 2470,
+      "tus_ekran_ms": {
+        "n": 25,
+        "p50": 130.53,
+        "p95": 132.87,
+        "p99": 132.9,
+        "max": 132.9
+      },
+      "ekran_okuma_ms": 7.9,
+      "bosta_bayt_sn": 0,
+      "tus_basina_bayt": 1299,
+      "kaydirma_bayt_sn": 494773
+    }
+  },
+  "ortam": {
+    "yuk_ortalamasi": [
+      1.5,
+      2.3,
+      4.5
+    ],
+    "cpu": 16
+  }
+}

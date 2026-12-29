@@ -16,6 +16,8 @@ modes.sh
 unicode.sh
 triangle.sh
 typst.sh
+markdown.sh
+jupyter.sh
 pan.sh
 keymap.sh
 popup.sh
@@ -36,6 +38,7 @@ image.sh
 media.sh
 window.sh
 preview.sh
+telescope.sh
 pdf.sh
 gallery.sh
 pdf_notes.sh

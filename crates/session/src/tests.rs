@@ -3,18 +3,22 @@ use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nvgui_core::clipboard::{Data, Pipe};
-use nvgui_core::geometry::{Point, Size};
-use nvgui_core::id::{BufId, SurfaceRef};
+use nvgui_core::frame::{
+    AlphaMode, BufferLease, CpuFrame, DmabufFrame, DmabufImage, PixelFormat, PixelLayout,
+};
+use nvgui_core::geometry::{Point, Rect, Size};
+use nvgui_core::id::{BufId, ImageKey, PartId, SurfaceRef};
 use nvgui_core::input::{InputMode, KeyEvent, Modifiers, PlatformEvent, PointerEvent};
 use nvgui_core::scene::Draw;
 use nvgui_core::surface::SurfaceState;
 use nvgui_core::ui::{Cell, InputConfig, LuaEvent, UiOp};
+use nvgui_ipc::server::CanvasEvent;
 use nvgui_nvim::{Endpoint, NvimEvent};
-use nvgui_wayland::WaylandEvent;
+use nvgui_wayland::{WaylandCmd, WaylandEvent};
 use rustix::process::{Pid, Signal, kill_process};
 
 use crate::{Engine, Session, SessionConfig, SessionEvent};
@@ -1318,4 +1322,421 @@ fn neovim_register_and_desktop_clipboard_round_trip() {
 
 fn lua_path(path: &Path) -> String {
     lua_quote(path.to_str().expect("UTF-8 yol"))
+}
+
+fn test_cpu_frame(owner: SurfaceRef, seq: u64, valid: bool) -> CpuFrame {
+    let layout = PixelLayout {
+        width: 2,
+        height: 2,
+        stride: 8,
+        format: PixelFormat::Rgba8,
+        alpha: AlphaMode::Premultiplied,
+    };
+    let pixels: Arc<[u8]> = if valid {
+        Arc::from(vec![255u8; 16])
+    } else {
+        Arc::from(Vec::new())
+    };
+    CpuFrame {
+        key: ImageKey {
+            owner,
+            part: PartId(0),
+        },
+        seq,
+        layout,
+        pixels,
+        damage: Vec::new(),
+    }
+}
+
+fn test_dmabuf_frame(owner: SurfaceRef, seq: u64) -> (DmabufFrame, Arc<AtomicBool>) {
+    let file = fs::File::open("/dev/null").expect("/dev/null açılamadı");
+    let released = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&released);
+    let frame = DmabufFrame {
+        key: ImageKey {
+            owner,
+            part: PartId(0),
+        },
+        seq,
+        image: DmabufImage {
+            layout: PixelLayout {
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: PixelFormat::Bgra8,
+                alpha: AlphaMode::Premultiplied,
+            },
+            fd: Arc::new(OwnedFd::from(file)),
+            offset: 0,
+            modifier: 0,
+        },
+        lease: BufferLease::new(move || flag.store(true, Ordering::SeqCst)),
+    };
+    (frame, released)
+}
+
+#[test]
+fn late_wayland_events_after_exited_and_failed_are_ignored() {
+    let (mut session, _tmp) = new_test_session("rs1-wayland");
+    wait_ready_ui(&mut session);
+
+    // 1) Normal çıkış (Exited -> Disconnected) sonrasında gelen Layout/Frame/Dmabuf yok sayılır.
+    session.exec_lua_for_test(r#"require("nvgui").spawn({ argv = { "sh", "-c", "exit 0" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_some_and(|r| {
+            state_of(s, r) == Some(SurfaceState::Disconnected) && s.active_wayland_count() == 0
+        })
+    });
+    let sref = only_surface(&session).expect("ilk surface");
+    let buf = only_buf(&session);
+    assert!(session.table().is_current(sref));
+    let key = ImageKey {
+        owner: sref,
+        part: PartId(0),
+    };
+    let log_before = session.reports.text(buf);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+
+    session.wayland_event_for_test(WaylandEvent::Layout(
+        sref,
+        vec![(
+            PartId(0),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+        )],
+    ));
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(sref, 10, true)));
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(sref, 11, false)));
+    let (dmabuf, released) = test_dmabuf_frame(sref, 12);
+    session.wayland_event_for_test(WaylandEvent::Dmabuf(dmabuf));
+
+    assert!(session.parts_for_test(sref.id).is_none());
+    assert!(session.image_size_for_test(&key).is_none());
+    assert!(released.load(Ordering::SeqCst));
+    assert_eq!(state_of(&session, sref), Some(SurfaceState::Disconnected));
+    assert_eq!(session.active_wayland_count(), 0);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+    assert_eq!(session.reports.text(buf), log_before);
+
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_none());
+
+    // 2) Failed sonrasında gelen Layout/Frame/Dmabuf yok sayılır.
+    session.exec_lua_for_test(
+        r#"require("nvgui").spawn({ argv = { "/nvgui-olmayan-program-rs1" } })"#,
+    );
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_some_and(|r| {
+            matches!(state_of(s, r), Some(SurfaceState::Failed(_))) && s.active_wayland_count() == 0
+        })
+    });
+    let sref = only_surface(&session).expect("ikinci surface");
+    let buf = only_buf(&session);
+    assert!(session.table().is_current(sref));
+    let failed_state = state_of(&session, sref);
+    let key = ImageKey {
+        owner: sref,
+        part: PartId(0),
+    };
+    let log_before = session.reports.text(buf);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+
+    session.wayland_event_for_test(WaylandEvent::Layout(
+        sref,
+        vec![(
+            PartId(0),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 12.0,
+                height: 12.0,
+            },
+        )],
+    ));
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(sref, 20, true)));
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(sref, 21, false)));
+    let (dmabuf, released) = test_dmabuf_frame(sref, 22);
+    session.wayland_event_for_test(WaylandEvent::Dmabuf(dmabuf));
+
+    assert!(session.parts_for_test(sref.id).is_none());
+    assert!(session.image_size_for_test(&key).is_none());
+    assert!(released.load(Ordering::SeqCst));
+    assert_eq!(state_of(&session, sref), failed_state);
+    assert_eq!(session.active_wayland_count(), 0);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+    assert_eq!(session.reports.text(buf), log_before);
+}
+
+#[test]
+fn late_canvas_frame_after_disconnected_and_failed_are_ignored() {
+    let (mut session, _tmp) = new_test_session("rs1-canvas");
+    wait_ready_ui(&mut session);
+    let bin = lua_quote(&triangle_bin().to_string_lossy());
+
+    // 1) Disconnected sonrası geç kalan CanvasEvent::Frame yok sayılır.
+    session.exec_lua_for_test(&format!(
+        r#"require("nvgui").canvas({{ argv = {{ {bin} }} }})"#
+    ));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("ilk canvas");
+    let buf = only_buf(&session);
+    session.canvas_event_for_test(CanvasEvent::Disconnected(sref));
+    assert!(session.table().is_current(sref));
+    assert_eq!(state_of(&session, sref), Some(SurfaceState::Disconnected));
+    assert_eq!(session.active_canvas_count(), 0);
+    let key = ImageKey {
+        owner: sref,
+        part: PartId(0),
+    };
+    let log_before = session.reports.text(buf);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+
+    session.canvas_event_for_test(CanvasEvent::Frame(test_cpu_frame(sref, 100, true)));
+    session.canvas_event_for_test(CanvasEvent::Frame(test_cpu_frame(sref, 101, false)));
+
+    assert!(session.image_size_for_test(&key).is_none());
+    assert_eq!(state_of(&session, sref), Some(SurfaceState::Disconnected));
+    assert_eq!(session.active_canvas_count(), 0);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+    assert_eq!(session.reports.text(buf), log_before);
+
+    pump_until(&mut session, TIMEOUT, |s| {
+        !s.has_closing_producers_for_test()
+    });
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_none());
+
+    // 2) Failed sonrası geç kalan CanvasEvent::Frame yok sayılır.
+    session.exec_lua_for_test(&format!(
+        r#"require("nvgui").canvas({{ argv = {{ {bin} }} }})"#
+    ));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("ikinci canvas");
+    let buf = only_buf(&session);
+    let err = "canvas hata".to_owned();
+    session.canvas_event_for_test(CanvasEvent::Failed(sref, err.clone()));
+    assert!(session.table().is_current(sref));
+    assert_eq!(
+        state_of(&session, sref),
+        Some(SurfaceState::Failed(err.clone()))
+    );
+    assert_eq!(session.active_canvas_count(), 0);
+    let key = ImageKey {
+        owner: sref,
+        part: PartId(0),
+    };
+    let log_before = session.reports.text(buf);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+
+    session.canvas_event_for_test(CanvasEvent::Frame(test_cpu_frame(sref, 200, true)));
+    session.canvas_event_for_test(CanvasEvent::Frame(test_cpu_frame(sref, 201, false)));
+
+    assert!(session.image_size_for_test(&key).is_none());
+    assert_eq!(state_of(&session, sref), Some(SurfaceState::Failed(err)));
+    assert_eq!(session.active_canvas_count(), 0);
+    assert_eq!(session.stats_surface_fps_for_test(buf), Some(0));
+    assert_eq!(session.reports.text(buf), log_before);
+
+    pump_until(&mut session, TIMEOUT, |s| {
+        !s.has_closing_producers_for_test()
+    });
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_none());
+}
+
+#[test]
+fn restart_sends_terminate_and_bwipeout_sends_close() {
+    let (mut session, _tmp) = new_test_session("rs3-terminate");
+    wait_ready_ui(&mut session);
+    session.exec_lua_for_test(r#"require("nvgui").spawn({ argv = { "sleep", "30" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_some() && s.active_wayland_count() == 1
+    });
+    let old = only_surface(&session).expect("ilk surface");
+    let buf = only_buf(&session);
+    session.take_stop_wayland_cmds_for_test();
+
+    session.exec_lua_for_test(&format!("require('nvgui').restart({})", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.table().surface_for_buf(buf).is_some_and(|n| n != old)
+    });
+    let new = session.table().surface_for_buf(buf).expect("yeni surface");
+    let restart_cmds = session.take_stop_wayland_cmds_for_test();
+    assert!(
+        restart_cmds
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Terminate(s) if *s == old)),
+        "restart Terminate göndermedi: {restart_cmds:?}"
+    );
+    assert!(
+        !restart_cmds
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Close(s) if *s == old)),
+        "restart Close gönderdi: {restart_cmds:?}"
+    );
+
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.table().surface_for_buf(buf).is_none()
+    });
+    let close_cmds = session.take_stop_wayland_cmds_for_test();
+    assert!(
+        close_cmds
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Close(s) if *s == new)),
+        "bwipeout Close göndermedi: {close_cmds:?}"
+    );
+    assert!(
+        !close_cmds
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Terminate(s) if *s == new)),
+        "bwipeout Terminate gönderdi: {close_cmds:?}"
+    );
+}
+
+/// Tohumlu rastgele redraw/eşleme/boyut akışı gerçek `Session` ve renderer'dan geçer:
+/// yüzen pencere, `grid_destroy`, `win_hide` hangi sırada gelirse gelsin panik yok.
+#[test]
+fn random_ui_ops_render_without_panic() {
+    use nvgui_core::grid::Margins;
+    use nvgui_core::id::{BufId, GridId, WinId};
+
+    let (mut session, _tmp) = new_test_session("random-ops");
+    let target = session.create_offscreen(OUTPUT).expect("offscreen");
+    let mut state = 0x2026_1229_u64;
+    let mut below = move |n: u64| {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 16) % n
+    };
+    let texts = ["a", " ", "", "漢", "😀", "e\u{301}", "👨‍👩‍👧", "─", "█", "ﷺ"];
+    let started = Instant::now();
+    for step in 0..6000 {
+        let grid = GridId(below(6) + 1);
+        let win = WinId(1000 + below(5) as i64);
+        let far = |v: u64| {
+            if v.is_multiple_of(29) {
+                u32::MAX
+            } else {
+                (v % 60) as u32
+            }
+        };
+        let (row, col) = (far(below(1000)), far(below(1000)));
+        let op = match below(14) {
+            0 => UiOp::GridResize {
+                grid,
+                width: below(90) as u32,
+                height: below(40) as u32,
+            },
+            1 | 2 => UiOp::GridLine {
+                grid,
+                row: below(40) as u32,
+                col: below(90) as u32,
+                cells: (0..below(8))
+                    .map(|_| Cell {
+                        text: texts[below(texts.len() as u64) as usize].to_owned(),
+                        hl: below(4),
+                        repeat: below(20) as u32,
+                    })
+                    .collect(),
+            },
+            3 => UiOp::GridScroll {
+                grid,
+                top: below(20) as u32,
+                bottom: below(40) as u32,
+                left: below(40) as u32,
+                right: below(90) as u32,
+                rows: below(21) as i32 - 10,
+            },
+            4 => UiOp::GridDestroy(grid),
+            5 => UiOp::CursorGoto {
+                grid,
+                row: below(40) as u32,
+                col: below(90) as u32,
+            },
+            6 => UiOp::WinPos {
+                grid,
+                win,
+                row,
+                col,
+                width: 10,
+                height: 5,
+            },
+            7 => UiOp::WinFloatPos {
+                grid,
+                win,
+                row,
+                col,
+                z: far(below(1000)) as i32,
+                order: below(9),
+                mouse: below(2) == 0,
+            },
+            8 => UiOp::MsgSetPos {
+                grid,
+                row,
+                z: 200,
+                order: below(9),
+            },
+            9 => UiOp::WinHide(grid),
+            10 => UiOp::WinClose(grid),
+            11 => UiOp::WinMargins {
+                grid,
+                margins: Margins {
+                    top: far(below(1000)),
+                    bottom: below(3) as u32,
+                    left: below(3) as u32,
+                    right: far(below(1000)),
+                },
+            },
+            _ => UiOp::Flush,
+        };
+        let flush = op == UiOp::Flush;
+        session.dispatch(SessionEvent::Nvim(NvimEvent::Redraw(vec![op])));
+        match below(40) {
+            0 => {
+                let buf = BufId(below(4) as i64);
+                let ev = LuaEvent::WinBuf { win, buf };
+                session.dispatch(SessionEvent::Nvim(NvimEvent::Lua(ev)));
+            }
+            1 => {
+                let ev = LuaEvent::WinClosed(win);
+                session.dispatch(SessionEvent::Nvim(NvimEvent::Lua(ev)));
+            }
+            2 => {
+                let ev = LuaEvent::BufWiped(BufId(below(4) as i64));
+                session.dispatch(SessionEvent::Nvim(NvimEvent::Lua(ev)));
+            }
+            3 if step % 5 == 0 => {
+                let sizes = [(0, 0), (1, 1), (13, 900), (800, 1), (800, 600)];
+                let (width, height) = sizes[below(sizes.len() as u64) as usize];
+                session.dispatch(SessionEvent::Platform(PlatformEvent::Resize {
+                    size: Size { width, height },
+                    scale: 1.0,
+                }));
+            }
+            4 => {
+                let position = Point {
+                    x: below(900) as f32 - 50.0,
+                    y: below(700) as f32 - 50.0,
+                };
+                session.dispatch(SessionEvent::Platform(PlatformEvent::Pointer(
+                    PointerEvent::Motion { position },
+                )));
+            }
+            _ => {}
+        }
+        if flush {
+            session.render_offscreen(&target).expect("çizim");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(45),
+            "adım {step}: takıldı"
+        );
+    }
 }

@@ -1,5 +1,6 @@
 //! Arka plan derleme thread'i, birleştirilmiş son-metin kuyruğu ve kaynak/belge atlama.
 
+use crate::markdown::{Warning, frontend::MdView, md_offset};
 use crate::protocol::{DiagSeverity, DiagnosticItem};
 use crate::render::hash_document_pages;
 use crate::world::{
@@ -37,6 +38,8 @@ pub struct CompiledDoc {
     pub document: Arc<PagedDocument>,
     pub page_hashes: Vec<u64>,
     pub sources: CompiledSources,
+    /// Markdown belgesinde kaynak eşlemesi; Typst'te `None`.
+    pub markdown: Option<Arc<MdView>>,
 }
 
 pub struct CompileOutput {
@@ -45,6 +48,47 @@ pub struct CompileOutput {
     pub diagnostics: Vec<DiagnosticItem>,
     pub pages: usize,
     pub ms: u64,
+    pub warnings: Vec<Warning>,
+}
+
+/// Derleme thread'inde gelen güncellemeleri belgeye çevirir.
+pub trait Frontend: Send {
+    fn compile(
+        &mut self,
+        world: &mut PreviewWorld,
+        updates: HashMap<PathBuf, String>,
+        seq: u64,
+    ) -> CompileOutput;
+}
+
+struct TypstFrontend;
+
+impl Frontend for TypstFrontend {
+    fn compile(
+        &mut self,
+        world: &mut PreviewWorld,
+        updates: HashMap<PathBuf, String>,
+        seq: u64,
+    ) -> CompileOutput {
+        for (path, text) in updates {
+            let _ = world.set_overlay(&path, text);
+        }
+        compile_once(world, seq)
+    }
+}
+
+/// Kaynak değişmeden yeniden derleme ister (arka plan çizimi hazır olunca).
+#[derive(Clone)]
+pub struct Waker(Arc<(Mutex<PendingState>, Condvar)>);
+
+impl Waker {
+    pub fn wake(&self) {
+        let (lock, cvar) = &*self.0;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        guard.pending_seq = Some(guard.next_seq);
+        cvar.notify_one();
+    }
 }
 
 struct PendingState {
@@ -77,6 +121,7 @@ pub fn compile_once(world: &mut PreviewWorld, seq: u64) -> CompileOutput {
                     document: Arc::new(doc),
                     page_hashes,
                     sources,
+                    markdown: None,
                 }),
                 pages,
             )
@@ -97,6 +142,7 @@ pub fn compile_once(world: &mut PreviewWorld, seq: u64) -> CompileOutput {
         diagnostics,
         pages,
         ms,
+        warnings: Vec::new(),
     }
 }
 
@@ -155,7 +201,12 @@ pub fn resolve_click(compiled: &CompiledDoc, position: &PagedPosition) -> Option
         Jump::File(file_id, byte_offset) => {
             let path = compiled.sources.file_id_to_path(file_id)?;
             let source = compiled.sources.source(file_id).ok()?;
-            let (line, col) = byte_to_line_col_bytes(source.lines(), byte_offset);
+            let (line, col) = match &compiled.markdown {
+                Some(md) if file_id == compiled.sources.main_id() => {
+                    md.line_col(md_offset(&md.segments, byte_offset)?)
+                }
+                _ => byte_to_line_col_bytes(source.lines(), byte_offset),
+            };
             Some(ClickAction::Source(JumpTarget {
                 path: path.to_string_lossy().into_owned(),
                 line,
@@ -173,6 +224,15 @@ pub fn resolve_cursor(
     byte: usize,
 ) -> Option<PagedPosition> {
     let file_id = compiled.sources.resolve_path_to_id(abs_path).ok()?;
+    if let Some(md) = &compiled.markdown
+        && file_id == compiled.sources.main_id()
+    {
+        let anchor = md.anchor_for(byte)?;
+        return Some(PagedPosition {
+            page: std::num::NonZeroUsize::new(anchor.page + 1)?,
+            point: anchor.point,
+        });
+    }
     let source = compiled.sources.source(file_id).ok()?;
     let clamped = clamp_char_boundary(source.text(), byte);
     jump_from_cursor(&*compiled.document, &source, clamped)
@@ -191,7 +251,14 @@ pub struct CompilerHandle {
 }
 
 impl CompilerHandle {
-    pub fn spawn(mut world: PreviewWorld) -> Self {
+    pub fn spawn(world: PreviewWorld) -> Self {
+        Self::spawn_with(world, |_, _| Box::new(TypstFrontend))
+    }
+
+    pub fn spawn_with(
+        mut world: PreviewWorld,
+        make: impl FnOnce(&PreviewWorld, Waker) -> Box<dyn Frontend>,
+    ) -> Self {
         let world_root = world.root().to_path_buf();
         let shared = Arc::new((
             Mutex::new(PendingState {
@@ -204,6 +271,7 @@ impl CompilerHandle {
         ));
         let (tx, rx): (Sender<CompileOutput>, Receiver<CompileOutput>) = mpsc::channel();
         let shared_worker = Arc::clone(&shared);
+        let mut frontend = make(&world, Waker(Arc::clone(&shared)));
 
         let worker = thread::Builder::new()
             .name("typst-compile".into())
@@ -229,11 +297,7 @@ impl CompilerHandle {
                         (seq, updates)
                     };
 
-                    for (path, text) in updates {
-                        let _ = world.set_overlay(&path, text);
-                    }
-
-                    let output = compile_once(&mut world, seq);
+                    let output = frontend.compile(&mut world, updates, seq);
                     if tx.send(output).is_err() {
                         return;
                     }
@@ -257,12 +321,12 @@ impl CompilerHandle {
     /// Kaydedilmemiş kaynak metnini kuyruğa ekler; bekleyen eski işler yerine en yenisi çalışır.
     pub fn submit_source(&mut self, abs_path: PathBuf, text: String) -> Result<u64, WorldError> {
         // Kök dışı yolları derleme thread'ine göndermeden reddet.
-        let _ = crate::world::normalize_within_root(&self.world_root, &abs_path)?;
+        let canonical = crate::world::normalize_within_root(&self.world_root, &abs_path)?;
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.next_seq = guard.next_seq.wrapping_add(1);
         let seq = guard.next_seq;
-        guard.overlays.insert(abs_path, text);
+        guard.overlays.insert(canonical, text);
         guard.pending_seq = Some(seq);
         self.in_flight = true;
         cvar.notify_one();
@@ -299,5 +363,91 @@ impl Drop for CompilerHandle {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::embedded_fonts;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    struct GateFrontend {
+        started: Option<Sender<()>>,
+        release: Receiver<()>,
+    }
+
+    impl Frontend for GateFrontend {
+        fn compile(
+            &mut self,
+            _world: &mut PreviewWorld,
+            _updates: HashMap<PathBuf, String>,
+            seq: u64,
+        ) -> CompileOutput {
+            if let Some(tx) = self.started.take() {
+                let _ = tx.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(5));
+            }
+            CompileOutput {
+                seq,
+                compiled: None,
+                diagnostics: Vec::new(),
+                pages: 0,
+                ms: 0,
+                warnings: Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn submit_source_coalesces_symlink_to_canonical_key() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let raw = std::env::temp_dir().join(format!(
+            "nvgui-compiler-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&raw);
+        std::fs::create_dir_all(&raw).expect("dizin");
+        let dir = std::fs::canonicalize(&raw).expect("kanonik");
+        let main = dir.join("belge.typ");
+        let link = dir.join("bag.typ");
+        std::fs::write(&main, "ilk").expect("dosya");
+        std::os::unix::fs::symlink(&main, &link).expect("bağ");
+
+        let world = PreviewWorld::with_fonts(&main, None, embedded_fonts()).expect("world");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut handle = CompilerHandle::spawn_with(world, move |_, _| {
+            Box::new(GateFrontend {
+                started: Some(started_tx),
+                release: release_rx,
+            })
+        });
+
+        let started = started_rx.recv_timeout(Duration::from_secs(5));
+        let overlays = if started.is_ok() {
+            handle
+                .submit_source(main.clone(), "eski".into())
+                .expect("eski");
+            handle.submit_source(link, "yeni".into()).expect("yeni");
+            handle
+                .shared
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .overlays
+                .clone()
+        } else {
+            HashMap::new()
+        };
+        drop(release_tx);
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(started.is_ok(), "derleme thread'i başlamadı");
+        assert_eq!(overlays.len(), 1);
+        assert_eq!(overlays.get(&main).map(String::as_str), Some("yeni"));
     }
 }

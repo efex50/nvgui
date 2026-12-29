@@ -213,6 +213,7 @@ pub(crate) fn run_loop(
                     } => state.handle_pointer(target, local, event),
                     WaylandCmd::Keymap(km) => state.set_keymap(km),
                     WaylandCmd::LayoutGroup(group) => state.set_layout_group(group),
+                    WaylandCmd::RepeatInfo { rate, delay } => state.set_repeat_info(rate, delay),
                     WaylandCmd::FrameTick => {
                         #[cfg(test)]
                         if let Some(trigger) = &panic_on_tick
@@ -226,6 +227,10 @@ pub(crate) fn run_loop(
                     WaylandCmd::Flush => {}
                     WaylandCmd::Close(sref) => {
                         state.close_surface(sref);
+                        arm_timer = true;
+                    }
+                    WaylandCmd::Terminate(sref) => {
+                        state.terminate_surface(sref);
                         arm_timer = true;
                     }
                     WaylandCmd::Shutdown => {

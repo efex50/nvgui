@@ -38,13 +38,14 @@ end
 
 --- GUI'ye süreci başlattırır. Ertelenmiş (`deferred`) surface'te bir kez çağrılır.
 function WaylandSurface:start(argv)
-  sync.notify("spawn_wayland", {
+  local sent = sync.notify("spawn_wayland", {
     buf = self.buf,
     argv = copy_list(argv),
     cwd = self.cwd,
     env = (lifecycle.get(self.buf) or {}).env,
   })
   require("nvgui.transfer").isolate(self.buf)
+  return sent
 end
 
 function WaylandSurface:on(event, fn)
@@ -127,10 +128,18 @@ function M.spawn(opts)
   install_keymaps(obj)
 
   if not opts.deferred then
-    obj:start(entry.argv)
+    local ok, err = obj:start(entry.argv)
+    if not ok then
+      lifecycle.close(entry.buf)
+      error("nvgui: GUI bağlı değil" .. (err and (": " .. tostring(err)) or ""), 2)
+    end
   end
 
-  local win = lifecycle.place(entry.buf, placement)
+  local placed, win = pcall(lifecycle.place, entry.buf, placement)
+  if not placed then
+    lifecycle.close(entry.buf)
+    error(win, 0)
+  end
   obj.win = win
   sync.sync_wins()
 

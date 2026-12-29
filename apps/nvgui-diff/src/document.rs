@@ -1,9 +1,14 @@
 use anyhow::{Context, Result, ensure};
-use nvgui_image::{DecodedAsset, RasterImage, decode::LoadedPayload, load_image_from_path};
+use nvgui_image::{
+    DecodedAsset, RasterImage,
+    decode::{LoadedPayload, probe_dimensions},
+    load_image_from_path,
+};
 use nvgui_pdf::pdf::{Document, Library};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::Path,
+    sync::Arc,
 };
 
 pub enum Source {
@@ -24,6 +29,10 @@ fn check(w: u32, h: u32) -> Result<()> {
     );
     Ok(())
 }
+/// Tek ayırmayla dolu tampon; sonradan `Arc`a kopyalanmaz.
+fn buffer(width: u32, height: u32) -> Arc<[u8]> {
+    std::iter::repeat_n(255, width as usize * height as usize * 4).collect()
+}
 impl Source {
     pub fn open(name: &str) -> Result<Self> {
         if name == "-" {
@@ -35,6 +44,10 @@ impl Source {
             let sizes = doc.page_sizes_pt();
             ensure!(!sizes.is_empty(), "PDF boş");
             return Ok(Self::Pdf(doc, sizes));
+        }
+        // Sınır aşan resim belleğe açılmadan reddedilir.
+        if let Some((w, h)) = probe_dimensions(path).map_err(anyhow::Error::msg)? {
+            check(w, h)?;
         }
         let loaded = load_image_from_path(path).map_err(anyhow::Error::msg)?;
         check(loaded.width, loaded.height)?;
@@ -53,18 +66,16 @@ impl Source {
                         resvg::tiny_skia::Transform::identity(),
                         &mut pix.as_mut(),
                     );
-                    let data: Vec<u8> = pix
-                        .pixels()
-                        .iter()
-                        .flat_map(|p| {
-                            let c = p.demultiply();
-                            [c.red(), c.green(), c.blue(), c.alpha()]
-                        })
-                        .collect();
+                    let mut data = buffer(width, height);
+                    let out = Arc::get_mut(&mut data).context("Tampon paylaşılmış")?;
+                    for (dst, p) in out.chunks_exact_mut(4).zip(pix.pixels()) {
+                        let c = p.demultiply();
+                        dst.copy_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+                    }
                     RasterImage {
                         width,
                         height,
-                        pixels: data.into(),
+                        pixels: data,
                     }
                 }
             },
@@ -87,16 +98,17 @@ impl Source {
                 let &(w, h) = sizes.get(i).context("Sayfa yok")?;
                 let (width, height) = ((w * 2.).round() as u32, (h * 2.).round() as u32);
                 check(width, height)?;
-                let mut data = vec![255; (width * height * 4) as usize];
+                let mut data = buffer(width, height);
+                let out = Arc::get_mut(&mut data).context("Tampon paylaşılmış")?;
                 let page = doc.load_page(i).context("Sayfa açılamadı")?;
                 ensure!(
-                    page.render_region(&mut data, width, height, width * 4, 0, 0, width, height),
+                    page.render_region(out, width, height, width * 4, 0, 0, width, height),
                     "Sayfa çizilemedi"
                 );
                 Ok(Some(RasterImage {
                     width,
                     height,
-                    pixels: data.into(),
+                    pixels: data,
                 }))
             }
         }

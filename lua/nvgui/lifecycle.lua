@@ -218,11 +218,21 @@ function M.create_proxy(opts)
   surfaces[buf] = entry
   refresh()
   update_buffer_view(entry)
+  -- Autocmd içinden ya da noautocmd ile silmede BufWipeout gelmez; bu geri çağrı yine gelir.
+  vim.api.nvim_buf_attach(buf, false, {
+    on_detach = function()
+      vim.schedule(M.sweep)
+    end,
+  })
   return entry
 end
 
 function M.place(buf, placement)
   local p = M.validate_placement(placement)
+  local id = sync.to_int(buf)
+  if not id or id <= 0 or not vim.api.nvim_buf_is_valid(id) then
+    error("nvgui: geçersiz buffer: " .. tostring(buf), 2)
+  end
   if p == "vsplit" then
     vim.cmd("vsplit")
   elseif p == "split" then
@@ -231,7 +241,7 @@ function M.place(buf, placement)
     vim.cmd("tab split")
   end
   local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
+  vim.api.nvim_win_set_buf(win, id)
   return win
 end
 
@@ -328,6 +338,10 @@ end
 
 function M.restart(buf)
   local entry = M.get((buf and buf ~= 0) and buf or vim.api.nvim_get_current_buf())
+  if entry and not vim.api.nvim_buf_is_valid(entry.buf) then
+    M.sweep()
+    entry = nil
+  end
   if not entry or not sync.is_attached() then
     vim.notify(entry and "nvgui: GUI bağlı değil" or "nvgui: uygulama bulunamadı", vim.log.levels.ERROR)
     return false
@@ -371,7 +385,9 @@ function M.close(buf)
     M.sweep()
     return ok
   end
+  -- Buffer autocmd içinden silinmişse BufWipeout tetiklenmemiştir; GUI de öğrenmeli.
   if surfaces[id] then
+    sync.buf_wiped(id)
     M._on_buf_wiped(id)
     return true
   end
@@ -384,6 +400,8 @@ function M.sweep()
   for buf in pairs(surfaces) do
     if not vim.api.nvim_buf_is_valid(buf) then
       sync.buf_wiped(buf)
+      -- Kancalar kurulu değilse de kayıt kalmasın.
+      surfaces[buf] = nil
     end
   end
 end
@@ -412,14 +430,11 @@ end
 
 --- `_attach` cevabı için `{buf, kind, argv, cwd}` listesi (buf'a göre sıralı).
 function M.get_surfaces()
+  M.sweep()
   local out = {}
   local ids = {}
   for buf in pairs(surfaces) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      ids[#ids + 1] = buf
-    else
-      sync.buf_wiped(buf)
-    end
+    ids[#ids + 1] = buf
   end
   table.sort(ids)
   for i = 1, #ids do
@@ -442,14 +457,11 @@ end
 
 --- `:Nvgui list` ve Lua denetimi için özet liste.
 function M.list()
+  M.sweep()
   local out = {}
   local ids = {}
   for buf in pairs(surfaces) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      ids[#ids + 1] = buf
-    else
-      sync.buf_wiped(buf)
-    end
+    ids[#ids + 1] = buf
   end
   table.sort(ids)
   for i = 1, #ids do

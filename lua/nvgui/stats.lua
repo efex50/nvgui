@@ -25,7 +25,11 @@ local function rss(kb)
 end
 
 function M.update(data)
-  if not panel or data.request ~= request or not api.nvim_win_is_valid(panel.win) then return end
+  if not panel or data.request ~= request then return end
+  if not api.nvim_win_is_valid(panel.win) or not api.nvim_buf_is_valid(panel.buf) or api.nvim_win_get_buf(panel.win) ~= panel.buf then
+    stop()
+    return
+  end
   local lines = {
     ("%d FPS   ort %.2f   p95 %.2f   en kötü %.2f ms"):format(data.fps, data.avg, data.p95, data.worst),
     ("RSS %s   Etkin %d   Gizli %d"):format(rss(data.rss), data.active, data.hidden),

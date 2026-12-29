@@ -514,9 +514,15 @@ pub fn open_regular_file(path: &Path) -> Result<(File, FileStamp), String> {
         return Err("/dev altındaki dosyalar açılamaz".into());
     }
 
+    // `canonicalize` yalnızca `lstat`/`readlink` yapar; `/dev` yolu ve sembolik bağlar `open` öncesi reddedilir.
+    let canon = fs::canonicalize(path).map_err(|e| format!("dosya yolu çözülemedi: {e}"))?;
+    if canon.starts_with("/dev") {
+        return Err("/dev altındaki dosyalar açılamaz".into());
+    }
+
     // `O_NONBLOCK` ile FIFO'da bloklanmadan açıp hemen `fstat` ile tür doğrulanır.
     let owned = unix_open(
-        path,
+        &canon,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
@@ -534,12 +540,6 @@ pub fn open_regular_file(path: &Path) -> Result<(File, FileStamp), String> {
     }
     if !ft.is_file() {
         return Err("yalnızca normal dosyalar destekleniyor".into());
-    }
-
-    if let Ok(canon) = fs::canonicalize(path)
-        && canon.starts_with("/dev")
-    {
-        return Err("/dev altındaki dosyalar açılamaz".into());
     }
 
     if meta.len() > MAX_FILE_BYTES {
@@ -871,6 +871,26 @@ fn decode_static_with_orientation(
 }
 
 /// Dosyayı diskten güvenli biçimde çözer. Tüm panikler yakalanıp Türkçe hataya çevrilir.
+/// Çözmeden, yalnız başlıktan okunan boyut. SVG için `None`.
+pub fn probe_dimensions(path: &Path) -> Result<Option<(u32, u32)>, String> {
+    let (mut file, stamp) = open_regular_file(path)?;
+    let format = match sniff_header(&mut file, stamp.len)? {
+        Some(ImageFormatKind::Png) => image::ImageFormat::Png,
+        Some(ImageFormatKind::Jpeg) => image::ImageFormat::Jpeg,
+        Some(ImageFormatKind::Webp) => image::ImageFormat::WebP,
+        Some(ImageFormatKind::Gif) => image::ImageFormat::Gif,
+        Some(ImageFormatKind::Bmp) => image::ImageFormat::Bmp,
+        Some(ImageFormatKind::Svg) => return Ok(None),
+        None => return Err("desteklenmeyen veya tanınmayan resim biçimi".into()),
+    };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("dosya başa sarılamadı: {e}"))?;
+    image::ImageReader::with_format(BufReader::new(file), format)
+        .into_dimensions()
+        .map(Some)
+        .map_err(|e| format!("resim başlığı okunamadı: {e}"))
+}
+
 pub fn load_image_from_path(path: &Path) -> Result<LoadedImage, String> {
     let start = Instant::now();
     let res = catch_unwind(AssertUnwindSafe(|| load_inner(path, start)));
@@ -1340,5 +1360,22 @@ mod tests {
             b"\xEF\xBB\xBF<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
         assert_eq!(detect_format(svg), Some(ImageFormatKind::Svg));
         assert_eq!(detect_format(b"<html><body>hello</body></html>"), None);
+    }
+
+    #[test]
+    fn open_regular_file_rejects_dev_traversal_and_symlink() {
+        let traversal = Path::new("/tmp/../dev/zero");
+        let err = open_regular_file(traversal).unwrap_err();
+        assert!(err.contains("/dev"), "beklenmeyen hata: {err}");
+
+        let dir = std::env::temp_dir().join(format!("nvgui-image-dev-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("zero.png");
+        let created = std::os::unix::fs::symlink("/dev/zero", &link);
+        let res = created.map(|()| open_regular_file(&link));
+        let _ = fs::remove_dir_all(&dir);
+        let err = res.unwrap().unwrap_err();
+        assert!(err.contains("/dev"), "beklenmeyen hata: {err}");
     }
 }

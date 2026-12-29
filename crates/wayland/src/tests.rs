@@ -866,3 +866,116 @@ fn compositor_panic_without_surfaces_wakes_and_marks_not_alive() {
     assert!(wakes.load(Ordering::Relaxed) >= 1);
     drop(handle);
 }
+
+#[test]
+fn terminate_skips_grace_and_escalates_to_sigkill() {
+    let tmp = TempDir::new("terminate");
+    let rt = tmp.path().join("run");
+    let ready = tmp.path().join("ignore.ready");
+    let handle = start(Config {
+        runtime_dir: rt.clone(),
+        waker: Arc::new(|| {}),
+        output_size: Size {
+            width: 640,
+            height: 480,
+        },
+        keymap: None,
+        dmabuf: None,
+    })
+    .expect("compositor başlatılamadı");
+
+    // 1) Normal süreç 3 sn grace beklemeden hemen SIGTERM ile kapanmalı.
+    let s1 = sref(50, 0);
+    handle.send(WaylandCmd::Spawn(
+        s1,
+        SpawnSpec {
+            argv: vec!["sh".to_owned(), "-c".to_owned(), "sleep 30".to_owned()],
+            cwd: String::new(),
+            env: Vec::new(),
+            size: Size {
+                width: 320,
+                height: 240,
+            },
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !rt.join("s50-0.sock").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    handle.send(WaylandCmd::Terminate(s1));
+    let exited1 = recv_until(
+        &handle,
+        Duration::from_secs(5),
+        |ev| matches!(ev, WaylandEvent::Exited { surface, .. } if *surface == s1),
+    );
+    let elapsed1 = started.elapsed();
+    assert!(exited1.is_some(), "Terminate sonrası Exited gelmedi");
+    assert!(
+        elapsed1 < Duration::from_millis(1500),
+        "Terminate 3 sn grace bekledi: {elapsed1:?}"
+    );
+    assert!(!rt.join("s50-0.sock").exists());
+
+    // 2) SIGTERM yok sayan süreç CLOSE_KILL_DELAY (2 sn) sonunda SIGKILL ile ölmeli.
+    let s2 = sref(51, 0);
+    handle.send(WaylandCmd::Spawn(
+        s2,
+        SpawnSpec {
+            argv: vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "trap '' TERM; echo ready > \"$READY_FILE.tmp\" && mv \"$READY_FILE.tmp\" \"$READY_FILE\"; exec sleep 30"
+                    .to_owned(),
+            ],
+            cwd: String::new(),
+            env: vec![("READY_FILE".to_owned(), Some(ready.display().to_string()))],
+            size: Size {
+                width: 320,
+                height: 240,
+            },
+        },
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !ready.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ready.exists(), "trap hazırlık dosyası oluşmadı");
+
+    let started = Instant::now();
+    handle.send(WaylandCmd::Terminate(s2));
+    let exited2 = recv_until(
+        &handle,
+        Duration::from_secs(5),
+        |ev| matches!(ev, WaylandEvent::Exited { surface, .. } if *surface == s2),
+    );
+    let elapsed2 = started.elapsed();
+    assert!(exited2.is_some(), "SIGKILL sonrası Exited gelmedi");
+    assert!(
+        elapsed2 >= Duration::from_millis(1800) && elapsed2 < Duration::from_millis(4500),
+        "Terminate SIGKILL süresi beklenmedik: {elapsed2:?}"
+    );
+    assert!(!rt.join("s51-0.sock").exists());
+}
+
+#[test]
+fn shm_alloc_rejects_over_limit_and_overflow() {
+    let ok = shm::alloc_shm_dst(16, 4, 64).expect("sınır içi tahsis başarısız");
+    assert_eq!(ok.len(), 64);
+    assert!(matches!(
+        shm::alloc_shm_dst(16, 5, 64),
+        Err(shm::CopyError::InvalidGeometry)
+    ));
+    assert!(matches!(
+        shm::alloc_shm_dst(shm::MAX_SHM_BYTES / 4, 5, shm::MAX_SHM_BYTES),
+        Err(shm::CopyError::InvalidGeometry)
+    ));
+    assert!(matches!(
+        shm::alloc_shm_dst(1, usize::MAX, usize::MAX),
+        Err(shm::CopyError::InvalidGeometry)
+    ));
+    assert!(matches!(
+        shm::alloc_shm_dst(usize::MAX, 2, usize::MAX),
+        Err(shm::CopyError::InvalidGeometry)
+    ));
+}

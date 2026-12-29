@@ -11,7 +11,7 @@ local video = require("nvgui.video")
 
 local M = {}
 
-local SUBCOMMANDS = { "color", "diff", "open", "run", "remote", "canvas", "triangle", "typst", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace", "float" }
+local SUBCOMMANDS = { "color", "diff", "open", "run", "remote", "canvas", "triangle", "typst", "markdown", "jupyter", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace", "float" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -109,6 +109,10 @@ function M.execute(fargs, args)
     return require("nvgui.svg").open()
   elseif sub == "synctex" then
     return pdf.forward()
+  elseif sub == "markdown" then
+    return require("nvgui.markdown").command(slice_from(fargs, 2))
+  elseif sub == "jupyter" then
+    return require("nvgui.jupyter").command(slice_from(fargs, 2))
   elseif sub == "image" then
     if not ensure_attached() then
       return
@@ -221,6 +225,15 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
   end
 
   local sub = tokens[2]
+  if sub == "markdown" or sub == "jupyter" then
+    local choices = sub == "markdown" and { "export" } or require("nvgui.jupyter").COMMANDS
+    if sub == "markdown" and arg_index > 3 then
+      return safe_getcompletion(arg_lead, "file")
+    end
+    return vim.tbl_filter(function(s)
+      return vim.startswith(s, arg_lead)
+    end, choices)
+  end
   if sub == "diff" or sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
     return safe_getcompletion(arg_lead, "file")
   elseif sub == "remote" then

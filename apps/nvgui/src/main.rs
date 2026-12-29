@@ -34,11 +34,15 @@ enum UserEvent {
     Wake,
     Keymap(String),
     LayoutGroup(u32),
+    /// Host'un tuş tekrarı: `(rate, delay)`.
+    Repeat(i32, i32),
 }
 
 struct App {
     args: Option<(CliArgs, NvimStartup)>,
     keymap: Option<String>,
+    /// Session kurulmadan gelen tekrar ayarı.
+    repeat: Option<(i32, i32)>,
     proxy: EventLoopProxy<UserEvent>,
     device: Option<nvgui_host::data_device::Device>,
     window: Option<Arc<Window>>,
@@ -61,6 +65,7 @@ impl App {
         Self {
             args: Some((args, startup)),
             keymap,
+            repeat: None,
             proxy,
             device: None,
             window: None,
@@ -200,6 +205,9 @@ impl ApplicationHandler<UserEvent> for App {
         if self.input.group() != 0 {
             session.set_layout_group(self.input.group());
         }
+        if let Some((rate, delay)) = self.repeat {
+            session.set_repeat_info(rate, delay);
+        }
 
         session.pump();
         self.dirty = true;
@@ -252,6 +260,12 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.sync_window();
                 self.request_redraw_if_needed();
+            }
+            UserEvent::Repeat(rate, delay) => {
+                self.repeat = Some((rate, delay));
+                if let Some(session) = &mut self.session {
+                    session.set_repeat_info(rate, delay);
+                }
             }
             UserEvent::Keymap(km) => {
                 self.input.set_keymap(&km);
@@ -371,6 +385,7 @@ fn waker(proxy: &EventLoopProxy<UserEvent>) -> Arc<dyn Fn() + Send + Sync> {
 
 fn main() -> ExitCode {
     nvgui_host::init_tracing();
+    nvgui_session::crash::install_panic_hook();
 
     let args = match cli::parse_args(std::env::args().skip(1)) {
         Ok(ParseOutcome::Help) => {
@@ -420,24 +435,32 @@ fn main() -> ExitCode {
         }
     };
     let km_proxy = proxy.clone();
-    let initial_km = keymap::start_keymap_watcher(move |ev| match ev {
-        keymap::HostKeymapEvent::Keymap(km) => {
-            let _ = km_proxy.send_event(UserEvent::Keymap(km));
-        }
-        keymap::HostKeymapEvent::Group(group) => {
-            let _ = km_proxy.send_event(UserEvent::LayoutGroup(group));
-        }
-    });
+    let repeat_proxy = proxy.clone();
+    let initial_km = keymap::start_keyboard_watcher(
+        move |ev| match ev {
+            keymap::HostKeymapEvent::Keymap(km) => {
+                let _ = km_proxy.send_event(UserEvent::Keymap(km));
+            }
+            keymap::HostKeymapEvent::Group(group) => {
+                let _ = km_proxy.send_event(UserEvent::LayoutGroup(group));
+            }
+        },
+        move |rate, delay| {
+            let _ = repeat_proxy.send_event(UserEvent::Repeat(rate, delay));
+        },
+    );
     let _keymap_watcher = initial_km.watcher;
     let mut app = App::new(args, startup, initial_km.keymap, initial_km.group, proxy);
 
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("nvgui: olay döngüsü hatası: {err}");
+        nvgui_session::crash::report("olay-dongusu", &err.to_string());
         return ExitCode::FAILURE;
     }
 
     if let Some(err) = app.init_error {
         eprintln!("nvgui: {err:#}");
+        nvgui_session::crash::report("baslatma", &format!("{err:#}"));
         return ExitCode::FAILURE;
     }
 

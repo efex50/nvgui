@@ -8,6 +8,7 @@ local passed, failed, tests = 0, 0, {}
 local recorded, notices = {}, {}
 local state_dir, work_dir
 local orig_stdpath = vim.fn.stdpath
+local orig_mpack_encode = vim.mpack.encode
 
 local function test(name, fn) tests[#tests + 1] = { name = name, fn = fn } end
 local function eq(a, b, msg)
@@ -32,6 +33,7 @@ end
 
 local function reset()
   nvgui._detach()
+  vim.mpack.encode = orig_mpack_encode
   recorded, notices = {}, {}
   state_dir, work_dir = vim.fn.tempname(), vim.fn.tempname() .. " çalışma `dizini'"
   vim.fn.mkdir(state_dir, "p")
@@ -356,9 +358,199 @@ test("c: kaynak bilgisi istenir, yanıtla alıntı eklenir; eski yanıt yok say�
   h:close()
 end)
 
+test("dışarıdan değişen not dosyasında ekleme, yer imi güncelleme, silme ve geri alma korunur", function()
+  reset()
+  local path = write(work_dir .. "/iki_pencere.pdf", "%PDF-1.4\n")
+  local h = open(path, "f1")
+  local pdf_win = api.nvim_get_current_win()
+  local function ext_write(items)
+    local raw = vim.json.encode({ version = 1, path = path, fingerprint = "f1", items = items })
+    local tmp = notes_file(path) .. ".ext"
+    write(tmp, raw)
+    assert(uv.fs_rename(tmp, notes_file(path)))
+  end
+  vim.fn.mkdir(vim.fs.dirname(notes_file(path)), "p", 448)
+  ext_write({ { kind = "bookmark", key = "b", page = 4 } })
+  emit(h.buf, { type = "page", page = 2, frac = 0, scale = 1 })
+  key("ma")
+  local items = saved(path)
+  eq(#items, 2, "sonradan oluşan dış dosyadaki not korunmalı")
+  eq(items[1].key, "b")
+  eq(items[1].page, 4)
+  eq(items[2].key, "a")
+  eq(items[2].page, 2)
+
+  local n3 = { kind = "highlight", color = 1, page = 1, rects = { { 1, 2, 30, 10 } }, text = "dis" }
+  ext_write({ n3, { kind = "bookmark", key = "b", page = 4 }, { kind = "bookmark", key = "a", page = 2 } })
+  emit(h.buf, { type = "page", page = 5, frac = 0, scale = 1 })
+  key("ma")
+  items = saved(path)
+  eq(#items, 3, "yer imi güncellemesi dış notu korumalı")
+  eq(items[1].text, "dis")
+  eq(items[2].key, "b")
+  eq(items[3].key, "a")
+  eq(items[3].page, 5)
+
+  local n4 = { kind = "highlight", color = 3, page = 3, rects = { { 5, 5, 20, 12 } }, text = "yeni dis" }
+  key("M")
+  local list_win = api.nvim_get_current_win()
+  local list_buf = api.nvim_win_get_buf(list_win)
+  api.nvim_win_set_cursor(list_win, { 2, 0 })
+  ext_write({ n4, n3, { kind = "bookmark", key = "b", page = 4 }, { kind = "bookmark", key = "a", page = 5 } })
+  api.nvim_feedkeys("dd", "mx", false)
+  items = saved(path)
+  eq(#items, 3, "kaymış indekste yalnız hedef not silinmeli")
+  eq(items[1].text, "yeni dis")
+  eq(items[2].text, "dis")
+  eq(items[3].key, "a")
+  eq(api.nvim_buf_get_lines(list_buf, 0, -1, false), { "s. 3  yeni dis", "s. 1  dis", "s. 5  Yer imi a" })
+
+  key("q")
+  api.nvim_set_current_win(pdf_win)
+  ext_write({ n4, n3, { kind = "bookmark", key = "a", page = 5 }, { kind = "bookmark", key = "c", page = 1 } })
+  key("u")
+  items = saved(path)
+  eq(#items, 5, "geri alma dışarıdan eklenen c notunu korumalı")
+  local by_key = {}
+  for _, it in ipairs(items) do if it.key then by_key[it.key] = it.page end end
+  eq(by_key, { a = 5, b = 4, c = 1 })
+
+  key("u")
+  items = saved(path)
+  eq(#items, 5, "ikinci geri alma da dış notları korumalı")
+  by_key = {}
+  for _, it in ipairs(items) do if it.key then by_key[it.key] = it.page end end
+  eq(by_key, { a = 2, b = 4, c = 1 })
+
+  key("M")
+  api.nvim_win_set_cursor(0, { 5, 0 })
+  ext_write({ n4 })
+  notices = {}
+  api.nvim_feedkeys("dd", "mx", false)
+  ok(noticed("Not zaten silinmiş"))
+  eq(#saved(path), 1, "zaten silinmiş not başka notu silmemeli")
+  eq(saved(path)[1].text, "yeni dis")
+  eq(api.nvim_buf_get_lines(0, 0, -1, false), { "s. 3  yeni dis" })
+  key("q")
+  api.nvim_set_current_win(pdf_win)
+
+  local bad = notes_file(path) .. ".bad"
+  write(bad, "{bozuk")
+  assert(uv.fs_rename(bad, notes_file(path)))
+  notices = {}
+  key("mz")
+  eq(read(notes_file(path)), "{bozuk", "bozuk dış dosya ezilmez")
+  ok(noticed("Not dosyası bozuk"))
+  h:close()
+end)
+
+test("msgpack 16 MiB - 4096 sınırı: aşan not yazılmaz, tam sınır kabul edilir", function()
+  reset()
+  local path = write(work_dir .. "/sinir.pdf", "%PDF-1.4\n")
+  local h = open(path, "s1")
+  local limit = 16 * 1024 * 1024 - 4096
+  local seen
+  local function run_case(mode)
+    seen = 0
+    select_text(h, "kısa")
+    vim.mpack.encode = function(v)
+      if type(v) == "table" and v.type == "notes" then
+        seen = seen + 1
+        if seen == 1 then
+          if mode == "over" then
+            eq(#v.items, 1)
+            eq(v.items[1].color, 1)
+            eq(v.items[1].rects, { { 10, 20, 110, 8 } })
+            return string.rep("x", limit + 1)
+          elseif mode == "exact" then
+            return string.rep("x", limit)
+          elseif mode == "err" then
+            error("kodlama hatası")
+          end
+        end
+      end
+      return orig_mpack_encode(v)
+    end
+    key("H")
+    vim.mpack.encode = orig_mpack_encode
+  end
+  key("v")
+  run_case("over")
+  ok(seen == 1)
+  ok(noticed("Not sınırı aşıldı"), "sınırı aşan reddedilmeli")
+  eq(uv.fs_stat(notes_file(path)), nil, "sınırı aşan not diske yazılmamalı")
+  notices = {}
+  run_case("err")
+  ok(seen == 1)
+  ok(noticed("Not sınırı aşıldı"), "kodlama hatası reddedilmeli")
+  eq(uv.fs_stat(notes_file(path)), nil)
+  notices = {}
+  run_case("exact")
+  ok(seen >= 1)
+  ok(not noticed("Not sınırı aşıldı"), "tam sınır kabul edilmeli")
+  eq(#saved(path), 1)
+  h:close()
+end)
+
+test("açık not listesi PDF penceresindeki değişikliklerle yenilenir; dd ve Enter doğru notu seçer", function()
+  reset()
+  local path = write(work_dir .. "/liste.pdf", "%PDF-1.4\n")
+  local h = open(path, "l1")
+  local pdf_win = api.nvim_get_current_win()
+  key("v")
+  select_text(h, "bir", 1)
+  key("H")
+  emit(h.buf, { type = "page", page = 2, frac = 0, scale = 1 })
+  key("mb")
+  emit(h.buf, { type = "page", page = 4, frac = 0, scale = 1 })
+  key("mc")
+  key("M")
+  local list_win = api.nvim_get_current_win()
+  local list_buf = api.nvim_win_get_buf(list_win)
+  eq(api.nvim_buf_get_lines(list_buf, 0, -1, false), { "s. 1  bir", "s. 2  Yer imi b", "s. 4  Yer imi c" })
+  api.nvim_set_current_win(pdf_win)
+  emit(h.buf, { type = "erase", page = 1, x = 50, y = 15 })
+  eq(api.nvim_buf_get_lines(list_buf, 0, -1, false), { "s. 2  Yer imi b", "s. 4  Yer imi c" })
+  emit(h.buf, { type = "page", page = 5, frac = 0, scale = 1 })
+  key("mb")
+  eq(api.nvim_buf_get_lines(list_buf, 0, -1, false), { "s. 4  Yer imi c", "s. 5  Yer imi b" })
+  key("u")
+  eq(api.nvim_buf_get_lines(list_buf, 0, -1, false), { "s. 2  Yer imi b", "s. 4  Yer imi c" })
+  api.nvim_set_current_win(list_win)
+  api.nvim_win_set_cursor(list_win, { 1, 0 })
+  api.nvim_feedkeys("dd", "mx", false)
+  eq(api.nvim_buf_get_lines(list_buf, 0, -1, false), { "s. 4  Yer imi c" })
+  eq(saved(path)[1].key, "c")
+  recorded = {}
+  key("<CR>")
+  eq(last(canvas_msgs("goto")).page, 4)
+  ok(not api.nvim_win_is_valid(list_win))
+  api.nvim_set_current_win(pdf_win)
+  h:close()
+
+  local path2 = write(work_dir .. "/liste2.pdf", "%PDF-1.4\n")
+  local h2 = open(path2, "l2")
+  pdf_win = api.nvim_get_current_win()
+  key("ma")
+  key("M")
+  list_win = api.nvim_get_current_win()
+  api.nvim_set_current_win(pdf_win)
+  key("u")
+  ok(not api.nvim_win_is_valid(list_win), "son not silinince liste kapanır")
+  key("ma")
+  key("M")
+  list_win = api.nvim_get_current_win()
+  local other = api.nvim_create_buf(true, false)
+  api.nvim_win_set_buf(list_win, other)
+  api.nvim_set_current_win(pdf_win)
+  h2:close()
+  ok(api.nvim_win_is_valid(list_win), "başka buffer gösteren pencere kapatılmamalı")
+end)
+
 for _, t in ipairs(tests) do
   local good, err = pcall(t.fn)
   vim.fn.stdpath = orig_stdpath
+  vim.mpack.encode = orig_mpack_encode
   if good then
     passed = passed + 1
     print("PASS: " .. t.name)

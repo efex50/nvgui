@@ -130,6 +130,8 @@ struct CanvasMeta {
     pointer_local: Option<Point>,
     drag: bool,
     pointer: Option<Point>,
+    /// Basış üreticiye gitti; bırakışta yeniden gönderilmesin.
+    press_sent: bool,
     buf: BufId,
     proc: Option<CanvasProcess>,
     connected: bool,
@@ -202,6 +204,8 @@ pub struct Session {
     image_sizes: HashMap<ImageKey, Size>,
     canvas_meta: HashMap<SurfaceRef, CanvasMeta>,
     wayland_meta: HashMap<SurfaceRef, WaylandMeta>,
+    #[cfg(test)]
+    stop_wayland_cmds_for_test: Vec<WaylandCmd>,
     closing_producers: Vec<CanvasProcess>,
     producer_viewports: HashMap<WinId, ViewportState>,
 
@@ -468,6 +472,8 @@ impl Session {
             image_sizes: HashMap::new(),
             canvas_meta: HashMap::new(),
             wayland_meta: HashMap::new(),
+            #[cfg(test)]
+            stop_wayland_cmds_for_test: Vec::new(),
             closing_producers: Vec::new(),
             producer_viewports: HashMap::new(),
             pending_requests: startup.pending,
@@ -510,6 +516,13 @@ impl Session {
     pub fn set_keymap(&mut self, keymap: String) {
         if let Some(wl) = &self.wayland {
             wl.send(WaylandCmd::Keymap(keymap));
+        }
+    }
+
+    /// Gömülü uygulamalar tuşu host'un hızıyla tekrarlar.
+    pub fn set_repeat_info(&mut self, rate: i32, delay: i32) {
+        if let Some(wl) = &self.wayland {
+            wl.send(WaylandCmd::RepeatInfo { rate, delay });
         }
     }
 
@@ -633,6 +646,46 @@ impl Session {
         !self.closing_producers.is_empty()
     }
 
+    #[cfg(test)]
+    pub(crate) fn canvas_event_for_test(&mut self, event: CanvasEvent) {
+        self.handle_canvas_event(event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_size_for_test(&self, key: &ImageKey) -> Option<Size> {
+        self.image_sizes.get(key).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parts_for_test(&self, id: SurfaceId) -> Option<&[(PartId, Rect)]> {
+        self.parts.get(&id).map(Vec::as_slice)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_stop_wayland_cmds_for_test(&mut self) -> Vec<WaylandCmd> {
+        std::mem::take(&mut self.stop_wayland_cmds_for_test)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats_surface_fps_for_test(&mut self, buf: BufId) -> Option<u64> {
+        let resp = self.reports.response(0, &self.table, &self.published_grids);
+        let Value::Map(top) = resp else {
+            return None;
+        };
+        let Some(Value::Array(rows)) = map_get(&top, "surfaces") else {
+            return None;
+        };
+        for row in rows {
+            let Value::Map(fields) = row else {
+                continue;
+            };
+            if map_get(fields, "buf").and_then(as_i64) == Some(buf.0) {
+                return map_get(fields, "fps").and_then(as_i64).map(|v| v as u64);
+            }
+        }
+        None
+    }
+
     pub fn create_offscreen(&self, size: Size) -> Result<Offscreen, GpuError> {
         Offscreen::new(&self.renderer, size)
     }
@@ -748,6 +801,11 @@ impl Session {
             NvimEvent::Redraw(ops) => self.handle_redraw(ops),
             NvimEvent::Closed => {
                 tracing::info!("neovim bağlantısı kapandı");
+                if !self.should_exit
+                    && let Some(detail) = self.nvim.as_mut().and_then(NvimClient::failure_report)
+                {
+                    crate::crash::report("nvim", &detail);
+                }
                 self.should_exit = true;
             }
         }
@@ -815,6 +873,7 @@ impl Session {
                 }
                 Err(err) => {
                     tracing::error!(error = ?err, "nvim_ui_attach başarısız");
+                    crate::crash::report("attach", "nvim_ui_attach başarısız");
                     self.should_exit = true;
                 }
             },
@@ -936,7 +995,7 @@ impl Session {
                 let Some(kind) = self.table.entry(old.id).map(|e| e.kind) else {
                     return;
                 };
-                self.stop_surface(old);
+                self.stop_surface(old, true);
                 if self.table.entry(old.id).is_some_and(|e| {
                     matches!(
                         e.state,
@@ -1050,8 +1109,11 @@ impl Session {
     /// grafik UI ayrılır; RPC bağlantısı ve uygulamalar yaşar.
     fn yield_to_foreign_ui(&mut self) {
         tracing::info!(uis = ?self.foreign_uis, "oturumu terminal devraldı");
-        let routes = self.router.set_mode(InputMode::Neovim);
+        // Basılı tuş ve sürükleme takılı kalmasın: bırakma olayı artık bize gelmeyecek.
+        let mut routes = self.router.handle(&PlatformEvent::Focus(false), None);
+        routes.extend(self.router.set_mode(InputMode::Neovim));
         self.apply_routes(routes);
+        self.canvas_drag_win = None;
         if self.ui_attached {
             self.ui_attached = false;
             if let Some(nvim) = &self.nvim {
@@ -1158,7 +1220,7 @@ impl Session {
         }
 
         if self.grids_dirty_since_flush {
-            self.published_grids = self.pending_grids.clone();
+            self.published_grids.clone_from(&self.pending_grids);
             self.grids_dirty_since_flush = false;
             self.scene_dirty = true;
         }
@@ -1236,6 +1298,7 @@ impl Session {
                 pointer_local: None,
                 drag: false,
                 pointer: None,
+                press_sent: false,
                 buf,
                 proc: Some(proc),
                 connected: false,
@@ -1372,12 +1435,12 @@ impl Session {
         };
 
         self.reports.close(buf);
-        self.stop_surface(sref);
+        self.stop_surface(sref, false);
         self.notify_lua_state(buf, "Closing", Value::Map(Vec::new()));
         self.mark_scene_dirty_or_rebuild();
     }
 
-    fn stop_surface(&mut self, sref: SurfaceRef) {
+    fn stop_surface(&mut self, sref: SurfaceRef, terminate: bool) {
         self.release_surface_resources(sref);
 
         if let Some(mut meta) = self.canvas_meta.remove(&sref) {
@@ -1392,7 +1455,14 @@ impl Session {
         if self.wayland_meta.remove(&sref).is_some()
             && let Some(wl) = &self.wayland
         {
-            wl.send(WaylandCmd::Close(sref));
+            let cmd = if terminate {
+                WaylandCmd::Terminate(sref)
+            } else {
+                WaylandCmd::Close(sref)
+            };
+            #[cfg(test)]
+            self.stop_wayland_cmds_for_test.push(cmd.clone());
+            wl.send(cmd);
         }
     }
 
@@ -1448,7 +1518,7 @@ impl Session {
             }
             CanvasEvent::Frame(frame) => {
                 let sref = frame.key.owner;
-                if !self.table.is_current(sref) {
+                if !self.table.is_current(sref) || !self.canvas_meta.contains_key(&sref) {
                     return;
                 }
                 let Some(buf) = self.table.buf_for_surface(sref.id) else {
@@ -1457,6 +1527,7 @@ impl Session {
                 if let Err(err) = self.renderer.upload(&frame) {
                     if matches!(err, GpuError::DeviceLost) {
                         tracing::error!("GPU aygıtı kayboldu");
+                        crate::crash::report("gpu", "GPU aygıtı kayboldu");
                         self.device_lost = true;
                         return;
                     }
@@ -1651,7 +1722,7 @@ impl Session {
                 }
             }
             WaylandEvent::Layout(sref, part_rects) => {
-                if !self.table.is_current(sref) {
+                if !self.table.is_current(sref) || !self.wayland_meta.contains_key(&sref) {
                     return;
                 }
                 self.parts.insert(sref.id, part_rects);
@@ -1664,7 +1735,7 @@ impl Session {
                     _ => return,
                 };
                 let sref = key.owner;
-                if !self.table.is_current(sref) {
+                if !self.table.is_current(sref) || !self.wayland_meta.contains_key(&sref) {
                     return;
                 }
                 let Some(buf) = self.table.buf_for_surface(sref.id) else {
@@ -1678,6 +1749,7 @@ impl Session {
                 if let Err(err) = uploaded {
                     if matches!(err, GpuError::DeviceLost) {
                         tracing::error!("GPU aygıtı kayboldu");
+                        crate::crash::report("gpu", "GPU aygıtı kayboldu");
                         self.device_lost = true;
                         return;
                     }
@@ -2401,6 +2473,10 @@ impl Session {
                     {
                         self.send_canvas_pointer(target.owner, "end", Some((target, local)));
                     }
+                    if let Some(meta) = self.canvas_meta.get_mut(&target.owner) {
+                        meta.pointer = None;
+                        meta.press_sent = false;
+                    }
                     if let Some(win) = self.canvas_drag_win.take() {
                         let vp = self.logical_viewport(target.owner, win);
                         self.notify_lua_viewport(win, vp.scroll.x, vp.scroll.y, vp.zoom);
@@ -2413,10 +2489,10 @@ impl Session {
                 } => {
                     // Sürüklemeli canvas'ta sol basış zaten iletildi.
                     let sent = button == BTN_LEFT
-                        && self
-                            .canvas_meta
-                            .get(&target.owner)
-                            .is_some_and(|m| m.pointer.is_some());
+                        && self.canvas_meta.get_mut(&target.owner).is_some_and(|m| {
+                            m.pointer = None;
+                            std::mem::take(&mut m.press_sent)
+                        });
                     if !sent {
                         self.handle_canvas_click(target, local, button);
                     }
@@ -2593,6 +2669,7 @@ impl Session {
             )
             .filter(|h| h.target == InputTarget::Image(target))
             .map(|h| h.local);
+            meta.press_sent = meta.pointer.is_some();
             if let Some(local) = meta.pointer {
                 self.handle_canvas_click(target, local, BTN_LEFT);
             }
@@ -2620,13 +2697,20 @@ impl Session {
     }
 
     fn handle_canvas_drag(&mut self, target: ImageKey, delta: Point) {
+        // Üretici kendi ölçeklediği içerikte kaydırma zaten ekran pikselidir.
+        let scale = match (self.canvas_meta.get(&target.owner), self.canvas_drag_win) {
+            (Some(meta), Some(win)) if meta.content_size.is_none() => {
+                self.logical_viewport(target.owner, win).zoom
+            }
+            _ => 1.0,
+        };
         if let Some(local) = self
             .canvas_meta
             .get_mut(&target.owner)
             .and_then(|m| m.pointer_local.as_mut())
         {
-            local.x += delta.x;
-            local.y += delta.y;
+            local.x += delta.x / scale;
+            local.y += delta.y / scale;
             let p = *local;
             self.send_canvas_pointer(target.owner, "move", Some((target, p)));
             return;
@@ -2637,8 +2721,8 @@ impl Session {
             .get_mut(&target.owner)
             .and_then(|m| m.pointer.as_mut())
         {
-            point.x += delta.x;
-            point.y += delta.y;
+            point.x += delta.x / scale;
+            point.y += delta.y / scale;
             let local = *point;
             self.handle_canvas_click(target, local, 0);
             return;
@@ -2652,12 +2736,6 @@ impl Session {
         };
         let buf = meta.buf;
         let vp = self.logical_viewport(sref, win);
-        // Üretici kendi ölçeklediği içerikte kaydırma zaten ekran pikselidir.
-        let scale = if meta.content_size.is_some() {
-            1.0
-        } else {
-            vp.zoom
-        };
         let moved = ViewportState::new(
             Point {
                 x: vp.scroll.x - delta.x / scale,

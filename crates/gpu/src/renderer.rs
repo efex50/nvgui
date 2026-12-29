@@ -494,8 +494,8 @@ impl Renderer for WgpuRenderer {
                 Draw::Cursor { grid } => {
                     let origin = grid_origins.get(&grid).copied().or_else(|| {
                         grids.placements.get(&grid).map(|p| Point {
-                            x: (p.col * cell_size.width) as f32,
-                            y: (p.row * cell_size.height) as f32,
+                            x: p.col as f32 * cell_size.width as f32,
+                            y: p.row as f32 * cell_size.height as f32,
                         })
                     });
                     let Some(origin) = origin else {

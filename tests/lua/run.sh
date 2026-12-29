@@ -70,5 +70,12 @@ if command -v dbus-run-session >/dev/null && [ -x "$MPRIS_BIN/nvgui-mpris" ]; th
 else
   echo "ATLANDI: dbus-run-session ya da $MPRIS_BIN/nvgui-mpris yok (scripts/host cargo build -p nvgui-mpris)"
 fi
+echo "==> tests/lua/test_markdown.lua"
+timeout 60 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_markdown.lua"
+
+echo "==> tests/lua/test_jupyter.lua"
+timeout 60 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -c "runtime plugin/nvgui.lua" -l "$ROOT/tests/lua/test_jupyter.lua"
+echo "==> tests/python/test_jupyter.py"
+timeout 60 python3 -m unittest "$ROOT/tests/python/test_jupyter.py"
 
 echo "==> Tüm Lua testleri geçti"

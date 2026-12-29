@@ -247,5 +247,302 @@ wait("devre dışı kalmadı", function() return require("nvgui.mpris").disabled
 assert(#notes == 1 and notes[1][2] == vim.log.levels.DEBUG, vim.inspect(notes))
 wait("müzik çalmıyor", function() return music.status():find("Parça 1", 1, true) end)
 music.close()
+
+-- Gerileme testleri (Mpris 5, 6, 7, 8): sahte oynatıcı ve sahte kanal ile.
+do
+  local mpris = require("nvgui.mpris")
+  local saved = {
+    disabled = mpris.disabled,
+    attach = mpris.attach,
+    mpv_new = mpv.new,
+    notify_once = vim.notify_once,
+    defer_fn = vim.defer_fn,
+    jobstart = vim.fn.jobstart,
+    chansend = vim.fn.chansend,
+    chanclose = vim.fn.chanclose,
+    jobwait = vim.fn.jobwait,
+    jobstop = vim.fn.jobstop,
+  }
+  local function restore()
+    mpris.disabled = saved.disabled
+    mpris.attach = saved.attach
+    mpv.new = saved.mpv_new
+    vim.notify_once = saved.notify_once
+    vim.defer_fn = saved.defer_fn
+    vim.fn.jobstart = saved.jobstart
+    vim.fn.chansend = saved.chansend
+    vim.fn.chanclose = saved.chanclose
+    vim.fn.jobwait = saved.jobwait
+    vim.fn.jobstop = saved.jobstop
+  end
+  local function make_fake_player()
+    local handlers, observers, cmds = {}, {}, {}
+    local p = { state = "calisiyor", cmds = cmds }
+    function p:on(ev, fn)
+      handlers[ev] = handlers[ev] or {}
+      handlers[ev][#handlers[ev] + 1] = fn
+    end
+    function p:emit(ev, ...)
+      for _, fn in ipairs(handlers[ev] or {}) do fn(...) end
+    end
+    function p:observe(prop, fn)
+      observers[prop] = observers[prop] or {}
+      observers[prop][#observers[prop] + 1] = fn
+    end
+    function p:prop(prop, val)
+      for _, fn in ipairs(observers[prop] or {}) do fn(val) end
+      self:emit("property-change", { name = prop, data = val })
+    end
+    function p:command(cmd, cb)
+      cmds[#cmds + 1] = { cmd = cmd, cb = cb }
+      return true
+    end
+    function p:set(prop, val)
+      return self:command({ "set_property", prop, val })
+    end
+    function p:close()
+      self.state = "kapali"
+    end
+    return p
+  end
+  local function flush()
+    local done = false
+    vim.schedule(function() done = true end)
+    wait("schedule tamamlanmadı", function() return done end, 1000)
+  end
+  local function base_state(p)
+    return {
+      player = p,
+      mpv_items = { { id = 1, path = songs[1] }, { id = 2, path = songs[2] } },
+      playing_pos = 0,
+      playing_id = 1,
+      current_path = songs[1],
+      paused = false,
+      time_pos = 0,
+      duration = 120,
+      volume = 100,
+      mute = false,
+      loop_file = "no",
+      loop_playlist = "no",
+      shuffle = false,
+    }
+  end
+
+  local ok, err = pcall(function()
+    vim.notify_once = function() end
+
+    -- Mpris 5: uçuşta loadfile geri çağrısı stop/play_index/path sonrası iyimser durumu ezmez; stop() publish çağırır.
+    local fp = make_fake_player()
+    local captured_state, publish_calls = nil, 0
+    mpris.disabled = nil
+    mpris.attach = function(st)
+      captured_state = st
+      return function() publish_calls = publish_calls + 1 end
+    end
+    mpv.new = function() return fp end
+    assert(music.open({ songs[1] }, { open_window = false }))
+    assert(captured_state, "music state yakalanmadı")
+    local load_cb
+    for _, c in ipairs(fp.cmds) do
+      if c.cmd[1] == "loadfile" then load_cb = c.cb end
+    end
+    assert(type(load_cb) == "function", "loadfile callback yok")
+    publish_calls = 0
+    assert(music.stop())
+    assert(publish_calls >= 1, "stop() state.publish çağırmadı")
+    load_cb(nil, { playlist_entry_id = 42 })
+    assert(captured_state.current_path == nil, "stop sonrası eski loadfile current_path ezdi")
+    assert(captured_state.playing_pos == -1, "stop sonrası eski loadfile playing_pos ezdi")
+    assert(captured_state.playing_id == nil, "stop sonrası eski loadfile playing_id ezdi")
+    music.close()
+
+    fp = make_fake_player()
+    captured_state = nil
+    assert(music.open({ songs[1] }, { open_window = false }))
+    load_cb = nil
+    for _, c in ipairs(fp.cmds) do
+      if c.cmd[1] == "loadfile" then load_cb = c.cb end
+    end
+    assert(type(load_cb) == "function", "ikinci loadfile callback yok")
+    assert(music.play_index(0))
+    load_cb(nil, { playlist_entry_id = 77 })
+    assert(captured_state.current_path == nil, "play_index sonrası eski loadfile current_path ezdi")
+    assert(captured_state.playing_pos == -1, "play_index sonrası eski loadfile playing_pos ezdi")
+    music.close()
+
+    fp = make_fake_player()
+    captured_state = nil
+    assert(music.open({ songs[1] }, { open_window = false }))
+    load_cb = nil
+    for _, c in ipairs(fp.cmds) do
+      if c.cmd[1] == "loadfile" then load_cb = c.cb end
+    end
+    assert(type(load_cb) == "function", "üçüncü loadfile callback yok")
+    fp:prop("path", songs[2])
+    load_cb(nil, { playlist_entry_id = 99 })
+    assert(captured_state.current_path == songs[2], "path sonrası eski loadfile current_path ezdi")
+    assert(captured_state.playing_pos == -1, "path sonrası eski loadfile playing_pos ezdi")
+    music.close()
+
+    mpris.attach = saved.attach
+
+    -- Sahte job/kanal yardımcıları (Mpris 6, 7, 8).
+    local next_job = 100
+    local job_opts = {}
+    local sent_msgs, closed, stopped, deferred = {}, {}, {}, {}
+    local chansend_ret, jobwait_ret = 1, { -1 }
+    local chansend_calls = 0
+    vim.fn.jobstart = function(_, opts)
+      next_job = next_job + 1
+      job_opts[next_job] = opts
+      return next_job
+    end
+    vim.fn.chansend = function(_, data)
+      chansend_calls = chansend_calls + 1
+      if chansend_ret == 0 then return 0 end
+      for line in data:gmatch("[^\n]+") do
+        sent_msgs[#sent_msgs + 1] = vim.json.decode(line)
+      end
+      return chansend_ret
+    end
+    vim.fn.chanclose = function(id, stream)
+      closed[#closed + 1] = { id, stream }
+    end
+    vim.fn.jobwait = function()
+      return jobwait_ret
+    end
+    vim.fn.jobstop = function(id)
+      stopped[#stopped + 1] = id
+    end
+    vim.defer_fn = function(fn, ms)
+      deferred[#deferred + 1] = { fn = fn, ms = ms }
+    end
+
+    -- Mpris 6: seek sonrası end-file ve path değişimi sahte seeked = true üretmez.
+    mpris.disabled = nil
+    chansend_ret, sent_msgs = 1, {}
+    fp = make_fake_player()
+    local s6 = base_state(fp)
+    local u6 = mpris.attach(s6, "nvgui-mpris")
+    flush()
+    sent_msgs = {}
+    fp:emit("seek")
+    fp:emit("end-file")
+    fp:emit("playback-restart")
+    flush()
+    assert(#sent_msgs == 0, "end-file sonrası sahte seeked gönderildi: " .. vim.inspect(sent_msgs))
+    s6.paused = true
+    u6()
+    flush()
+    assert(#sent_msgs == 1 and sent_msgs[1].seeked == false, "end-file sonrası seeked true kaldı")
+    sent_msgs = {}
+    fp:emit("seek")
+    s6.current_path = songs[2]
+    fp:emit("property-change", { name = "path", data = songs[2] })
+    fp:emit("playback-restart")
+    flush()
+    assert(#sent_msgs >= 1, "path değişimi yayınlanmadı")
+    for _, msg in ipairs(sent_msgs) do
+      assert(msg.seeked == false, "path sonrası sahte seeked gönderildi")
+    end
+    sent_msgs = {}
+    fp:emit("seek")
+    fp:emit("playback-restart")
+    flush()
+    assert(#sent_msgs == 1 and sent_msgs[1].seeked == true, "gerçek seek sonrası seeked gitmedi")
+    fp:emit("state", "kapali")
+
+    -- Mpris 7(a): chansend == 0 olunca stop() + chanclose çağrılır; sonraki update() yazmaz.
+    mpris.disabled = nil
+    chansend_ret, chansend_calls = 0, 0
+    sent_msgs, closed, stopped, deferred = {}, {}, {}, {}
+    fp = make_fake_player()
+    local s7a = base_state(fp)
+    local u7a = mpris.attach(s7a, "nvgui-mpris")
+    local id7a = next_job
+    flush()
+    assert(mpris.disabled == true, "chansend == 0 sonrası devre dışı kalmadı")
+    assert(vim.deep_equal(closed, { { id7a, "stdin" } }), vim.inspect(closed))
+    assert(chansend_calls == 1, "ilk başarısız yazma sayısı beklenenden farklı: " .. chansend_calls)
+    s7a.media_title = "Yeni"
+    u7a()
+    flush()
+    assert(chansend_calls == 1, "bozuk kanala yeniden yazıldı")
+    job_opts[id7a].on_exit(id7a)
+    assert(#deferred == 1 and deferred[1].ms == 200, vim.inspect(deferred))
+    deferred[1].fn()
+    assert(#stopped == 0, "çıkmış işe jobstop çağrıldı")
+
+    -- Mpris 7(b): 200 ms içinde on_exit gelirse jobstop çağrılmaz.
+    mpris.disabled = nil
+    chansend_ret, jobwait_ret = 1, { -1 }
+    sent_msgs, closed, stopped, deferred = {}, {}, {}, {}
+    fp = make_fake_player()
+    mpris.attach(base_state(fp), "nvgui-mpris")
+    local id7b = next_job
+    flush()
+    fp:emit("state", "kapali")
+    assert(vim.deep_equal(closed, { { id7b, "stdin" } }), vim.inspect(closed))
+    assert(#deferred == 1 and deferred[1].ms == 200, vim.inspect(deferred))
+    job_opts[id7b].on_exit(id7b)
+    deferred[1].fn()
+    assert(#stopped == 0, "on_exit sonrası jobstop çağrıldı")
+    assert(not mpris.disabled, "stop sonrası on_exit devre dışı bıraktı")
+
+    -- Mpris 7(c): 200 ms sonra hâlâ yaşıyorsa jobstop çağrılır.
+    mpris.disabled = nil
+    chansend_ret, jobwait_ret = 1, { -1 }
+    sent_msgs, closed, stopped, deferred = {}, {}, {}, {}
+    fp = make_fake_player()
+    mpris.attach(base_state(fp), "nvgui-mpris")
+    local id7c = next_job
+    flush()
+    fp:emit("state", "kapali")
+    assert(#deferred == 1 and deferred[1].ms == 200, vim.inspect(deferred))
+    deferred[1].fn()
+    assert(vim.deep_equal(stopped, { id7c }), "yaşayan işe jobstop çağrılmadı: " .. vim.inspect(stopped))
+
+    -- Mpris 8(a): LoopStatus Track -> Playlist geçişinde ara "None" yayınlanmaz.
+    mpris.disabled = nil
+    chansend_ret, sent_msgs = 1, {}
+    fp = make_fake_player()
+    local s8 = base_state(fp)
+    s8.loop_file = "inf"
+    s8.loop_playlist = "no"
+    mpris.attach(s8, "nvgui-mpris")
+    local id8 = next_job
+    flush()
+    assert(sent_msgs[1]["repeat"] == "Track", vim.inspect(sent_msgs))
+    sent_msgs = {}
+    job_opts[id8].on_stdout(id8, { vim.json.encode({ "LoopStatus", "Playlist" }), "" })
+    assert(s8.loop_file == "no" and s8.loop_playlist == "inf", "LoopStatus alanları önden güncellenmedi")
+    -- mpv önce loop-file=no bildirse bile ara "None" oluşmamalı.
+    fp:emit("property-change", { name = "loop-file", data = "no" })
+    flush()
+    fp:emit("property-change", { name = "loop-playlist", data = "inf" })
+    flush()
+    assert(#sent_msgs >= 1, "LoopStatus geçişi yayınlanmadı")
+    for _, msg in ipairs(sent_msgs) do
+      assert(msg["repeat"] == "Playlist", "LoopStatus geçişinde ara değer yayınlandı: " .. tostring(msg["repeat"]))
+    end
+
+    -- Mpris 8(b): Stopped iken listede parça olsa da CanGoNext (next) false olur.
+    sent_msgs = {}
+    s8.loop_file = "no"
+    s8.loop_playlist = "no"
+    s8.current_path = nil
+    s8.playing_pos = -1
+    s8.playing_id = nil
+    fp:emit("property-change", { name = "path", data = nil })
+    flush()
+    assert(#sent_msgs == 1, vim.inspect(sent_msgs))
+    assert(sent_msgs[1].status == "Stopped", vim.inspect(sent_msgs[1]))
+    assert(sent_msgs[1].next == false, "Stopped iken next true oldu")
+    fp:emit("state", "kapali")
+  end)
+  restore()
+  assert(ok, err)
+end
+
 vim.fn.delete(dir, "rf")
-print("OK MPRIS: özellikler, yöntemler, sinyaller, kapanış, kill -9, veri yolu yok")
+print("OK MPRIS: özellikler, yöntemler, sinyaller, kapanış, kill -9, veri yolu yok, gerileme 5-8")
