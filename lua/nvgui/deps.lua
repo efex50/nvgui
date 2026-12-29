@@ -27,4 +27,12 @@ function M.preview(config, cmd)
   end
 end
 
+function M.ffvideo()
+  for _, name in ipairs({ "ffmpeg", "ffprobe" }) do
+    if vim.fn.executable(name) ~= 1 then
+      return name .. " bulunamadı (Fedora: sudo dnf install ffmpeg-free)"
+    end
+  end
+end
+
 return M

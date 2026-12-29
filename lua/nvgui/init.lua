@@ -52,6 +52,7 @@ local config = {
     reload = true,
   },
   preview = media.setup({}),
+  video = { backend = "mpv", hwaccel = "none" },
   mpv = {
     cmd = "mpv",
     args = {},
@@ -201,6 +202,9 @@ function M.setup(opts)
       error("nvgui: preview ayarları tablo olmalı", 2)
     end
     config.preview = media.setup(opts.preview)
+  end
+  if opts.video ~= nil then
+    config.video = require("nvgui.video").configure(config.video, opts.video)
   end
   if opts.mpv ~= nil then
     if type(opts.mpv) ~= "table" then

@@ -1,5 +1,5 @@
 -- Video oynatıcı Lua eklentisi (`:Nvgui video <dosya|url>...`).
--- mpv Wayland surface'ini `wayland.spawn` ile split'te açar.
+-- Wayland ve Canvas oynatıcılarının ortak oturumu.
 local mpv = require("nvgui.mpv")
 local sync = require("nvgui.sync")
 local wayland = require("nvgui.wayland")
@@ -487,6 +487,12 @@ local function install_autocmds(session)
     end,
   })
 
+  if session.backend == "ffmpeg" then
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+      group = augroup,
+      callback = function() cleanup_session(session) end,
+    })
+  end
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = augroup,
     buffer = buf,
@@ -598,6 +604,18 @@ local function spawn_surface_for_session(session, argv, on_exit)
   }
 end
 
+function M.configure(current, opts)
+  if type(opts) ~= "table" then error("nvgui: video ayarları tablo olmalı", 2) end
+  local cfg = vim.tbl_extend("force", current, opts)
+  if cfg.backend ~= "mpv" and cfg.backend ~= "ffmpeg" then
+    error("nvgui: video.backend mpv veya ffmpeg olmalı", 2)
+  end
+  if cfg.hwaccel ~= "auto" and cfg.hwaccel ~= "none" then
+    error("nvgui: video.hwaccel auto veya none olmalı", 2)
+  end
+  return cfg
+end
+
 function M.open(items, opts)
   opts = opts or {}
   if not sync.is_attached() then
@@ -609,12 +627,23 @@ function M.open(items, opts)
     return nil
   end
 
+  local config = require("nvgui").get_config().video
+  local backend = opts.backend or config.backend
+  if backend ~= "mpv" and backend ~= "ffmpeg" then
+    notify_err("geçersiz arka uç, mpv veya ffmpeg seçin")
+    return nil
+  end
+  if backend == "ffmpeg" then
+    local missing = require("nvgui.deps").ffvideo()
+    if missing then notify_err(missing) return nil end
+  end
   local targets = normalize_targets(items)
   if #targets == 0 then
     notify_err("kullanım: :Nvgui video <dosya|url>...")
     return nil
   end
 
+  if active_session and active_session.backend ~= backend then active_session:close() end
   if active_session and not active_session.closed then
     for i = 1, #targets do
       local flag = (i == 1) and "replace" or "append"
@@ -627,6 +656,7 @@ function M.open(items, opts)
     or vim.fn.fnamemodify(targets[1], ":t")
 
   local session = {
+    backend = backend,
     name = name,
     placement = opts.placement or "split",
     pause_hidden_override = opts.pause_hidden,
@@ -664,14 +694,18 @@ function M.open(items, opts)
     cleanup_session(self)
   end
 
-  local wl_dir = opts.watch_later_dir or watch_later_dir()
+  local wl_dir = backend == "mpv" and (opts.watch_later_dir or watch_later_dir())
   local base_launcher = opts.launcher or function(argv, on_exit)
     return spawn_surface_for_session(session, argv, on_exit)
   end
 
   local initial_files = opts.launcher == nil and targets or nil
 
-  local ok, p_or_err = pcall(mpv.new, {
+  local factory = backend == "ffmpeg" and require("nvgui.ffvideo") or mpv
+  local ok, p_or_err = pcall(factory.new, {
+    name = name,
+    placement = session.placement,
+    hwaccel = config.hwaccel,
     kind = "video",
     cmd = opts.cmd,
     args = opts.args,
@@ -695,6 +729,14 @@ function M.open(items, opts)
   session.mpv_state = p.state
   active_session = session
 
+  if backend == "ffmpeg" then
+    p:on("exit", function()
+      if not session.closed then
+        cleanup_session(session)
+        notify_err("oynatıcı durdu")
+      end
+    end)
+  end
   p:on("state", function(new_state)
     session.mpv_state = new_state
     apply_winbar(session)
@@ -812,9 +854,9 @@ function M.open(items, opts)
     end
   end
 
-  if opts.surface then
-    session.surface = opts.surface
-    install_keymaps(session, opts.surface.buf)
+  if p.surface or opts.surface then
+    session.surface = p.surface or opts.surface
+    install_keymaps(session, session.surface.buf)
     install_autocmds(session)
   end
   apply_winbar(session)

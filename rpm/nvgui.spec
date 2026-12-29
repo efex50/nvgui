@@ -35,6 +35,7 @@ Neovim için GPU ile çizen grafik arayüz. Wayland uygulamalarını, resim, PDF
 video ve müziği Neovim bölmelerinde gösterir; ssh üzerinden uzak oturum açar.
 
 %install
+test -x %{nvgui_dist}/bin/nvgui-video
 install -d %{buildroot}%{_libdir}/nvgui %{buildroot}%{_bindir}
 cp -r %{nvgui_dist}/bin %{nvgui_dist}/lib %{nvgui_dist}/share %{buildroot}%{_libdir}/nvgui/
 ln -s ../%{_lib}/nvgui/bin/nvgui %{buildroot}%{_bindir}/nvgui
