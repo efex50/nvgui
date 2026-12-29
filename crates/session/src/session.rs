@@ -1,6 +1,7 @@
 //! Oturum durum makinesi: Neovim RPC, gömülü Wayland compositor, canvas sunucusu,
 //! sahne kurucu, girdi yönlendirici ve wgpu renderer'ı tek çatı altında birleştirir.
 
+mod transfer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -145,6 +146,7 @@ struct WaylandMeta {
 }
 
 pub struct Session {
+    transfer:transfer::Transfer,
     nvim: Option<NvimClient>,
     early_events: VecDeque<NvimEvent>,
     created_at: Instant,
@@ -389,6 +391,7 @@ impl Session {
         let is_remote_server = matches!(config.endpoint, Endpoint::Socket(_));
 
         let mut session = Self {
+            transfer:transfer::Transfer::new(config.waker),
             nvim: Some(startup.nvim),
             early_events: startup.events,
             created_at: startup.started_at,
@@ -645,6 +648,7 @@ impl Session {
         while let Some(ev) = self.canvas_server.as_ref().and_then(CanvasServer::try_recv) {
             self.handle_canvas_event(ev);
         }
+        self.poll_data();
         self.poll_processes(Instant::now());
         std::mem::take(&mut self.redraw_needed)
     }
@@ -687,6 +691,8 @@ impl Session {
 
     fn handle_nvim_event(&mut self, event: NvimEvent) {
         match event {
+            NvimEvent::Clipboard(reply)=>self.nvim_read(reply),
+            NvimEvent::Transfer(data)=>self.transfer_command(data),
             NvimEvent::Reply(id, res) => self.handle_rpc_reply(id, res),
             NvimEvent::Lua(_) if self.ui_only => {
                 tracing::warn!("uzak Neovim'den gelen eklenti isteği yok sayıldı");
@@ -1420,6 +1426,10 @@ impl Session {
 
     fn handle_wayland_event(&mut self, event: WaylandEvent) {
         match event {
+            WaylandEvent::Data(d)=>self.embedded_data(d),
+            WaylandEvent::DropRead(fd)=>self.drop_read(fd),
+            WaylandEvent::AppId(sr,id)=>if let Some(meta)=self.wayland_meta.get(&sr){self.lua_data("app_id",vec![meta.buf.0.into(),id.into()])},
+            WaylandEvent::Fullscreen(sr,on)=>if let Some(meta)=self.wayland_meta.get(&sr){self.lua_data("zoom",vec![meta.buf.0.into(),on.into()])},
             WaylandEvent::Mapped(sref) => {
                 if !self.table.is_current(sref) {
                     return;
@@ -2410,6 +2420,13 @@ impl Session {
             image_sizes: &self.image_sizes,
             passthrough,
         });
+        if let Some(win)=self.transfer.drag
+            && let Some(i)=self.scene.nodes.iter().position(|n|matches!(n.draw,Draw::Grid{grid,..} if self.published_grids.placements.get(&grid).and_then(|p|p.win)==Some(win))){
+            let mut border=self.scene.nodes[i].clone();
+            border.draw=Draw::Border{rgba:[1.0,136.0/255.0,0.0,1.0],width:2.0};
+            let at=i+1+self.scene.nodes[i+1..].iter().take_while(|n|!matches!(n.draw,Draw::Grid{..})).count();
+            self.scene.nodes.insert(at,border);
+        }
     }
 
     fn update_title(&mut self) {

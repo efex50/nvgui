@@ -107,6 +107,10 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
             if args.fullscreen {
                 cmd.arg("--fullscreen");
             }
+            if std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("NVGUI_REMOTE").is_none() && !std::env::var("WAYLAND_DISPLAY").is_ok_and(|s|s.contains("waypipe")){
+                cmd.arg("--local");
+            }
+            if args.clipboard{cmd.arg("--clipboard");}
             cmd.arg(&paths.present).exec()
         }
     };

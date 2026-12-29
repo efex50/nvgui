@@ -68,7 +68,7 @@ if [ "$mode" != plain ]; then
 fi
 if [ -n "$dir" ]; then cd -- "$dir" || exit 6; fi
 if [ "$mode" != plain ] && [ -z "$why" ]; then
-  if "$found" --session "$name" --font "$font" --font-size "$size" --start </dev/null >&2; then
+  if NVGUI_REMOTE=1 "$found" --session "$name" --font "$font" --font-size "$size" --start </dev/null >&2; then
     printf 'nvgui=%s\n' "$found"
     exit 0
   fi
@@ -381,7 +381,7 @@ impl Ssh {
     }
 
     /// Uzak nvim soketini buraya taşır ve pencereyi yerel nvgui ile açar.
-    fn present_plain(&self, socket: &str, args: &ConnectArgs) -> Result<()> {
+    fn present_plain(&self, socket: &str, args: &ConnectArgs,clipboard:bool) -> Result<()> {
         let local = self.control.with_extension("nvim");
         let _ = std::fs::remove_file(&local);
         let status = Command::new("ssh")
@@ -401,7 +401,7 @@ impl Ssh {
             return Ok(());
         }
         let status = Command::new(std::env::current_exe().context("program yolu bulunamadı")?)
-            .args(["--ui-only", "--font", &args.font_family])
+            .args(clipboard.then_some("--clipboard")).args(["--ui-only", "--font", &args.font_family])
             .args(["--font-size", &args.font_size.to_string()])
             .arg("--server")
             .arg(&local)
@@ -417,13 +417,14 @@ impl Ssh {
     }
 
     /// Pencere kapanana ya da bağlantı kopana kadar sürer.
-    fn present(&self, nvgui: &str) -> Result<Option<i32>> {
+    fn present(&self, nvgui: &str,clipboard:bool) -> Result<Option<i32>> {
         let status = Command::new("waypipe")
             .args(["--no-gpu", "ssh"])
             .args(self.options())
             .arg(&self.target.host)
+            .arg("NVGUI_REMOTE=1")
             .arg(sh_quote(nvgui))
-            .args(["--session", &self.session])
+            .args(["--session", &self.session]).args(clipboard.then_some("--clipboard"))
             .status()
             .context("waypipe çalıştırılamadı")?;
         Ok(status.code())
@@ -492,6 +493,17 @@ fn has_waypipe() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+// İzni sunucudan sormak, uzak tarafın kendi kendine izin vermesi olur.
+// Yalnızca --connect sırasında yerel init.lua değerlendirilir.
+fn local_clipboard_setting()->bool{
+    let Some(root)=crate::cli::find_lua_dir() else{return false};
+    Command::new("timeout").args(["-k","1","3","nvim","--headless","-n","-i","NONE","--cmd",
+        "lua vim.opt.runtimepath:prepend(vim.env.NVGUI_LUA_DIR)",
+        "+lua if require('nvgui').get_config().clipboard.remote then io.stdout:write('nvgui-clipboard') end",
+        "+qa!"]).env("NVGUI_LUA_DIR",root).stdin(Stdio::null()).output()
+        .is_ok_and(|o|o.status.success() && o.stdout==b"nvgui-clipboard")
+}
+
 pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
     let ssh = Ssh::new(&args.target)?;
     let host = &args.target.host;
@@ -502,6 +514,7 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
     if args.install {
         ssh.install()?;
     }
+    let clipboard=args.clipboard||local_clipboard_setting();
     let local_waypipe = has_waypipe();
     let mut mode = if args.ui_only {
         Mode::Plain
@@ -529,7 +542,7 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
             Prepared::Full(nvgui) => {
                 // Yeniden bağlanınca başka türden bir oturuma geçilmesin.
                 mode = Mode::Full;
-                let code = ssh.present(&nvgui)?;
+                let code = ssh.present(&nvgui,clipboard)?;
                 // Bağlantı ayaktaysa pencere kapatılmış ya da oturum bitmiştir.
                 if code == Some(0) || ssh.is_alive() {
                     let ok = code == Some(0);
@@ -545,7 +558,7 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
                     explain_plain(host, if local_waypipe { &why } else { "local" });
                 }
                 mode = Mode::Plain;
-                ssh.present_plain(&socket, args)?;
+                ssh.present_plain(&socket, args,clipboard)?;
                 if ssh.is_alive() {
                     return Ok(ExitCode::SUCCESS);
                 }

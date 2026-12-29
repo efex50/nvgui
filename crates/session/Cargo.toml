@@ -20,5 +20,5 @@ anyhow.workspace = true
 tracing.workspace = true
 crossbeam-channel.workspace = true
 rmpv.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["pipe", "event"] }
 wgpu.workspace = true

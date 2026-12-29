@@ -272,6 +272,29 @@ fn handle_message(
                 return None;
             }
             let method = drain.next()?;
+            if method.as_str()==Some("nvgui_clipboard"){
+                // rpcrequest Neovim'i bekletir. Okuyucu ve GUI hiç beklemez;
+                // GUI henüz açılmamış olsa da öncelikli kuyruk bir saniyede nil döner.
+                let (tx,rx)=bounded(1);
+                let out=reply_tx.clone();
+                let stop=shutdown_rx.clone();
+                let id=msgid.clone();
+                if let Err(e)=thread::Builder::new().name("nvgui-pano-rpc".into()).spawn(move||{
+                    let value=select!{
+                        recv(rx)->v=>v.unwrap_or(Value::Nil),
+                        recv(stop)->_=>return,
+                        default(std::time::Duration::from_secs(1))=>Value::Nil,
+                    };
+                    let mut buf=Vec::new();
+                    let reply=Value::Array(vec![1.into(),id,Value::Nil,value]);
+                    if let Err(e)=rmpv::encode::write_value(&mut buf,&reply){return tracing::warn!(%e,"pano yanıtı kodlanamadı")}
+                    select!{send(out,buf)->_=>{}, recv(stop)->_=>{}}
+                }){
+                    send_error_reply(msgid,e.to_string(),reply_tx,shutdown_rx);
+                    return None
+                }
+                return Some(NvimEvent::Clipboard(tx))
+            }
             let err_msg = match method.as_str() {
                 Some(name) => {
                     tracing::debug!(method = name, "rejecting unknown reverse rpc request");
@@ -316,6 +339,7 @@ fn handle_message(
                     let ops = redraw.parse_redraw(params);
                     (!ops.is_empty()).then_some(NvimEvent::Redraw(ops))
                 }
+                "nvgui" if params.first().and_then(Value::as_str)==Some("transfer")=>Some(NvimEvent::Transfer(params.get(1)?.clone())),
                 "nvgui" => parse_lua_notification(params).map(NvimEvent::Lua),
                 other => {
                     tracing::debug!(method = other, "ignoring unknown nvim notification");

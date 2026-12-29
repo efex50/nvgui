@@ -14,6 +14,7 @@ Seçenekler:
   --nvim <prog>       Neovim çalıştırılabilir dosyası (varsayılan: nvim)
   --font <aile>       Font ailesi (varsayılan: monospace)
   --font-size <pt>    Mantıksal font boyutu (varsayılan: 14)
+  --clipboard         Uzak bağlantıda masaüstü panosunu paylaş
   --fullscreen        Pencereyi tam ekran aç
   --clean             Gömülü Neovim'i --clean ile başlat
   --session <ad>      Kalıcı oturum: pencere kapansa da uygulamalar yaşar.
@@ -43,6 +44,7 @@ pub fn version() -> String {
 
 #[derive(Debug, Clone)]
 pub struct CliArgs {
+    pub clipboard:bool,
     pub endpoint: Endpoint,
     pub font_family: String,
     pub font_size: f32,
@@ -62,6 +64,7 @@ pub enum SessionMode {
 
 #[derive(Debug, Clone)]
 pub struct SessionArgs {
+    pub clipboard:bool,
     pub mode: SessionMode,
     pub name: String,
     pub font_family: String,
@@ -75,6 +78,7 @@ pub struct SessionArgs {
 
 #[derive(Debug, Clone)]
 pub struct ConnectArgs {
+    pub clipboard:bool,
     pub target: Target,
     pub remote_nvgui: Option<String>,
     pub dir: Option<String>,
@@ -109,6 +113,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
     let mut dir: Option<String> = None;
     let mut install = false;
     let mut ui_only = false;
+    let mut clipboard=false;
     let mut fullscreen = false;
 
     let mut args = iter.into_iter();
@@ -158,6 +163,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
             install = true;
             continue;
         }
+        if arg=="--clipboard"{clipboard=true;continue;}
         if arg == "--fullscreen" {
             fullscreen = true;
             continue;
@@ -248,6 +254,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         }
         target.session = name;
         return Ok(ParseOutcome::Connect(ConnectArgs {
+            clipboard,
             target,
             remote_nvgui,
             dir,
@@ -275,6 +282,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
             None => anyhow::bail!("--tty, --headless ve --start için --session <ad> gerekli"),
         };
         return Ok(ParseOutcome::Session(SessionArgs {
+            clipboard,
             mode,
             name,
             font_family,
@@ -309,6 +317,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
     };
 
     Ok(ParseOutcome::Run(CliArgs {
+            clipboard,
         endpoint,
         font_family,
         font_size,

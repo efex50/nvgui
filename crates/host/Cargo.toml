@@ -16,5 +16,6 @@ calloop.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 winit.workspace = true
-wayland-client = "0.31"
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 xkbcommon = "0.8"
+calloop-wayland-source = "0.4.1"

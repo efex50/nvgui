@@ -1,6 +1,7 @@
 //! Yerel pencere (`nvgui`) ile ince istemcinin (`nvgui-present`) paylaştığı pencere katmanı:
 //! winit olaylarının `PlatformEvent`'e çevrimi ve masaüstü keymap'inin izlenmesi.
 
+pub mod data_device;
 pub mod keymap;
 mod keys;
 

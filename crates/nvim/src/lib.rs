@@ -18,6 +18,8 @@ pub enum Endpoint {
 
 #[derive(Debug)]
 pub enum NvimEvent {
+    Clipboard(crossbeam_channel::Sender<rmpv::Value>),
+    Transfer(rmpv::Value),
     Redraw(Vec<UiOp>),
     Lua(LuaEvent),
     Reply(RequestId, Result<rmpv::Value, rmpv::Value>),

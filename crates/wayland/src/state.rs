@@ -9,6 +9,7 @@ use std::{
     time::Instant,
 };
 
+mod data;
 use calloop::{Interest, LoopHandle, RegistrationToken, channel::Sender};
 use nvgui_core::{
     frame::{
@@ -283,7 +284,8 @@ pub(crate) struct State {
     _output_manager_state: OutputManagerState,
     output: Output,
     seat_state: SeatState<Self>,
-    _seat: Seat<Self>,
+    seat: Seat<Self>,
+    transfer:data::Transfer,
     keyboard: KeyboardHandle<Self>,
     pointer: PointerHandle<Self>,
     data_device_state: DataDeviceState,
@@ -394,7 +396,8 @@ impl State {
             _output_manager_state: output_manager_state,
             output,
             seat_state,
-            _seat: seat,
+            seat,
+            transfer:Default::default(),
             keyboard,
             pointer,
             data_device_state,
@@ -1716,6 +1719,19 @@ impl XdgShellHandler for State {
         self.emit_layout_if_changed(sref);
     }
 
+    fn app_id_changed(&mut self, surface:ToplevelSurface){
+        if let Some(owner)=surface_ref_of_wl(surface.wl_surface()){
+            let id=with_states(surface.wl_surface(),|s|s.data_map.get::<XdgToplevelSurfaceData>().and_then(|d|d.lock().ok()?.app_id.clone()));
+            if let Some(id)=id {self.events.push(WaylandEvent::AppId(owner,id))}
+        }
+    }
+    fn fullscreen_request(&mut self,surface:ToplevelSurface,_:Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>){
+        self.request_zoom(surface,true);
+    }
+    fn unfullscreen_request(&mut self,surface:ToplevelSurface){
+        self.request_zoom(surface,false);
+    }
+
     fn title_changed(&mut self, surface: ToplevelSurface) {
         let Some(sref) = surface_ref_of_wl(surface.wl_surface()) else {
             return;
@@ -1810,7 +1826,9 @@ impl SeatHandler for State {
         &mut self.seat_state
     }
 
-    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        smithay::wayland::selection::data_device::set_data_device_focus(&self.display_handle,seat,focused.and_then(Resource::client));
+    }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         let name = match image {
@@ -1826,12 +1844,9 @@ impl SeatHandler for State {
     }
 }
 
-impl SelectionHandler for State {
-    type SelectionUserData = ();
-}
 
 impl ClientDndGrabHandler for State {}
-impl ServerDndGrabHandler for State {}
+
 
 impl DataDeviceHandler for State {
     fn data_device_state(&self) -> &DataDeviceState {

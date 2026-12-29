@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
+use nvgui_core::clipboard::Data;
 use nvgui_core::frame::PixelLayout;
 use nvgui_core::geometry::PixelRect;
 use nvgui_core::input::PlatformEvent;
@@ -37,6 +38,7 @@ enum Link {
 }
 
 enum UserEvent {
+    Data(Data),
     Server(ToPresenter, Vec<ShmRegion>),
     /// Bağlantı koptu; `Closed` gelmediyse hata metni.
     Lost(String),
@@ -49,7 +51,15 @@ struct Pending {
     damage: Vec<PixelRect>,
 }
 
+fn permitted(data:&Data,share:bool)->bool{
+    share || matches!(data,Data::RemoteDrop)
+}
+
 struct App {
+    device:Option<nvgui_host::data_device::Device>,
+    remote:bool,
+    share:bool,
+    proxy:winit::event_loop::EventLoopProxy<UserEvent>,
     client: PresentClient,
     context: softbuffer::Context<OwnedDisplayHandle>,
     window: Option<Arc<Window>>,
@@ -80,6 +90,10 @@ impl App {
         if let Err(err) = self.client.attach(self.input.size(), self.input.scale()) {
             return self.fail(event_loop, err.into());
         }
+        if let Some(window)=&self.window{
+            let proxy=self.proxy.clone();
+            self.device=nvgui_host::data_device::Device::start(window.clone(),self.remote,self.share,move|data|{let _=proxy.send_event(UserEvent::Data(data));});
+        }
         if let Some(text) = self.keymap.take() {
             self.send(&ToServer::Keymap(text));
         }
@@ -101,6 +115,9 @@ impl App {
         regions: Vec<ShmRegion>,
     ) {
         match msg {
+            ToPresenter::Data(d)=>{
+                if self.share && let Some(dev)=&self.device{dev.send(d)}
+            }
             ToPresenter::Attached { connection, .. } => {
                 tracing::info!(connection, "oturuma bağlanıldı");
             }
@@ -261,6 +278,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Data(d)=>if permitted(&d,self.share){self.send(&ToServer::Data(d))},
             UserEvent::Server(msg, regions) => self.handle_server(event_loop, msg, regions),
             UserEvent::Lost(reason) => {
                 self.fail(event_loop, anyhow!("oturum bağlantısı koptu: {reason}"));
@@ -313,7 +331,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-fn run(socket: &Path, fullscreen: bool) -> Result<()> {
+fn run(socket: &Path, fullscreen: bool,remote:bool,share:bool) -> Result<()> {
     let client = PresentClient::connect(socket).context("oturuma bağlanılamadı")?;
     let reader = client.try_clone()?;
     let event_loop = EventLoop::<UserEvent>::with_user_event()
@@ -350,6 +368,7 @@ fn run(socket: &Path, fullscreen: bool) -> Result<()> {
     let context = softbuffer::Context::new(event_loop.owned_display_handle())
         .map_err(|e| anyhow!("ekran bağlantısı kurulamadı: {e}"))?;
     let mut app = App {
+        device:None,remote,share,proxy:event_loop.create_proxy(),
         client,
         context,
         window: None,
@@ -388,14 +407,18 @@ fn refused_help(reason: &str, socket: &Path) -> Option<String> {
 fn main() -> ExitCode {
     nvgui_host::init_tracing();
     let mut args = std::env::args_os().skip(1).peekable();
-    let fullscreen = args.next_if(|arg| arg == "--fullscreen").is_some();
+    let (mut fullscreen,mut remote,mut clipboard)=(false,true,false);
+    while let Some(arg)=args.peek().and_then(|s|s.to_str()){
+        match arg{"--fullscreen"=>fullscreen=true,"--local"=>remote=false,"--clipboard"=>clipboard=true,_=>break}
+        args.next();
+    }
     let (Some(socket), None) = (args.next().map(PathBuf::from), args.next()) else {
         eprintln!(
-            "Kullanım: nvgui-present [--fullscreen] <oturum soketi>  (genelde `nvgui --session <ad>` başlatır)"
+            "Kullanım: nvgui-present [--fullscreen] [--clipboard] <oturum soketi>  (genelde `nvgui --session <ad>` başlatır)"
         );
         return ExitCode::FAILURE;
     };
-    match run(&socket, fullscreen) {
+    match run(&socket, fullscreen,remote,!remote||clipboard) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("nvgui-present: {err:#}");
@@ -410,6 +433,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_denies_mimes_and_pipe(){
+        let (_,fd)=std::io::pipe().unwrap();
+        for d in [Data::Offer(1,vec!["image/png".into()]),Data::Read(1,"image/png".into(),std::os::fd::OwnedFd::from(fd).into())]{
+            assert!(!permitted(&d,false));
+            assert!(permitted(&d,true));
+        }
+    }
 
     #[test]
     fn version_mismatch_names_the_session() {

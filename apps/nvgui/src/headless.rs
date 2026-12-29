@@ -165,6 +165,7 @@ fn detach(session: &mut Session, output: &mut Option<Output>) {
     if output.take().is_some() {
         tracing::info!("pencere ayrıldı");
         session.dispatch(SessionEvent::Platform(PlatformEvent::Focus(false)));
+        session.reset_presenter();
         session.set_output_visible(false);
     }
 }
@@ -232,6 +233,7 @@ fn handle_message(
         return false;
     };
     match msg {
+        ToServer::Data(data)=>session.desktop_data(data),
         ToServer::Input(PlatformEvent::CloseRequested) | ToServer::Detach => {
             detach(session, output);
             false
@@ -269,6 +271,7 @@ fn handle_message(
 impl Output {
     /// Pencere ayarlarını ve gerekiyorsa yeni kareyi gönderir.
     fn sync(&mut self, session: &mut Session, dirty: &mut bool) -> Result<()> {
+        while let Some(d)=session.take_data(){self.conn.send(&ToPresenter::Data(d),&[])?;}
         if let Some(title) = session.take_title_update() {
             self.conn.send(&ToPresenter::Title(title), &[])?;
         }
