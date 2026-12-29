@@ -11,7 +11,7 @@ local video = require("nvgui.video")
 
 local M = {}
 
-local SUBCOMMANDS = { "color", "diff", "open", "run", "remote", "canvas", "triangle", "typst", "markdown", "jupyter", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace" }
+local SUBCOMMANDS = { "color", "diff", "open", "run", "remote", "canvas", "triangle", "typst", "markdown", "jupyter", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace", "float" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -170,6 +170,13 @@ function M.execute(fargs, args)
     end
     vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO)
     return items
+  elseif sub == "float" then
+    local buf = fargs[2] and sync.to_int(tonumber(fargs[2])) or (not fargs[2] and vim.api.nvim_get_current_buf())
+    if not buf then
+      notify_err("kullanım: :Nvgui float [buf]")
+      return false
+    end
+    return require("nvgui.float").toggle(buf)
   elseif sub == "zoom" then
     return require("nvgui.zoom").toggle()
   elseif sub == "fullscreen" then
@@ -272,7 +279,7 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
     return vim.tbl_filter(function(s)
       return vim.startswith(s, arg_lead)
     end, { "on", "off", "toggle" })
-  elseif sub == "close" or sub == "restart" then
+  elseif sub == "close" or sub == "restart" or sub == "float" then
     local items = lifecycle.list()
     local matches = {}
     for i = 1, #items do

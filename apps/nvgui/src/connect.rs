@@ -237,7 +237,7 @@ enum Opened {
     Finished(bool),
     /// Açık pencerenin bağlantısı koptu.
     Lost,
-    /// Paylaşılan bağlantı ölüydü, hemen yenisi denenir.
+    /// Paylaşılan bağlantı yanıt vermedi; mux'suz ya da bekleyerek yeniden denenir.
     Retry,
     /// Sunucudaki nvgui'nin yolu; pencere waypipe ile taşınacak.
     Waypipe(String),
@@ -281,17 +281,29 @@ impl Ssh {
 
     /// Parola bir kez sorulsun diye hazırlık ve pencere aynı bağlantıyı paylaşır.
     fn options(&self) -> Vec<String> {
+        self.options_for(true)
+    }
+
+    fn options_for(&self, mux: bool) -> Vec<String> {
         let mut out = Vec::new();
-        for opt in [
-            "ControlMaster=auto".to_owned(),
-            format!("ControlPath={}", self.control.display()),
-            "ControlPersist=600".to_owned(),
-            "ServerAliveInterval=5".to_owned(),
-            "ServerAliveCountMax=2".to_owned(),
-            "ConnectTimeout=10".to_owned(),
-        ] {
+        let mut push = |opt: String| {
             out.push("-o".to_owned());
             out.push(opt);
+        };
+        if mux {
+            push("ControlMaster=auto".to_owned());
+            push(format!("ControlPath={}", self.control.display()));
+            push("ControlPersist=600".to_owned());
+        } else {
+            push("ControlMaster=no".to_owned());
+            push("ControlPath=none".to_owned());
+        }
+        for opt in [
+            "ServerAliveInterval=5",
+            "ServerAliveCountMax=2",
+            "ConnectTimeout=10",
+        ] {
+            push(opt.to_owned());
         }
         if let Some(port) = self.target.port {
             out.push("-p".to_owned());
@@ -318,7 +330,13 @@ impl Ssh {
     }
 
     /// Oturumu hazırlar ve tam yolda pencereyi kapanana dek sürer.
-    fn open(&self, args: &ConnectArgs, mode: Mode, bridge: &mut Bridge) -> Result<Opened> {
+    fn open(
+        &self,
+        args: &ConnectArgs,
+        mode: Mode,
+        bridge: &mut Bridge,
+        mux: bool,
+    ) -> Result<Opened> {
         let mut script = String::new();
         for (key, value) in [
             ("want", args.remote_nvgui.as_deref().unwrap_or_default()),
@@ -344,18 +362,16 @@ impl Ssh {
         script.push_str(PREPARE);
         let mut command = Command::new("ssh");
         command
-            .args(self.options())
+            .args(self.options_for(mux))
             .arg(&self.target.host)
             // Standart girdi akışa kalır.
             .args(["sh", "-c", &sh_quote(&script)]);
         // Uykudan dönen bilgisayarda paylaşılan bağlantı ölü olabilir.
-        let shared = self.is_alive().then_some(SILENCE);
+        let shared = (mux && self.is_alive()).then_some(SILENCE);
         let (lines, status) = match bridge.connect(&mut command, shared)? {
             Outcome::Finished(ok) => return Ok(Opened::Finished(ok)),
-            Outcome::Silent => {
-                self.control_command("exit");
-                return Ok(Opened::Retry);
-            }
+            // Paylaşılan bağlantıyı kapatma; başka pencereler kullanıyor olabilir.
+            Outcome::Silent => return Ok(Opened::Retry),
             Outcome::Lost(status) if status.code() == Some(SSH_LOST) => return Ok(Opened::Lost),
             Outcome::Lost(_) => bail!("oturum bağlantısı koptu"),
             Outcome::Script(lines, status) => (lines, status),
@@ -469,7 +485,7 @@ impl Ssh {
     }
 
     /// Uzak nvim soketini buraya taşır ve pencereyi yerel nvgui ile açar.
-    fn present_plain(&self, socket: &str, args: &ConnectArgs) -> Result<()> {
+    fn present_plain(&self, socket: &str, args: &ConnectArgs, clipboard: bool) -> Result<()> {
         let local = self.window.with_extension("nvim");
         let _ = std::fs::remove_file(&local);
         let status = Command::new("ssh")
@@ -488,13 +504,42 @@ impl Ssh {
             }
             return Ok(());
         }
+        let cancel_local = local.clone();
+        let _forward = ForwardGuard::new(local.clone(), move || {
+            self.cancel_forward(&cancel_local, socket);
+        });
         let status = Command::new(std::env::current_exe().context("program yolu bulunamadı")?)
+            .args(clipboard.then_some("--clipboard"))
             .args(["--ui-only", "--font", &args.font_family])
             .args(["--font-size", &args.font_size.to_string()])
             .arg("--server")
             .arg(&local)
             .status()
             .context("nvgui penceresi açılamadı")?;
+        drop(_forward);
+        // ssh soketleri kapattıktan hemen sonra çıkar; canlılık denetimi onu beklesin.
+        std::thread::sleep(Duration::from_millis(200));
+        if !status.success() && self.is_alive() {
+            bail!("nvgui penceresi hatayla kapandı: {status}");
+        }
+        Ok(())
+    }
+
+    /// Pencere kapanana ya da bağlantı kopana kadar sürer.
+    fn present(&self, nvgui: &str, clipboard: bool) -> Result<Option<i32>> {
+        let status = Command::new("waypipe")
+            .args(["--no-gpu", "ssh"])
+            .args(self.options())
+            .arg(&self.target.host)
+            .arg(sh_quote(nvgui))
+            .args(["--session", &self.session])
+            .args(clipboard.then_some("--clipboard"))
+            .status()
+            .context("waypipe çalıştırılamadı")?;
+        Ok(status.code())
+    }
+
+    fn cancel_forward(&self, local: &Path, socket: &str) {
         // Paylaşılan bağlantı yaşamayı sürdürür; bu pencerenin yönlendirmesi kalmasın.
         let _ = Command::new("ssh")
             .args(["-O", "cancel", "-o"])
@@ -506,26 +551,6 @@ impl Ssh {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        let _ = std::fs::remove_file(&local);
-        // ssh soketleri kapattıktan hemen sonra çıkar; canlılık denetimi onu beklesin.
-        std::thread::sleep(Duration::from_millis(200));
-        if !status.success() && self.is_alive() {
-            bail!("nvgui penceresi hatayla kapandı: {status}");
-        }
-        Ok(())
-    }
-
-    /// Pencere kapanana ya da bağlantı kopana kadar sürer.
-    fn present(&self, nvgui: &str) -> Result<Option<i32>> {
-        let status = Command::new("waypipe")
-            .args(["--no-gpu", "ssh"])
-            .args(self.options())
-            .arg(&self.target.host)
-            .arg(sh_quote(nvgui))
-            .args(["--session", &self.session])
-            .status()
-            .context("waypipe çalıştırılamadı")?;
-        Ok(status.code())
     }
 
     fn is_alive(&self) -> bool {
@@ -548,6 +573,30 @@ impl Ssh {
 impl Drop for Ssh {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.window);
+    }
+}
+
+/// Yönlendirilen yerel soketi hata ve erken dönüşte de iptal edip siler.
+struct ForwardGuard<F: FnOnce()> {
+    local: PathBuf,
+    cancel: Option<F>,
+}
+
+impl<F: FnOnce()> ForwardGuard<F> {
+    fn new(local: PathBuf, cancel: F) -> Self {
+        Self {
+            local,
+            cancel: Some(cancel),
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for ForwardGuard<F> {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+        let _ = std::fs::remove_file(&self.local);
     }
 }
 
@@ -594,6 +643,48 @@ fn has_waypipe() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+// İzni sunucudan sormak, uzak tarafın kendi kendine izin vermesi olur.
+// Yalnızca --connect sırasında yerel init.lua değerlendirilir.
+fn local_clipboard_setting() -> bool {
+    let Some(root) = crate::cli::find_lua_dir() else {
+        return false;
+    };
+    Command::new("timeout").args(["-k","1","3","nvim","--headless","-n","-i","NONE","--cmd",
+        "lua vim.opt.runtimepath:prepend(vim.env.NVGUI_LUA_DIR)",
+        "+lua if require('nvgui').get_config().clipboard.remote then io.stdout:write('nvgui-clipboard') end",
+        "+qa!"]).env("NVGUI_LUA_DIR",root).stdin(Stdio::null()).output()
+        .is_ok_and(|o|o.status.success() && o.stdout==b"nvgui-clipboard")
+}
+
+struct RetryState {
+    use_mux: bool,
+    delay: Duration,
+}
+
+impl RetryState {
+    fn new() -> Self {
+        Self {
+            use_mux: true,
+            delay: Duration::from_secs(1),
+        }
+    }
+
+    fn on_retry(&mut self) -> Option<Duration> {
+        if self.use_mux {
+            self.use_mux = false;
+            None
+        } else {
+            let wait = self.delay;
+            self.delay = (self.delay * 2).min(MAX_RETRY_DELAY);
+            Some(wait)
+        }
+    }
+
+    fn reset_delay(&mut self) {
+        self.delay = Duration::from_secs(1);
+    }
+}
+
 pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
     let ssh = Ssh::new(&args.target)?;
     let host = &args.target.host;
@@ -604,6 +695,7 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
     if args.install {
         ssh.install()?;
     }
+    let clipboard = args.clipboard || local_clipboard_setting();
     let mut mode = if args.ui_only {
         Mode::Plain
     } else if args.remote_nvgui.is_some() {
@@ -611,22 +703,22 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
     } else {
         Mode::Auto
     };
-    let mut bridge = Bridge::new(ssh.window.clone())?;
+    let mut bridge = Bridge::new(ssh.window.clone(), clipboard)?;
     bridge.audio_allowed = args.audio;
     if mode != Mode::Plain && ssh.hint_path().is_some_and(|p| p.exists()) {
         bridge.open_window()?;
     }
     let mut connected_before = false;
-    let mut delay = Duration::from_secs(1);
+    let mut retry = RetryState::new();
     loop {
-        let opened = ssh.open(args, mode, &mut bridge)?;
+        let opened = ssh.open(args, mode, &mut bridge, retry.use_mux)?;
         if matches!(opened, Opened::Waypipe(_) | Opened::Plain { .. }) {
             bridge.close_window();
             ssh.remember(false);
             if connected_before {
                 eprintln!("nvgui: {host} ile yeniden bağlanıldı");
             }
-            delay = Duration::from_secs(1);
+            retry.reset_delay();
         }
         match opened {
             Opened::Finished(ok) => {
@@ -637,15 +729,22 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
                     ExitCode::FAILURE
                 });
             }
-            Opened::Retry => continue,
+            Opened::Retry => {
+                if let Some(wait) = retry.on_retry()
+                    && !bridge.idle(wait)
+                {
+                    return Ok(ExitCode::SUCCESS);
+                }
+                continue;
+            }
             Opened::Lost => {
                 mode = Mode::Full;
-                delay = Duration::from_secs(1);
+                retry.reset_delay();
             }
             Opened::Waypipe(nvgui) => {
                 // Yeniden bağlanınca başka türden bir oturuma geçilmesin.
                 mode = Mode::Full;
-                let code = ssh.present(&nvgui)?;
+                let code = ssh.present(&nvgui, clipboard)?;
                 // Bağlantı ayaktaysa pencere kapatılmış ya da oturum bitmiştir.
                 if code == Some(0) || ssh.is_alive() {
                     let ok = code == Some(0);
@@ -661,17 +760,17 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
                     explain_plain(host, &why);
                 }
                 mode = Mode::Plain;
-                ssh.present_plain(&socket, args)?;
+                ssh.present_plain(&socket, args, clipboard)?;
                 if ssh.is_alive() {
                     return Ok(ExitCode::SUCCESS);
                 }
             }
             Opened::Unreachable if !connected_before => bail!("{host} sunucusuna bağlanılamadı"),
             Opened::Unreachable => {
-                if !bridge.idle(delay) {
+                if !bridge.idle(retry.delay) {
                     return Ok(ExitCode::SUCCESS);
                 }
-                delay = (delay * 2).min(MAX_RETRY_DELAY);
+                retry.delay = (retry.delay * 2).min(MAX_RETRY_DELAY);
                 continue;
             }
         }
@@ -679,7 +778,7 @@ pub fn run(args: &ConnectArgs) -> Result<ExitCode> {
         bridge.on_reconnect = Some(format!("nvgui: {host} ile yeniden bağlanıldı"));
         bridge.set_status("bağlantı koptu, yeniden bağlanılıyor…");
         eprintln!("nvgui: {host} bağlantısı koptu, yeniden bağlanılıyor (Ctrl+C bırakır)");
-        if !bridge.idle(delay) {
+        if !bridge.idle(retry.delay) {
             return Ok(ExitCode::SUCCESS);
         }
     }
@@ -725,5 +824,100 @@ mod tests {
             assert!(parse_target(bad).is_err(), "{bad}");
         }
         assert_eq!(sh_quote("a'b"), r"'a'\''b'");
+    }
+
+    #[test]
+    fn ssh_options_disable_control_path_when_mux_off() {
+        let ssh = Ssh {
+            target: Target {
+                host: "ali@sunucu".into(),
+                port: Some(2222),
+                session: Some("dev".into()),
+            },
+            session: "dev".into(),
+            control: PathBuf::from("/tmp/nvgui-test.sock"),
+            window: PathBuf::from("/tmp/nvgui-test.win"),
+        };
+        let mux_on = ssh.options_for(true);
+        assert_eq!(ssh.options(), mux_on);
+        assert_eq!(
+            mux_on.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "-o",
+                "ControlMaster=auto",
+                "-o",
+                "ControlPath=/tmp/nvgui-test.sock",
+                "-o",
+                "ControlPersist=600",
+                "-o",
+                "ServerAliveInterval=5",
+                "-o",
+                "ServerAliveCountMax=2",
+                "-o",
+                "ConnectTimeout=10",
+                "-p",
+                "2222",
+            ]
+        );
+        let mux_off = ssh.options_for(false);
+        assert_eq!(
+            mux_off.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "ServerAliveInterval=5",
+                "-o",
+                "ServerAliveCountMax=2",
+                "-o",
+                "ConnectTimeout=10",
+                "-p",
+                "2222",
+            ]
+        );
+        assert!(!mux_off.iter().any(|o| o.starts_with("ControlPersist")));
+    }
+
+    #[test]
+    fn retry_state_falls_back_to_no_mux_then_backs_off() {
+        let mut retry = RetryState::new();
+        assert!(retry.use_mux);
+        assert_eq!(retry.on_retry(), None);
+        assert!(!retry.use_mux);
+        assert_eq!(retry.on_retry(), Some(Duration::from_secs(1)));
+        assert_eq!(retry.on_retry(), Some(Duration::from_secs(2)));
+        assert_eq!(retry.on_retry(), Some(Duration::from_secs(4)));
+        assert_eq!(retry.on_retry(), Some(Duration::from_secs(8)));
+        assert_eq!(retry.on_retry(), Some(MAX_RETRY_DELAY));
+        assert_eq!(retry.on_retry(), Some(MAX_RETRY_DELAY));
+        retry.reset_delay();
+        assert!(!retry.use_mux);
+        assert_eq!(retry.on_retry(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn forward_guard_cancels_and_removes_socket_on_early_error() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nvgui-forward-guard-{}-{nonce}.nvim",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"").unwrap();
+        let canceled = std::cell::Cell::new(false);
+        let fail = || -> Result<()> { bail!("erken hata") };
+        let run = || -> Result<()> {
+            let _guard = ForwardGuard::new(path.clone(), || canceled.set(true));
+            assert!(path.exists());
+            fail()?;
+            Ok(())
+        };
+        assert!(run().is_err());
+        assert!(canceled.get());
+        assert!(!path.exists());
     }
 }

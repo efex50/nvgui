@@ -318,6 +318,35 @@ fn handle_message(
                 return None;
             }
             let method = drain.next()?;
+            if method.as_str() == Some("nvgui_clipboard") {
+                // rpcrequest Neovim'i bekletir. Okuyucu ve GUI hiç beklemez;
+                // GUI henüz açılmamış olsa da öncelikli kuyruk bir saniyede nil döner.
+                let (tx, rx) = bounded(1);
+                let out = reply_tx.clone();
+                let stop = shutdown_rx.clone();
+                let id = msgid.clone();
+                if let Err(e) =
+                    thread::Builder::new()
+                        .name("nvgui-pano-rpc".into())
+                        .spawn(move || {
+                            let value = select! {
+                                recv(rx)->v=>v.unwrap_or(Value::Nil),
+                                recv(stop)->_=>return,
+                                default(std::time::Duration::from_secs(1))=>Value::Nil,
+                            };
+                            let mut buf = Vec::new();
+                            let reply = Value::Array(vec![1.into(), id, Value::Nil, value]);
+                            if let Err(e) = rmpv::encode::write_value(&mut buf, &reply) {
+                                return tracing::warn!(%e,"pano yanıtı kodlanamadı");
+                            }
+                            select! {send(out,buf)->_=>{}, recv(stop)->_=>{}}
+                        })
+                {
+                    send_error_reply(msgid, e.to_string(), reply_tx, shutdown_rx);
+                    return None;
+                }
+                return Some(NvimEvent::Clipboard(tx));
+            }
             let err_msg = match method.as_str() {
                 Some(name) => {
                     tracing::debug!(method = name, "rejecting unknown reverse rpc request");
@@ -361,6 +390,9 @@ fn handle_message(
                 "redraw" => {
                     let ops = redraw.parse_redraw(params);
                     (!ops.is_empty()).then_some(NvimEvent::Redraw(ops))
+                }
+                "nvgui" if params.first().and_then(Value::as_str) == Some("transfer") => {
+                    Some(NvimEvent::Transfer(params.get(1)?.clone()))
                 }
                 "nvgui" => parse_lua_notification(params).map(NvimEvent::Lua),
                 other => {
@@ -665,6 +697,42 @@ mod tests {
             "expected NvimEvent::Closed after qall!"
         );
         assert!(client.is_closed());
+    }
+
+    #[test]
+    fn clipboard_request_is_answered_or_times_out() {
+        let (client, _) = embed_client();
+        let info = client
+            .request("nvim_get_api_info", vec![])
+            .expect("api info");
+        let chan = match wait_reply(&client, info).expect("api info") {
+            Value::Array(arr) => arr[0].as_u64().expect("chan id"),
+            other => panic!("unexpected api_info: {other:?}"),
+        };
+        for answer in [Some("yanıt ğ"), None] {
+            let code = format!("return vim.rpcrequest({chan}, 'nvgui_clipboard')");
+            let id = client
+                .request(
+                    "nvim_exec_lua",
+                    vec![Value::from(code), Value::Array(vec![])],
+                )
+                .expect("request");
+            let start = Instant::now();
+            let held = wait_event(&client, TIMEOUT, |ev| matches!(ev, NvimEvent::Clipboard(_)));
+            let Some(NvimEvent::Clipboard(reply)) = held else {
+                panic!("clipboard request not delivered");
+            };
+            if let Some(text) = answer {
+                reply.send(Value::from(text)).expect("reply");
+            }
+            let got = wait_reply(&client, id).expect("lua result");
+            assert_eq!(got, answer.map_or(Value::Nil, Value::from));
+            if answer.is_none() {
+                let waited = start.elapsed();
+                assert!(waited >= Duration::from_millis(900), "{waited:?}");
+                assert!(waited < Duration::from_secs(3), "{waited:?}");
+            }
+        }
     }
 
     #[test]

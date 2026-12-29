@@ -30,7 +30,7 @@ noextract=("pdfium-$_pdfium.tgz")
 sha256sums=('d2fd040938e3c5eabc515727e83aaa0ecb39934efb1dd18f36a8a298a8668db1'
   'c6574db9540041abed514ec5ab51a764a281b9c36bee764b81397ac39ead63a8')
 
-_bins=(nvgui nvgui-present nvgui-typst nvgui-image nvgui-pdf nvgui-canvas-triangle)
+_bins=(nvgui nvgui-present nvgui-typst nvgui-image nvgui-video nvgui-pdf nvgui-color nvgui-diff nvgui-mpris nvgui-canvas-triangle)
 
 prepare() {
   mkdir -p pdfium

@@ -303,6 +303,16 @@ local function install_image_keymaps(session, opts)
     nowait = true,
     desc = "nvgui image: gerçek boyut (%100)",
   })
+  vim.keymap.set("n", "y", function()
+    if session.path and not session.error and sync.notify("transfer", { op = "image", buf = buf, path = session.path }) then
+      vim.notify("nvgui image: resim panoya kopyalanıyor", vim.log.levels.INFO)
+    end
+  end, {
+    buffer = buf,
+    silent = true,
+    nowait = true,
+    desc = "nvgui image: resmi panoya kopyala",
+  })
 end
 
 local function on_message(session, data)

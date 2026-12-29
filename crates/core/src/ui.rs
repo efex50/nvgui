@@ -179,6 +179,7 @@ mod environment_tests {
             argv: vec!["a".into()],
             cwd: String::new(),
             env: env.clone(),
+            isolated: false,
         };
         let shown = format!("{event:?} {env:#?}");
         assert!(shown.contains("SIR") && !shown.contains("cok-gizli") && !shown.contains("baska"));
@@ -212,6 +213,7 @@ pub enum LuaEvent {
         argv: Vec<String>,
         cwd: String,
         env: Environment,
+        isolated: bool,
     },
     CreateCanvas {
         buf: BufId,
@@ -224,6 +226,7 @@ pub enum LuaEvent {
         argv: Vec<String>,
         cwd: String,
         env: Environment,
+        isolated: bool,
     },
     Log {
         buf: BufId,

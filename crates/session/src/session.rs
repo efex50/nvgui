@@ -1,6 +1,7 @@
 //! Oturum durum makinesi: Neovim RPC, gömülü Wayland compositor, canvas sunucusu,
 //! sahne kurucu, girdi yönlendirici ve wgpu renderer'ı tek çatı altında birleştirir.
 
+mod transfer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -87,6 +88,8 @@ pub struct SessionConfig {
     /// Neovim başka bir makinede: yalnızca arayüz çizilir. Eklenti yüklenmez ve oradan gelen
     /// istekler yok sayılır; yoksa uzak taraf bu makinede program başlatabilirdi.
     pub ui_only: bool,
+    /// `ui_only` iken masaüstü panosu uzak Neovim'e açılsın (`--clipboard`).
+    pub share_clipboard: bool,
     pub output_size: Size,
     pub output_scale: f64,
     pub font_family: String,
@@ -105,6 +108,7 @@ impl SessionConfig {
             runtime_dir: None,
             lua_dir: None,
             ui_only: false,
+            share_clipboard: false,
             output_size,
             output_scale: 1.0,
             font_family: "monospace".to_owned(),
@@ -172,6 +176,7 @@ struct PendingDisconnect {
 }
 
 pub struct Session {
+    transfer: transfer::Transfer,
     nvim: Option<NvimClient>,
     early_events: VecDeque<NvimEvent>,
     created_at: Instant,
@@ -185,6 +190,7 @@ pub struct Session {
     runtime_dir: PathBuf,
     owns_runtime_dir: bool,
     lua_dir: Option<PathBuf>,
+    share_clipboard: bool,
     ui_only: bool,
     waker: Waker,
     output_size: Size,
@@ -225,6 +231,8 @@ pub struct Session {
     stills: HashSet<SurfaceRef>,
     #[cfg(test)]
     stop_wayland_cmds_for_test: Vec<WaylandCmd>,
+    #[cfg(test)]
+    wayland_cmds_for_test: Vec<WaylandCmd>,
     closing_producers: Vec<CanvasProcess>,
     pending_disconnects: Vec<PendingDisconnect>,
     producer_viewports: HashMap<WinId, ViewportState>,
@@ -243,6 +251,9 @@ pub struct Session {
     canvas_focus: Option<SurfaceRef>,
     last_mouse_cell: Option<(GridId, u32, u32)>,
     nvim_drag_button: Option<MouseButton>,
+    /// Yüzen pencerenin kenarından başlayan sürükleme ekran koordinatıyla iletilir:
+    /// pencere dışına taşan hareket grid koordinatında ifade edilemez.
+    nvim_screen_drag: bool,
     current_modifiers: Modifiers,
 
     should_exit: bool,
@@ -314,6 +325,8 @@ impl NvimStartup {
                 }
                 Err(err) => tracing::error!(error = %err, "nvgui._attach gönderilemedi"),
             }
+        } else if config.share_clipboard {
+            install_remote_clipboard(&self.nvim, chan);
         }
         let grid = compute_grid_size(config.output_size, cell);
         match request_ui_attach(&self.nvim, grid) {
@@ -323,6 +336,21 @@ impl NvimStartup {
             }
             Err(err) => tracing::error!(error = %err, "nvim_ui_attach gönderilemedi"),
         }
+    }
+}
+
+/// Uzak Neovim'de nvgui eklentisi olmayabilir; pano sağlayıcısı tek parça olarak yollanır.
+fn install_remote_clipboard(nvim: &NvimClient, chan: u64) {
+    let code = concat!(
+        "local M = (function()\n",
+        include_str!("../../../lua/nvgui/clipboard.lua"),
+        "\nend)()\nlocal chan = ...\nM.install(function() return chan end, true)",
+    );
+    if let Err(err) = nvim.notify(
+        "nvim_exec_lua",
+        vec![code.into(), Value::Array(vec![chan.into()])],
+    ) {
+        tracing::warn!(error = %err, "pano sağlayıcısı kurulamadı");
     }
 }
 
@@ -427,6 +455,7 @@ impl Session {
         let is_remote_server = matches!(config.endpoint, Endpoint::Socket(_));
 
         let mut session = Self {
+            transfer: transfer::Transfer::new(config.waker.clone()),
             nvim: Some(startup.nvim),
             early_events: startup.events,
             created_at: startup.started_at,
@@ -440,6 +469,7 @@ impl Session {
             owns_runtime_dir,
             lua_dir: config.lua_dir,
             ui_only: config.ui_only,
+            share_clipboard: config.share_clipboard,
             waker: config.waker,
             output_size: config.output_size,
             output_scale: sanitize_scale(config.output_scale),
@@ -477,6 +507,8 @@ impl Session {
             stills: HashSet::new(),
             #[cfg(test)]
             stop_wayland_cmds_for_test: Vec::new(),
+            #[cfg(test)]
+            wayland_cmds_for_test: Vec::new(),
             closing_producers: Vec::new(),
             pending_disconnects: Vec::new(),
             producer_viewports: HashMap::new(),
@@ -490,6 +522,7 @@ impl Session {
             canvas_focus: None,
             last_mouse_cell: None,
             nvim_drag_button: None,
+            nvim_screen_drag: false,
             current_modifiers: Modifiers::default(),
             should_exit: false,
             device_lost: false,
@@ -690,6 +723,22 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(crate) fn take_wayland_cmds_for_test(&mut self) -> Vec<WaylandCmd> {
+        std::mem::take(&mut self.wayland_cmds_for_test)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_attach_snapshot_for_test(&mut self, snapshot: &Value) {
+        self.apply_attach_snapshot(snapshot);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_keyboard_focus_for_test(&mut self) {
+        let routes = self.router.set_keyboard_focus(None);
+        self.apply_routes(routes);
+    }
+
+    #[cfg(test)]
     pub(crate) fn stats_surface_fps_for_test(&mut self, buf: BufId) -> Option<u64> {
         let resp = self.reports.response(0, &self.table, &self.published_grids);
         let Value::Map(top) = resp else {
@@ -771,6 +820,7 @@ impl Session {
         self.drain_canvas_events_with(|s| {
             s.canvas_server.as_ref().and_then(CanvasServer::try_recv)
         });
+        self.poll_data();
         self.poll_processes(Instant::now());
         std::mem::take(&mut self.redraw_needed)
     }
@@ -838,6 +888,8 @@ impl Session {
 
     fn handle_nvim_event(&mut self, event: NvimEvent) {
         match event {
+            NvimEvent::Clipboard(reply) => self.nvim_read(reply),
+            NvimEvent::Transfer(data) => self.transfer_command(data),
             NvimEvent::Reply(id, res) => self.handle_rpc_reply(id, res),
             NvimEvent::Lua(_) if self.ui_only => {
                 tracing::warn!("uzak Neovim'den gelen eklenti isteği yok sayıldı");
@@ -875,6 +927,11 @@ impl Session {
                         self.nvim_chan = Some(chan);
                         tracing::debug!(chan, "neovim kanal kimliği alındı");
                         if self.ui_only {
+                            if let Some(nvim) = &self.nvim
+                                && self.share_clipboard
+                            {
+                                install_remote_clipboard(nvim, chan);
+                            }
                             self.send_ui_attach();
                         } else {
                             self.send_attach_lua(chan);
@@ -970,9 +1027,12 @@ impl Session {
             let Some(env) = nvgui_nvim::lua::parse_env(entry) else {
                 continue;
             };
+            let isolated = map_get(entry, "isolated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             match kind {
                 "canvas" => self.create_canvas_surface(buf, argv, cwd, env),
-                "wayland" => self.spawn_wayland_surface(buf, argv, cwd, env),
+                "wayland" => self.spawn_wayland_surface(buf, argv, cwd, env, isolated),
                 other => tracing::debug!(kind = other, "snapshot'ta bilinmeyen surface türü"),
             }
         }
@@ -1012,8 +1072,9 @@ impl Session {
                 argv,
                 cwd,
                 env,
+                isolated,
             } => {
-                self.spawn_wayland_surface(buf, argv, cwd, env);
+                self.spawn_wayland_surface(buf, argv, cwd, env, isolated);
             }
             LuaEvent::CreateCanvas {
                 buf,
@@ -1028,6 +1089,7 @@ impl Session {
                 argv,
                 cwd,
                 env,
+                isolated,
             } => {
                 let Some(old) = self.table.surface_for_buf(buf) else {
                     return;
@@ -1049,7 +1111,7 @@ impl Session {
                 };
                 match kind {
                     SurfaceKind::Canvas => self.start_canvas(sref, buf, argv, cwd, env),
-                    SurfaceKind::Wayland => self.start_wayland(sref, buf, argv, cwd, env),
+                    SurfaceKind::Wayland => self.start_wayland(sref, buf, argv, cwd, env, isolated),
                 }
                 self.sync_surfaces();
                 self.mark_scene_dirty_or_rebuild();
@@ -1393,6 +1455,7 @@ impl Session {
         argv: Vec<String>,
         cwd: String,
         env: Environment,
+        isolated: bool,
     ) {
         let still = self.table.surface_for_buf(buf);
         // Donuk karenin sahibi süreç yoktur; yeni süreç hazır olana dek kare durur.
@@ -1404,7 +1467,7 @@ impl Session {
             self.stills.remove(&still);
             self.cover_with(sref, Some(still));
         }
-        self.start_wayland(sref, buf, argv, cwd, env);
+        self.start_wayland(sref, buf, argv, cwd, env, isolated);
     }
 
     fn start_wayland(
@@ -1414,6 +1477,7 @@ impl Session {
         argv: Vec<String>,
         cwd: String,
         env: Environment,
+        isolated: bool,
     ) {
         self.reports.begin(buf, &env);
         self.router.set_surface_kind(sref.id, SurfaceKind::Wayland);
@@ -1435,7 +1499,13 @@ impl Session {
         };
 
         if let Some(wl) = &self.wayland {
-            wl.send(WaylandCmd::Spawn(
+            // Yalıtım, istemci sokete bağlanıp seçim görmeden önce compositor'a ulaşmalı.
+            if isolated {
+                #[cfg(test)]
+                self.wayland_cmds_for_test.push(WaylandCmd::Isolate(sref));
+                wl.send(WaylandCmd::Isolate(sref));
+            }
+            let cmd = WaylandCmd::Spawn(
                 sref,
                 SpawnSpec {
                     argv: resolved_argv,
@@ -1443,7 +1513,10 @@ impl Session {
                     env: env.0,
                     size: spawn_size,
                 },
-            ));
+            );
+            #[cfg(test)]
+            self.wayland_cmds_for_test.push(cmd.clone());
+            wl.send(cmd);
         }
 
         self.wayland_meta.insert(
@@ -1628,6 +1701,9 @@ impl Session {
     }
 
     fn release_surface_resources(&mut self, sref: SurfaceRef) {
+        if self.private_target() == Some(sref) {
+            self.clear_private();
+        }
         self.stills.remove(&sref);
         self.drop_images(sref);
         if let Some(cover) = self.covers.remove(&sref) {
@@ -1860,6 +1936,18 @@ impl Session {
                         "Initializing",
                         size_info_value(meta.last_sent_size),
                     );
+                }
+            }
+            WaylandEvent::Data(d) => self.embedded_data(d),
+            WaylandEvent::DropRead(fd) => self.drop_read(fd),
+            WaylandEvent::AppId(sr, id) => {
+                if let Some(meta) = self.wayland_meta.get(&sr) {
+                    self.lua_data("app_id", vec![meta.buf.0.into(), id.into()])
+                }
+            }
+            WaylandEvent::Fullscreen(sr, on) => {
+                if let Some(meta) = self.wayland_meta.get(&sr) {
+                    self.lua_data("zoom", vec![meta.buf.0.into(), on.into()])
                 }
             }
             WaylandEvent::Mapped(sref) => {
@@ -2372,6 +2460,17 @@ impl Session {
                 if k.keysym.starts_with("Control_") {
                     self.current_modifiers.ctrl = k.pressed;
                 }
+                // winit yeni durumu tuş olayından sonra bildirir; bırakılan değiştirici
+                // sonraki fare olayına yapışmasın.
+                if !k.pressed {
+                    let mods = &mut self.current_modifiers;
+                    match k.evdev {
+                        42 | 54 => mods.shift = false,
+                        56 => mods.alt = false,
+                        125 | 126 => mods.logo = false,
+                        _ => {}
+                    }
+                }
             }
             PlatformEvent::Modifiers(m) => {
                 self.current_modifiers = *m;
@@ -2683,7 +2782,17 @@ impl Session {
                 Route::KeyboardFocus(focus) => {
                     // Compositor canvas'ları tanımaz; onların tuşları soketten gider.
                     let focus = focus.filter(|k| self.wayland_meta.contains_key(&k.owner));
+                    // Odak hedef dışına kaymadan önce özel teklifi kaldır.
+                    if self
+                        .private_target()
+                        .is_some_and(|target| focus.map(|k| k.owner) != Some(target))
+                    {
+                        self.clear_private();
+                    }
                     if let Some(wl) = &self.wayland {
+                        #[cfg(test)]
+                        self.wayland_cmds_for_test
+                            .push(WaylandCmd::KeyboardFocus(focus));
                         wl.send(WaylandCmd::KeyboardFocus(focus));
                     }
                 }
@@ -2758,9 +2867,20 @@ impl Session {
         let Some(nvim) = &self.nvim else {
             return;
         };
-        let row = local.y.max(0.0).floor() as u32;
-        let col = local.x.max(0.0).floor() as u32;
+        let mut row = local.y.max(0.0).floor() as u32;
+        let mut col = local.x.max(0.0).floor() as u32;
+        let mut grid = grid;
         let mods = self.current_modifiers;
+
+        if matches!(event, PointerEvent::Button { pressed: true, .. }) {
+            self.nvim_screen_drag = self.on_float_edge(grid, row, col);
+        }
+        let cell = self.renderer.cell_size();
+        if self.nvim_screen_drag && cell.width > 0 && cell.height > 0 {
+            grid = GridId(0);
+            row = (self.last_pointer_pos.y.max(0.0) / cell.height as f32) as u32;
+            col = (self.last_pointer_pos.x.max(0.0) / cell.width as f32) as u32;
+        }
 
         match event {
             PointerEvent::Button { button, pressed } => {
@@ -2861,6 +2981,21 @@ impl Session {
         {
             tracing::warn!(%err,"fare iletisi gönderilemedi");
         }
+    }
+
+    /// Yüzen grid'in en dış halkası mı (kenarlık varsa orasıdır).
+    fn on_float_edge(&self, grid: GridId, row: u32, col: u32) -> bool {
+        let floating = self
+            .published_grids
+            .placements
+            .get(&grid)
+            .is_some_and(|p| p.floating);
+        floating
+            && self
+                .published_grids
+                .grids
+                .get(&grid)
+                .is_some_and(|g| row == 0 || col == 0 || row + 1 >= g.height || col + 1 >= g.width)
     }
 
     fn handle_canvas_press(&mut self, target: ImageKey) {
@@ -3127,6 +3262,13 @@ impl Session {
             image_sizes: &self.image_sizes,
             passthrough,
         });
+        if let Some(win)=self.transfer.drag
+            && let Some(i)=self.scene.nodes.iter().position(|n|matches!(n.draw,Draw::Grid{grid,..} if self.published_grids.placements.get(&grid).and_then(|p|p.win)==Some(win))){
+            let mut border=self.scene.nodes[i].clone();
+            border.draw=Draw::Border{rgba:[1.0,136.0/255.0,0.0,1.0],width:2.0};
+            let at=i+1+self.scene.nodes[i+1..].iter().take_while(|n|!matches!(n.draw,Draw::Grid{..})).count();
+            self.scene.nodes.insert(at,border);
+        }
     }
 
     fn update_title(&mut self) {
@@ -3254,6 +3396,9 @@ impl Engine for Session {
             push(d);
         }
         if let Some(d) = self.router.escape_deadline() {
+            push(d);
+        }
+        if let Some(d) = self.private_deadline() {
             push(d);
         }
         if self.has_visible_wayland_callbacks() {

@@ -45,6 +45,13 @@ pub struct SpawnSpec {
 
 #[derive(Debug, Clone)]
 pub enum WaylandCmd {
+    Data(nvgui_core::clipboard::Data),
+    Paste(SurfaceRef, bool),
+    Drag(u64, ImageKey, Point),
+    EndDrag(bool),
+    Fullscreen(SurfaceRef, bool),
+    /// Uzak uygulama: seçimi alamaz, bırakma kabul etmez, kopyası dışarı bildirilmez.
+    Isolate(SurfaceRef),
     Spawn(SurfaceRef, SpawnSpec),
     Configure(SurfaceRef, Size),
     Visible(SurfaceRef, bool),
@@ -79,6 +86,10 @@ pub enum WaylandCmd {
 #[derive(Debug, Clone)]
 pub enum WaylandEvent {
     Started(SurfaceRef, u32, ProcessLog),
+    Data(nvgui_core::clipboard::Data),
+    DropRead(std::sync::Arc<std::os::fd::OwnedFd>),
+    AppId(SurfaceRef, String),
+    Fullscreen(SurfaceRef, bool),
     Mapped(SurfaceRef),
     /// Kök, alt yüzey ve popup yerleşimi (köke göre, alttan üste).
     Layout(SurfaceRef, Vec<(PartId, Rect)>),

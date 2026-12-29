@@ -8,12 +8,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
+use nvgui_core::clipboard::Data;
 use nvgui_core::frame::PixelLayout;
 use nvgui_core::geometry::PixelRect;
 use nvgui_core::input::PlatformEvent;
 use nvgui_host::{HostEvent, HostInput, apply_cursor, apply_fullscreen, keymap};
-use nvgui_ipc::present::{OutputLease, PresentClient, ToPresenter, ToServer};
+use nvgui_ipc::present::{OutputLease, PresentClient, ToPresenter, ToServer, is_write_timeout};
 use nvgui_ipc::shm::ShmRegion;
+use nvgui_ipc::transfer::Tunnel;
 use softbuffer::Rect;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -37,6 +39,10 @@ enum Link {
 }
 
 enum UserEvent {
+    /// Masaüstünün veri aygıtından.
+    Data(Data),
+    /// Aktarım iş parçacıklarında gönderilecek ileti var.
+    Transfer,
     Server(ToPresenter, Vec<ShmRegion>),
     /// Bağlantı koptu; `Closed` gelmediyse hata metni.
     Lost(String),
@@ -44,12 +50,129 @@ enum UserEvent {
     LayoutGroup(u32),
 }
 
+const MAX_PENDING_DAMAGE: usize = 256;
+
 struct Pending {
     lease: OutputLease,
     damage: Vec<PixelRect>,
 }
 
+struct TakenFrame {
+    messages: Vec<ToServer>,
+    damage: Option<Vec<PixelRect>>,
+    had_pending: bool,
+    error: Option<anyhow::Error>,
+}
+
+struct FrameState {
+    buffers: Option<(PixelLayout, Vec<ShmRegion>)>,
+    pending: Option<Pending>,
+    /// Son kare; pencere yeniden boyutlanınca yenisi gelene kadar gösterilir.
+    pixels: Vec<u8>,
+    pixels_size: (u32, u32),
+}
+
+fn merge_damage(mut prev: Vec<PixelRect>, next: Vec<PixelRect>) -> Vec<PixelRect> {
+    // Boş liste tüm yüzeyin yeniden çizilmesi demektir.
+    if prev.is_empty() || next.is_empty() {
+        return Vec::new();
+    }
+    prev.extend(next);
+    if prev.len() > MAX_PENDING_DAMAGE {
+        return Vec::new();
+    }
+    prev
+}
+
+impl FrameState {
+    fn new() -> Self {
+        Self {
+            buffers: None,
+            pending: None,
+            pixels: Vec::new(),
+            pixels_size: (0, 0),
+        }
+    }
+
+    fn on_buffers(&mut self, layout: PixelLayout, regions: Vec<ShmRegion>) -> Vec<ToServer> {
+        self.buffers = Some((layout, regions));
+        // Yeni tampon kümesi eski bekleyen karenin slotunu geçersiz kılar.
+        match self.pending.take() {
+            Some(old) => vec![ToServer::Release(old.lease), ToServer::FrameDone],
+            None => Vec::new(),
+        }
+    }
+
+    fn on_frame(&mut self, lease: OutputLease, damage: Vec<PixelRect>) -> Option<ToServer> {
+        let (release, damage) = match self.pending.take() {
+            Some(prev) => (
+                Some(ToServer::Release(prev.lease)),
+                merge_damage(prev.damage, damage),
+            ),
+            None => (None, damage),
+        };
+        self.pending = Some(Pending { lease, damage });
+        release
+    }
+
+    /// Bekleyen kareyi oturumun belleğinden alır; okunamasa da slotu ve çizim ritmini serbest bırakır.
+    fn take_pending(&mut self) -> TakenFrame {
+        let Some(Pending { lease, damage }) = self.pending.take() else {
+            return TakenFrame {
+                messages: Vec::new(),
+                damage: None,
+                had_pending: false,
+                error: None,
+            };
+        };
+        let Some((layout, regions)) = self.buffers.as_ref() else {
+            tracing::warn!(slot = lease.slot, "tampon yokken kare geldi");
+            return TakenFrame {
+                messages: vec![ToServer::Release(lease)],
+                damage: None,
+                had_pending: true,
+                error: None,
+            };
+        };
+        let Some(region) = regions.get(lease.slot as usize) else {
+            tracing::warn!(slot = lease.slot, "geçersiz kare tamponu");
+            return TakenFrame {
+                messages: vec![ToServer::Release(lease)],
+                damage: None,
+                had_pending: true,
+                error: None,
+            };
+        };
+        self.pixels.resize(region.len(), 0);
+        self.pixels_size = (layout.width, layout.height);
+        if let Err(err) = region.copy_to(&mut self.pixels) {
+            return TakenFrame {
+                messages: Vec::new(),
+                damage: None,
+                had_pending: true,
+                error: Some(err.into()),
+            };
+        }
+        TakenFrame {
+            messages: vec![ToServer::Release(lease)],
+            damage: Some(damage),
+            had_pending: true,
+            error: None,
+        }
+    }
+}
+
+/// Uzak sunucuda çalışan pencere (waypipe) masaüstü panosunu yalnızca izinle paylaşır.
+/// Köprüyle açılan pencere bu bilgisayardadır; izin denetimi köprüdedir.
+fn shares_clipboard(flag: bool, ssh: bool, display: &str) -> bool {
+    flag || (!ssh && !display.contains("waypipe"))
+}
+
 struct App {
+    device: Option<nvgui_host::data_device::Device>,
+    share: bool,
+    tunnel: Tunnel,
+    proxy: winit::event_loop::EventLoopProxy<UserEvent>,
     client: PresentClient,
     context: softbuffer::Context<OwnedDisplayHandle>,
     window: Option<Arc<Window>>,
@@ -57,21 +180,31 @@ struct App {
     input: HostInput,
     ime_allowed: bool,
     keymap: Option<String>,
-    buffers: Option<(PixelLayout, Vec<ShmRegion>)>,
-    pending: Option<Pending>,
-    /// Son kare; pencere yeniden boyutlanınca yenisi gelene kadar gösterilir.
-    pixels: Vec<u8>,
-    pixels_size: (u32, u32),
+    frames: FrameState,
     link: Link,
     fullscreen: bool,
     outcome: Result<()>,
 }
 
 impl App {
-    /// Yazma hatasında çıkılmaz: nedeni (devralındı, oturum bitti) okuyucu thread bildirir.
-    fn send(&self, msg: &ToServer) {
+    /// Yazma hatasında (kopma) çıkılmaz: nedeni (devralındı, oturum bitti) okuyucu thread bildirir.
+    /// Zaman aşımında sunucu okumuyor demektir ve çerçeve yarım kalmış olabilir.
+    fn send(&mut self, event_loop: &ActiveEventLoop, msg: &ToServer) -> bool {
         if let Err(err) = self.client.send(msg) {
+            if is_write_timeout(&err) {
+                self.fail(event_loop, anyhow!("oturuma yazılamadı: {err}"));
+                return false;
+            }
             tracing::debug!(error = %err, "oturuma yazılamadı");
+        }
+        true
+    }
+
+    fn flush_transfer(&mut self, event_loop: &ActiveEventLoop) {
+        while let Some(wire) = self.tunnel.pop() {
+            if !self.send(event_loop, &ToServer::Data(wire)) {
+                return;
+            }
         }
     }
 
@@ -80,12 +213,23 @@ impl App {
         if let Err(err) = self.client.attach(self.input.size(), self.input.scale()) {
             return self.fail(event_loop, err.into());
         }
-        if let Some(text) = self.keymap.take() {
-            self.send(&ToServer::Keymap(text));
+        if let Some(window) = &self.window {
+            let proxy = self.proxy.clone();
+            self.device =
+                nvgui_host::data_device::Device::start(window.clone(), self.share, move |data| {
+                    let _ = proxy.send_event(UserEvent::Data(data));
+                });
         }
-        self.send(&ToServer::LayoutGroup(self.input.group()));
+        if let Some(text) = self.keymap.take()
+            && !self.send(event_loop, &ToServer::Keymap(text))
+        {
+            return;
+        }
+        if !self.send(event_loop, &ToServer::LayoutGroup(self.input.group())) {
+            return;
+        }
         if self.window.as_ref().is_some_and(|w| w.has_focus()) {
-            self.send(&ToServer::Input(PlatformEvent::Focus(true)));
+            self.send(event_loop, &ToServer::Input(PlatformEvent::Focus(true)));
         }
     }
 
@@ -101,12 +245,30 @@ impl App {
         regions: Vec<ShmRegion>,
     ) {
         match msg {
+            ToPresenter::Data(wire) => {
+                if let Some(data) = self.tunnel.receive(wire)
+                    && let Some(device) = &self.device
+                {
+                    device.send(data);
+                }
+                self.flush_transfer(event_loop);
+            }
             ToPresenter::Attached { connection, .. } => {
                 tracing::info!(connection, "oturuma bağlanıldı");
             }
-            ToPresenter::Buffers { layout, .. } => self.buffers = Some((layout, regions)),
+            ToPresenter::Buffers { layout, .. } => {
+                for msg in self.frames.on_buffers(layout, regions) {
+                    if !self.send(event_loop, &msg) {
+                        return;
+                    }
+                }
+            }
             ToPresenter::Frame { lease, damage } => {
-                self.pending = Some(Pending { lease, damage });
+                if let Some(release) = self.frames.on_frame(lease, damage)
+                    && !self.send(event_loop, &release)
+                {
+                    return;
+                }
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -139,30 +301,23 @@ impl App {
         }
     }
 
-    /// Bekleyen kareyi oturumun belleğinden alır ve slotu geri verir.
-    fn take_pending(&mut self, event_loop: &ActiveEventLoop) -> Option<Vec<PixelRect>> {
-        let Pending { lease, damage } = self.pending.take()?;
-        let (layout, regions) = self.buffers.as_ref()?;
-        let region = regions.get(lease.slot as usize)?;
-        self.pixels.resize(region.len(), 0);
-        self.pixels_size = (layout.width, layout.height);
-        if let Err(err) = region.copy_to(&mut self.pixels) {
-            self.fail(event_loop, err.into());
-            return None;
-        }
-        self.send(&ToServer::Release(lease));
-        Some(damage)
-    }
-
     fn draw(&mut self, event_loop: &ActiveEventLoop) {
-        let damage = self.take_pending(event_loop);
-        let got_frame = damage.is_some();
-        if let Err(err) = self.blit(damage.as_deref()) {
+        let taken = self.frames.take_pending();
+        for msg in taken.messages {
+            if !self.send(event_loop, &msg) {
+                return;
+            }
+        }
+        if let Some(err) = taken.error {
             self.fail(event_loop, err);
             return;
         }
-        if got_frame {
-            self.send(&ToServer::FrameDone);
+        if let Err(err) = self.blit(taken.damage.as_deref()) {
+            self.fail(event_loop, err);
+            return;
+        }
+        if taken.had_pending {
+            self.send(event_loop, &ToServer::FrameDone);
         }
     }
 
@@ -179,14 +334,14 @@ impl App {
         let err = |e: softbuffer::SoftBufferError| anyhow!("pencereye çizilemedi: {e}");
         surface.resize(w, h).map_err(err)?;
         let mut buffer = surface.buffer_mut().map_err(err)?;
-        let (sw, sh) = self.pixels_size;
+        let (sw, sh) = self.frames.pixels_size;
         let cols = sw.min(size.width) as usize;
         let rows = sh.min(size.height) as usize;
         if (sw, sh) != (size.width, size.height) {
             buffer.fill(0);
         }
         for y in 0..rows {
-            let src = &self.pixels[y * sw as usize * 4..][..cols * 4];
+            let src = &self.frames.pixels[y * sw as usize * 4..][..cols * 4];
             let dst = &mut buffer[y * size.width as usize..][..cols];
             for (out, px) in dst.iter_mut().zip(src.chunks_exact(4)) {
                 *out = u32::from_le_bytes([px[0], px[1], px[2], 0]);
@@ -261,6 +416,11 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Data(data) => {
+                self.tunnel.send(data);
+                self.flush_transfer(event_loop);
+            }
+            UserEvent::Transfer => self.flush_transfer(event_loop),
             UserEvent::Server(msg, regions) => self.handle_server(event_loop, msg, regions),
             UserEvent::Lost(reason) => {
                 self.fail(event_loop, anyhow!("oturum bağlantısı koptu: {reason}"));
@@ -268,7 +428,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Keymap(text) => {
                 self.input.set_keymap(&text);
                 if self.link == Link::Attached {
-                    self.send(&ToServer::Keymap(text));
+                    self.send(event_loop, &ToServer::Keymap(text));
                 } else {
                     self.keymap = Some(text);
                 }
@@ -276,7 +436,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::LayoutGroup(group) => {
                 self.input.set_group(group);
                 if self.link == Link::Attached {
-                    self.send(&ToServer::LayoutGroup(self.input.group()));
+                    self.send(event_loop, &ToServer::LayoutGroup(self.input.group()));
                 }
             }
         }
@@ -297,14 +457,16 @@ impl ApplicationHandler<UserEvent> for App {
             let msg = match ev {
                 // Pencereyi kapatmak yalnızca ayrılmaktır; oturum yaşar.
                 HostEvent::Platform(PlatformEvent::CloseRequested) => {
-                    self.send(&ToServer::Detach);
-                    return event_loop.exit();
+                    if self.send(event_loop, &ToServer::Detach) {
+                        event_loop.exit();
+                    }
+                    return;
                 }
                 HostEvent::Platform(ev) => ToServer::Input(ev),
                 HostEvent::LayoutGroup(group) => ToServer::LayoutGroup(group),
             };
-            if self.link == Link::Attached {
-                self.send(&msg);
+            if self.link == Link::Attached && !self.send(event_loop, &msg) {
+                return;
             }
         }
         if let (Link::Settling(_), WindowEvent::Resized(_)) = (self.link, &event) {
@@ -313,7 +475,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-fn run(socket: &Path, fullscreen: bool) -> Result<()> {
+fn run(socket: &Path, fullscreen: bool, share: bool) -> Result<()> {
     let client = PresentClient::connect(socket).context("oturuma bağlanılamadı")?;
     let reader = client.try_clone()?;
     let event_loop = EventLoop::<UserEvent>::with_user_event()
@@ -350,6 +512,17 @@ fn run(socket: &Path, fullscreen: bool) -> Result<()> {
     let context = softbuffer::Context::new(event_loop.owned_display_handle())
         .map_err(|e| anyhow!("ekran bağlantısı kurulamadı: {e}"))?;
     let mut app = App {
+        device: None,
+        share,
+        tunnel: Tunnel::new(false, {
+            let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+            Arc::new(move || {
+                if let Ok(proxy) = proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::Transfer);
+                }
+            })
+        }),
+        proxy: event_loop.create_proxy(),
         client,
         context,
         window: None,
@@ -357,10 +530,7 @@ fn run(socket: &Path, fullscreen: bool) -> Result<()> {
         input: HostInput::new(initial.keymap.as_deref(), initial.group),
         ime_allowed: false,
         keymap: initial.keymap,
-        buffers: None,
-        pending: None,
-        pixels: Vec::new(),
-        pixels_size: (0, 0),
+        frames: FrameState::new(),
         link: Link::Unmapped,
         fullscreen,
         outcome: Ok(()),
@@ -388,14 +558,27 @@ fn refused_help(reason: &str, socket: &Path) -> Option<String> {
 fn main() -> ExitCode {
     nvgui_host::init_tracing();
     let mut args = std::env::args_os().skip(1).peekable();
-    let fullscreen = args.next_if(|arg| arg == "--fullscreen").is_some();
+    let (mut fullscreen, mut clipboard) = (false, false);
+    while let Some(arg) = args.peek().and_then(|s| s.to_str()) {
+        match arg {
+            "--fullscreen" => fullscreen = true,
+            "--clipboard" => clipboard = true,
+            _ => break,
+        }
+        args.next();
+    }
     let (Some(socket), None) = (args.next().map(PathBuf::from), args.next()) else {
         eprintln!(
-            "Kullanım: nvgui-present [--fullscreen] <oturum soketi>  (genelde `nvgui --session <ad>` başlatır)"
+            "Kullanım: nvgui-present [--fullscreen] [--clipboard] <oturum soketi>  (genelde `nvgui --session <ad>` başlatır)"
         );
         return ExitCode::FAILURE;
     };
-    match run(&socket, fullscreen) {
+    let share = shares_clipboard(
+        clipboard,
+        std::env::var_os("SSH_CONNECTION").is_some(),
+        &std::env::var("WAYLAND_DISPLAY").unwrap_or_default(),
+    );
+    match run(&socket, fullscreen, share) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("nvgui-present: {err:#}");
@@ -412,10 +595,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remote_window_shares_clipboard_only_with_permission() {
+        assert!(shares_clipboard(false, false, "wayland-0"));
+        assert!(!shares_clipboard(false, true, "wayland-0"));
+        assert!(!shares_clipboard(false, false, "wayland-waypipe-1"));
+        assert!(shares_clipboard(true, true, "wayland-waypipe-1"));
+    }
+
+    #[test]
     fn version_mismatch_names_the_session() {
         let socket = Path::new("/x/sessions/is/present.sock");
         let help = refused_help("protokol sürümü uyuşmuyor: sunucu 1, pencere 2", socket);
         assert!(help.unwrap().contains("nvgui --session is --tty"));
         assert!(refused_help("oturum başka bir pencerede açıldı", socket).is_none());
+    }
+
+    fn test_layout(width: u32, height: u32) -> PixelLayout {
+        use nvgui_core::frame::{AlphaMode, PixelFormat};
+        PixelLayout {
+            width,
+            height,
+            stride: width * 4,
+            format: PixelFormat::Bgrx8,
+            alpha: AlphaMode::Opaque,
+        }
+    }
+
+    fn test_lease(slot: u32, seq: u64) -> OutputLease {
+        OutputLease {
+            connection: 1,
+            slot,
+            seq,
+        }
+    }
+
+    fn test_rect(x: u32, y: u32, width: u32, height: u32) -> PixelRect {
+        PixelRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn coalesced_frames_release_superseded_lease_and_merge_damage() {
+        let mut r0 = ShmRegion::create_writable(c"nvgui-test", 16).unwrap();
+        let mut r1 = ShmRegion::create_writable(c"nvgui-test", 16).unwrap();
+        r0.as_mut_slice().unwrap().fill(1);
+        r1.as_mut_slice().unwrap().fill(2);
+
+        let mut frames = FrameState::new();
+        assert!(
+            frames
+                .on_buffers(test_layout(2, 2), vec![r0, r1])
+                .is_empty()
+        );
+        let l0 = test_lease(0, 1);
+        let l1 = test_lease(1, 2);
+        let d0 = test_rect(0, 0, 1, 1);
+        let d1 = test_rect(1, 1, 1, 1);
+        assert_eq!(frames.on_frame(l0, vec![d0]), None);
+        assert_eq!(frames.on_frame(l1, vec![d1]), Some(ToServer::Release(l0)));
+
+        let taken = frames.take_pending();
+        assert!(taken.error.is_none());
+        assert!(taken.had_pending);
+        assert_eq!(taken.messages, vec![ToServer::Release(l1)]);
+        assert_eq!(taken.damage, Some(vec![d0, d1]));
+        assert_eq!(frames.pixels, vec![2; 16]);
+
+        assert!(merge_damage(Vec::new(), vec![d0]).is_empty());
+        assert!(merge_damage(vec![d0], Vec::new()).is_empty());
+        let many = vec![d0; MAX_PENDING_DAMAGE];
+        assert!(merge_damage(many, vec![d1]).is_empty());
+    }
+
+    #[test]
+    fn new_buffers_release_stale_pending_frame_and_finish_it() {
+        let r0 = ShmRegion::create_writable(c"nvgui-test", 16).unwrap();
+        let r1 = ShmRegion::create_writable(c"nvgui-test", 64).unwrap();
+        let mut frames = FrameState::new();
+        assert!(frames.on_buffers(test_layout(2, 2), vec![r0]).is_empty());
+        let l0 = test_lease(0, 1);
+        assert_eq!(frames.on_frame(l0, vec![test_rect(0, 0, 2, 2)]), None);
+
+        let msgs = frames.on_buffers(test_layout(4, 4), vec![r1]);
+        assert_eq!(msgs, vec![ToServer::Release(l0), ToServer::FrameDone]);
+        let taken = frames.take_pending();
+        assert!(!taken.had_pending);
+        assert!(taken.messages.is_empty());
+        assert!(taken.damage.is_none());
+    }
+
+    #[test]
+    fn unusable_pending_frame_still_releases_lease_and_completes() {
+        let mut frames = FrameState::new();
+        let l0 = test_lease(0, 1);
+        assert_eq!(frames.on_frame(l0, vec![test_rect(0, 0, 1, 1)]), None);
+        let taken = frames.take_pending();
+        assert!(taken.error.is_none());
+        assert!(taken.had_pending);
+        assert_eq!(taken.messages, vec![ToServer::Release(l0)]);
+        assert!(taken.damage.is_none());
+
+        let r0 = ShmRegion::create_writable(c"nvgui-test", 16).unwrap();
+        assert!(frames.on_buffers(test_layout(2, 2), vec![r0]).is_empty());
+        let l_oob = test_lease(5, 2);
+        assert_eq!(frames.on_frame(l_oob, vec![test_rect(0, 0, 1, 1)]), None);
+        let taken = frames.take_pending();
+        assert!(taken.error.is_none());
+        assert!(taken.had_pending);
+        assert_eq!(taken.messages, vec![ToServer::Release(l_oob)]);
+        assert!(taken.damage.is_none());
     }
 }

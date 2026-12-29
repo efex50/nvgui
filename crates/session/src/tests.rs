@@ -1,10 +1,12 @@
 use std::fs;
+use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use nvgui_core::clipboard::{Data, Pipe};
 use nvgui_core::frame::{
     AlphaMode, BufferLease, CpuFrame, DmabufFrame, DmabufImage, PixelFormat, PixelLayout,
 };
@@ -13,7 +15,7 @@ use nvgui_core::id::{BufId, ImageKey, PartId, SurfaceRef};
 use nvgui_core::input::{InputMode, KeyEvent, Modifiers, PlatformEvent, PointerEvent};
 use nvgui_core::scene::Draw;
 use nvgui_core::surface::SurfaceState;
-use nvgui_core::ui::{Cell, InputConfig, LuaEvent, UiOp};
+use nvgui_core::ui::{Cell, Environment, InputConfig, LuaEvent, UiOp};
 use nvgui_ipc::server::CanvasEvent;
 use nvgui_nvim::{Endpoint, NvimEvent};
 use nvgui_wayland::{WaylandCmd, WaylandEvent};
@@ -1134,6 +1136,196 @@ fn stats_cost_nothing_while_closed_and_split_hidden_surfaces() {
     assert_eq!(redraws, 0, "kapalı panel yeniden çizdiriyor");
 }
 
+fn orange_pixels(session: &mut Session) -> usize {
+    render_rgba(session)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 240 && p[1].abs_diff(136) < 12 && p[2] < 12)
+        .count()
+}
+
+fn accepts(session: &mut Session) -> Vec<(u64, bool)> {
+    std::iter::from_fn(|| session.take_data())
+        .filter_map(|d| match d {
+            Data::Accept(id, yes) => Some((id, yes)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn drop_list(session: &mut Session, list: &str) {
+    let (read, mut write) = std::io::pipe().expect("boru");
+    write.write_all(list.as_bytes()).expect("liste");
+    drop(write);
+    session.desktop_data(Data::Drop(OwnedFd::from(read).into()));
+}
+
+#[test]
+fn file_drag_highlights_the_target_window_and_opens_there() {
+    let (mut session, tmp) = new_test_session("drag");
+    wait_ready_ui(&mut session);
+    let marker = tmp.path().join("durum");
+    session.exec_lua_for_test(&format!(
+        "vim.cmd('vsplit') vim.cmd('wincmd l') vim.api.nvim_buf_set_lines(0,0,-1,false,{{'SAG'}}) \
+         vim.cmd('enew') vim.cmd('wincmd h') vim.fn.writefile({{}}, {})",
+        lua_path(&marker)
+    ));
+    pump_until(&mut session, TIMEOUT, |s| {
+        marker.exists() && s.published_grids().placements.len() >= 2
+    });
+    // Ölçek 1: fiziksel ve mantıksal nokta aynı.
+    let right = Point {
+        x: OUTPUT.width as f32 * 0.75,
+        y: 100.0,
+    };
+    let outside = Point {
+        x: 10.0,
+        y: OUTPUT.height as f32 - 2.0,
+    };
+    assert_eq!(orange_pixels(&mut session), 0);
+
+    session.desktop_data(Data::Drag(1, right));
+    assert_eq!(accepts(&mut session), [(1, true)]);
+    assert!(orange_pixels(&mut session) > 200, "hedef vurgulanmadı");
+    session.desktop_data(Data::Leave);
+    assert_eq!(orange_pixels(&mut session), 0, "iptalde vurgu kalmaz");
+    session.desktop_data(Data::Drag(2, right));
+    session.desktop_data(Data::Drag(3, outside));
+    assert_eq!(accepts(&mut session), [(2, true), (3, false)]);
+    assert_eq!(orange_pixels(&mut session), 0);
+
+    let file = tmp.path().join("bırakılan ğ.txt");
+    fs::write(&file, "BIRAKILAN-İÇERİK\n").expect("dosya");
+    let uri = format!(
+        "file://{}\r\n",
+        file.display()
+            .to_string()
+            .bytes()
+            .map(|b| if b.is_ascii_alphanumeric() || b"/-._".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            })
+            .collect::<String>()
+    );
+    session.desktop_data(Data::Drag(4, right));
+    drop_list(&mut session, &uri);
+    assert_eq!(orange_pixels(&mut session), 0);
+    let result = tmp.path().join("sonuc");
+    pump_until(&mut session, TIMEOUT, |s| {
+        has_grid_text(s, "BIRAKILAN-İÇERİK")
+    });
+    session.exec_lua_for_test(&format!(
+        "local w = vim.fn.win_getid(vim.fn.winnr('$')) \
+         vim.fn.writefile({{vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)), tostring(vim.api.nvim_get_current_win()==w)}}, {})",
+        lua_path(&result)
+    ));
+    pump_until(&mut session, TIMEOUT, |_| {
+        fs::read_to_string(&result).is_ok_and(|s| s.lines().count() == 2)
+    });
+    let got = fs::read_to_string(&result).expect("sonuç");
+    assert_eq!(got, format!("{}\ntrue\n", file.display()), "sağ pencere");
+
+    // Bozuk liste açılmaz, vurgu da kalmaz.
+    session.desktop_data(Data::Drag(5, right));
+    drop_list(&mut session, "file:///a%00b\r\n");
+    pump_until(&mut session, TIMEOUT, |s| {
+        has_grid_text(s, "geçersiz dosya")
+    });
+    assert_eq!(orange_pixels(&mut session), 0);
+}
+
+#[test]
+fn neovim_register_and_desktop_clipboard_round_trip() {
+    let (mut session, tmp) = new_test_session("clip");
+    wait_ready_ui(&mut session);
+    let result = tmp.path().join("sonuc");
+    let ready = tmp.path().join("hazir");
+    session.exec_lua_for_test(&format!(
+        "vim.wait(5000, function() return vim.g.clipboard ~= nil end) \
+         vim.fn.writefile({{vim.g.clipboard.name}}, {})",
+        lua_path(&ready)
+    ));
+    pump_until(&mut session, TIMEOUT, |_| ready.exists());
+
+    // Neovim `"+y` -> masaüstü.
+    session.exec_lua_for_test("vim.fn.setreg('+', {'çay ğ 🙂', 'iki'}, 'V')");
+    let mut offered = None;
+    let deadline = Instant::now() + TIMEOUT;
+    while offered.is_none() {
+        session.pump();
+        while let Some(d) = session.take_data() {
+            if let Data::Offer(id, mimes) = d {
+                offered = Some((id, mimes));
+            }
+        }
+        assert!(Instant::now() < deadline, "pano bildirilmedi");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (id, mimes) = offered.expect("teklif");
+    assert!(mimes.iter().any(|m| m == "text/plain;charset=utf-8"));
+    let (mut read, write) = std::io::pipe().expect("boru");
+    session.desktop_data(Data::Read(
+        id,
+        "text/plain".into(),
+        OwnedFd::from(write).into(),
+    ));
+    let mut got = String::new();
+    read.read_to_string(&mut got).expect("içerik");
+    assert_eq!(got, "çay ğ 🙂\niki\n");
+
+    // Masaüstü -> Neovim: içerik ancak yapıştırınca istenir.
+    session.desktop_data(Data::Offer(7, vec!["UTF8_STRING".into()]));
+    assert!(session.take_data().is_none(), "yankı yok, erken okuma yok");
+    for answer in [true, false] {
+        let _ = fs::remove_file(&result);
+        session.exec_lua_for_test(&format!(
+            "vim.fn.writefile({{vim.fn.getreg('+')}}, {}, 'b')",
+            lua_path(&result)
+        ));
+        let mut held = Vec::new();
+        let start = Instant::now();
+        while fs::read(&result).map_or(true, |b| b.is_empty()) {
+            session.pump();
+            while let Some(d) = session.take_data() {
+                let Data::Read(7, mime, Pipe(Some(fd))) = d else {
+                    panic!("beklenmeyen: {d:?}");
+                };
+                assert_eq!(mime, "UTF8_STRING");
+                if answer {
+                    std::fs::File::from(fd.try_clone().expect("fd"))
+                        .write_all("masaüstü metni".as_bytes())
+                        .expect("yaz");
+                } else {
+                    // Takılı kaynak: boru açık kalır, yanıt gelmez.
+                    held.push(fd);
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "Neovim kilitlendi"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let got = fs::read_to_string(&result).expect("sonuç");
+        if answer {
+            assert_eq!(got, "masaüstü metni");
+        } else {
+            // writefile satır sonunu NUL yazar.
+            assert_eq!(
+                got.replace('\0', "\n"),
+                "çay ğ 🙂\niki\n",
+                "son bilinen değer"
+            );
+        }
+    }
+}
+
+fn lua_path(path: &Path) -> String {
+    lua_quote(path.to_str().expect("UTF-8 yol"))
+}
+
 fn test_cpu_frame(owner: SurfaceRef, seq: u64, valid: bool) -> CpuFrame {
     let layout = PixelLayout {
         width: 2,
@@ -1993,4 +2185,326 @@ fn v2_canvas_pointer_and_scroll_use_updated_modifiers_after_focus_loss() {
             && !s.has_closing_producers_for_test()
             && !s.has_pending_disconnects_for_test()
     });
+}
+
+fn rmpv_map(pairs: Vec<(&str, rmpv::Value)>) -> rmpv::Value {
+    rmpv::Value::Map(
+        pairs
+            .into_iter()
+            .map(|(k, v)| (rmpv::Value::from(k), v))
+            .collect(),
+    )
+}
+
+fn read_pipe_timeout(mut read: std::io::PipeReader) -> Vec<u8> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let res = read.read_to_end(&mut out).map(|_| out);
+        let _ = tx.send(res);
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("pano borusu zaman aşımı")
+        .expect("pano borusu okunamadı")
+}
+
+fn offer_seq(cmds: &[WaylandCmd]) -> Option<u64> {
+    cmds.iter().find_map(|cmd| match cmd {
+        WaylandCmd::Data(Data::Offer(seq, _)) => Some(*seq),
+        _ => None,
+    })
+}
+
+fn assert_isolate_before_spawn(cmds: &[WaylandCmd], sref: SurfaceRef, label: &str) {
+    let isolate = cmds
+        .iter()
+        .position(|c| matches!(c, WaylandCmd::Isolate(s) if *s == sref))
+        .unwrap_or_else(|| panic!("{label}: Isolate gönderilmedi: {cmds:?}"));
+    let spawn = cmds
+        .iter()
+        .position(|c| matches!(c, WaylandCmd::Spawn(s, _) if *s == sref))
+        .unwrap_or_else(|| panic!("{label}: Spawn gönderilmedi: {cmds:?}"));
+    assert!(
+        isolate < spawn,
+        "{label}: Isolate ({isolate}) Spawn ({spawn}) öncesi değil: {cmds:?}"
+    );
+}
+
+#[test]
+fn isolated_precedes_spawn_for_snapshot_spawn_and_restart() {
+    let (mut session, _tmp) = new_test_session("bulgu3-isolate");
+    wait_ready_ui(&mut session);
+    session.take_wayland_cmds_for_test();
+
+    // 1) attach snapshot yolu
+    let snapshot = rmpv_map(vec![(
+        "surfaces",
+        rmpv::Value::Array(vec![rmpv_map(vec![
+            ("buf", rmpv::Value::from(101i64)),
+            ("kind", rmpv::Value::from("wayland")),
+            (
+                "argv",
+                rmpv::Value::Array(vec![rmpv::Value::from("sleep"), rmpv::Value::from("30")]),
+            ),
+            ("cwd", rmpv::Value::from("")),
+            ("isolated", rmpv::Value::from(true)),
+        ])]),
+    )]);
+    session.apply_attach_snapshot_for_test(&snapshot);
+    let s1 = session
+        .table()
+        .surface_for_buf(BufId(101))
+        .expect("snapshot yüzeyi");
+    assert_isolate_before_spawn(&session.take_wayland_cmds_for_test(), s1, "snapshot");
+
+    // 2) SpawnWayland yolu
+    session.lua_event_for_test(LuaEvent::SpawnWayland {
+        buf: BufId(102),
+        argv: vec!["sleep".into(), "30".into()],
+        cwd: String::new(),
+        env: Environment::default(),
+        isolated: true,
+    });
+    let s2 = session
+        .table()
+        .surface_for_buf(BufId(102))
+        .expect("spawn yüzeyi");
+    assert_isolate_before_spawn(&session.take_wayland_cmds_for_test(), s2, "spawn_wayland");
+
+    // 3) Restart yolu
+    session.lua_event_for_test(LuaEvent::Restart {
+        buf: BufId(102),
+        argv: vec!["sleep".into(), "30".into()],
+        cwd: String::new(),
+        env: Environment::default(),
+        isolated: true,
+    });
+    let s2_new = session
+        .table()
+        .surface_for_buf(BufId(102))
+        .expect("restart yüzeyi");
+    assert_ne!(s2_new, s2);
+    assert_isolate_before_spawn(&session.take_wayland_cmds_for_test(), s2_new, "restart");
+
+    // 4) Yalıtımsız yüzeyde Isolate gönderilmez.
+    session.lua_event_for_test(LuaEvent::SpawnWayland {
+        buf: BufId(103),
+        argv: vec!["sleep".into(), "30".into()],
+        cwd: String::new(),
+        env: Environment::default(),
+        isolated: false,
+    });
+    let s3 = session
+        .table()
+        .surface_for_buf(BufId(103))
+        .expect("normal yüzey");
+    let cmds = session.take_wayland_cmds_for_test();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, WaylandCmd::Spawn(s, _) if *s == s3))
+    );
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Isolate(s) if *s == s3))
+    );
+}
+
+#[test]
+fn private_paste_survives_rereads_and_restores_selection() {
+    let (mut session, _tmp) = new_test_session("bulgu4-single");
+    wait_ready_ui(&mut session);
+    session.lua_event_for_test(LuaEvent::SpawnWayland {
+        buf: BufId(201),
+        argv: vec!["sleep".into(), "30".into()],
+        cwd: String::new(),
+        env: Environment::default(),
+        isolated: false,
+    });
+    let sref_a = session
+        .table()
+        .surface_for_buf(BufId(201))
+        .expect("yüzey A");
+    session.take_wayland_cmds_for_test();
+
+    // Önce yerel bir seçim konulsun; paste sonrası geri yüklenmeli.
+    session.transfer_command_for_test(rmpv_map(vec![
+        ("op", rmpv::Value::from("copy")),
+        ("text", rmpv::Value::Binary(b"eski-pano".to_vec())),
+    ]));
+    let prev_seq = offer_seq(&session.take_wayland_cmds_for_test()).expect("önceki teklif");
+
+    let expected = "ağaç ŞİĞÜÖÇ ıi\nikinci \"satır\" `x`\n";
+    session.transfer_command_for_test(rmpv_map(vec![
+        ("op", rmpv::Value::from("paste")),
+        ("buf", rmpv::Value::from(201i64)),
+        ("text", rmpv::Value::Binary(expected.as_bytes().to_vec())),
+    ]));
+    let cmds = session.take_wayland_cmds_for_test();
+    let paste_seq = offer_seq(&cmds).expect("paste teklifi");
+    assert_ne!(paste_seq, prev_seq);
+    assert!(session.next_deadline().is_some());
+    let offer_pos = cmds
+        .iter()
+        .position(|c| matches!(c, WaylandCmd::Data(Data::Offer(s, _)) if *s == paste_seq))
+        .expect("teklif konumu");
+    let focus_pos = cmds
+        .iter()
+        .position(|c| matches!(c, WaylandCmd::KeyboardFocus(Some(k)) if k.owner == sref_a))
+        .expect("odak konumu");
+    let paste_pos = cmds
+        .iter()
+        .position(|c| matches!(c, WaylandCmd::Paste(s, _) if *s == sref_a))
+        .expect("paste konumu");
+    assert!(focus_pos < offer_pos && offer_pos < paste_pos);
+
+    // KWrite panoya önce bakar, yapıştırırken yeniden okur.
+    for _ in 0..2 {
+        let (r1, w1) = std::io::pipe().expect("boru 1");
+        session.embedded_data_for_test(Data::Read(
+            paste_seq,
+            "text/plain;charset=utf-8".into(),
+            OwnedFd::from(w1).into(),
+        ));
+        assert_eq!(read_pipe_timeout(r1), expected.as_bytes());
+    }
+    session.expire_private_for_test();
+    session.pump();
+    let after = session.take_wayland_cmds_for_test();
+    assert!(
+        after
+            .iter()
+            .any(|c| matches!(c, WaylandCmd::Data(Data::Offer(s, _)) if *s == prev_seq)),
+        "önceki seçim geri yüklenmedi: {after:?}"
+    );
+
+    // Süresi dolan teklif boş kapanır.
+    let (r2, w2) = std::io::pipe().expect("boru 2");
+    session.embedded_data_for_test(Data::Read(
+        paste_seq,
+        "text/plain;charset=utf-8".into(),
+        OwnedFd::from(w2).into(),
+    ));
+    assert!(read_pipe_timeout(r2).is_empty());
+}
+
+#[test]
+fn private_paste_cleared_before_focus_change_and_on_expiry() {
+    let (mut session, _tmp) = new_test_session("bulgu4-focus-ttl");
+    wait_ready_ui(&mut session);
+    for buf in [211i64, 212i64] {
+        session.lua_event_for_test(LuaEvent::SpawnWayland {
+            buf: BufId(buf),
+            argv: vec!["sleep".into(), "30".into()],
+            cwd: String::new(),
+            env: Environment::default(),
+            isolated: false,
+        });
+    }
+    let sref_b = session
+        .table()
+        .surface_for_buf(BufId(212))
+        .expect("yüzey B");
+    session.take_wayland_cmds_for_test();
+
+    session.transfer_command_for_test(rmpv_map(vec![
+        ("op", rmpv::Value::from("copy")),
+        ("text", rmpv::Value::Binary(b"kalici".to_vec())),
+    ]));
+    let prev_seq = offer_seq(&session.take_wayland_cmds_for_test()).expect("önceki teklif");
+
+    let paste_to_a = |session: &mut Session| {
+        session.transfer_command_for_test(rmpv_map(vec![
+            ("op", rmpv::Value::from("paste")),
+            ("buf", rmpv::Value::from(211i64)),
+            ("text", rmpv::Value::Binary(b"gizli-yazmac".to_vec())),
+        ]));
+        offer_seq(&session.take_wayland_cmds_for_test()).expect("paste teklifi")
+    };
+
+    // 1) Odak A -> B kayınca geri yükleme KeyboardFocus(B) öncesinde gider.
+    let paste_seq = paste_to_a(&mut session);
+    session.lua_event_for_test(LuaEvent::Focus { buf: BufId(212) });
+    let cmds = session.take_wayland_cmds_for_test();
+    let restore = cmds
+        .iter()
+        .position(|c| matches!(c, WaylandCmd::Data(Data::Offer(s, _)) if *s == prev_seq))
+        .unwrap_or_else(|| panic!("geri yükleme yok: {cmds:?}"));
+    let focus_b = cmds
+        .iter()
+        .position(|c| matches!(c, WaylandCmd::KeyboardFocus(Some(k)) if k.owner == sref_b))
+        .unwrap_or_else(|| panic!("KeyboardFocus(B) yok: {cmds:?}"));
+    assert!(
+        restore < focus_b,
+        "geri yükleme KeyboardFocus(B) öncesi değil: {cmds:?}"
+    );
+    let (r, w) = std::io::pipe().expect("boru");
+    session.embedded_data_for_test(Data::Read(
+        paste_seq,
+        "text/plain;charset=utf-8".into(),
+        OwnedFd::from(w).into(),
+    ));
+    assert!(read_pipe_timeout(r).is_empty());
+
+    // 2) Odak A -> None kayınca temizleme KeyboardFocus(None) öncesinde gider.
+    let paste_seq = paste_to_a(&mut session);
+    session.clear_keyboard_focus_for_test();
+    let cmds = session.take_wayland_cmds_for_test();
+    let restore = cmds
+        .iter()
+        .position(|c| matches!(c, WaylandCmd::Data(Data::Offer(s, _)) if *s == prev_seq))
+        .unwrap_or_else(|| panic!("geri yükleme yok: {cmds:?}"));
+    let focus_none = cmds
+        .iter()
+        .position(|c| matches!(c, WaylandCmd::KeyboardFocus(None)))
+        .unwrap_or_else(|| panic!("KeyboardFocus(None) yok: {cmds:?}"));
+    assert!(
+        restore < focus_none,
+        "geri yükleme KeyboardFocus(None) öncesi değil: {cmds:?}"
+    );
+    let (r, w) = std::io::pipe().expect("boru");
+    session.embedded_data_for_test(Data::Read(
+        paste_seq,
+        "text/plain;charset=utf-8".into(),
+        OwnedFd::from(w).into(),
+    ));
+    assert!(read_pipe_timeout(r).is_empty());
+
+    // 3) TTL dolunca poll_data seçimi geri yükler ve paste teklifini kapatır.
+    let paste_seq = paste_to_a(&mut session);
+    assert!(session.next_deadline().is_some());
+    session.expire_private_for_test();
+    session.pump();
+    let cmds = session.take_wayland_cmds_for_test();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, WaylandCmd::Data(Data::Offer(s, _)) if *s == prev_seq)),
+        "süre dolunca önceki seçim geri yüklenmedi: {cmds:?}"
+    );
+    let (r, w) = std::io::pipe().expect("boru");
+    session.embedded_data_for_test(Data::Read(
+        paste_seq,
+        "text/plain;charset=utf-8".into(),
+        OwnedFd::from(w).into(),
+    ));
+    assert!(read_pipe_timeout(r).is_empty());
+
+    // 4) Önceki kaynak Client ise paste iptal ettiği için compositor seçimi boşaltılır.
+    session.embedded_data_for_test(Data::Offer(99, vec!["text/plain;charset=utf-8".into()]));
+    let paste_seq = paste_to_a(&mut session);
+    session.expire_private_for_test();
+    session.pump();
+    let cmds = session.take_wayland_cmds_for_test();
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, WaylandCmd::Data(Data::Offer(0, m)) if m.is_empty())),
+        "istemci kaynağı sonrası boş teklif gönderilmedi: {cmds:?}"
+    );
+    let (r, w) = std::io::pipe().expect("boru");
+    session.embedded_data_for_test(Data::Read(
+        paste_seq,
+        "text/plain;charset=utf-8".into(),
+        OwnedFd::from(w).into(),
+    ));
+    assert!(read_pipe_timeout(r).is_empty());
 }

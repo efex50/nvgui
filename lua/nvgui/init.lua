@@ -55,6 +55,9 @@ local config = {
   preview = media.setup({}),
   video = { backend = "mpv", hwaccel = "none" },
   music = { mpris = false },
+  clipboard = { remote = false },
+  wayland = { paste_keys = {} },
+  float = { width = 0.35, height = 0.35, corner = "bottom_right" },
   mpv = {
     cmd = "mpv",
     args = {},
@@ -272,6 +275,42 @@ function M.setup(opts)
     end
     mpv.setup(config.mpv)
   end
+  if opts.clipboard ~= nil then
+    if type(opts.clipboard) ~= "table" or (opts.clipboard.remote ~= nil and type(opts.clipboard.remote) ~= "boolean") then
+      error("nvgui: clipboard.remote true veya false olmalı", 2)
+    end
+    if opts.clipboard.remote ~= nil then
+      config.clipboard.remote = opts.clipboard.remote
+    end
+  end
+  if opts.wayland ~= nil then
+    local keys = type(opts.wayland) == "table" and (opts.wayland.paste_keys or {})
+    if type(keys) ~= "table" then
+      error("nvgui: wayland.paste_keys tablo olmalı", 2)
+    end
+    for app, key in pairs(keys) do
+      if type(app) ~= "string" or (key ~= "<C-v>" and key ~= "<C-S-v>") then
+        error('nvgui: wayland.paste_keys değerleri "<C-v>" ya da "<C-S-v>" olmalı', 2)
+      end
+    end
+    config.wayland.paste_keys = vim.deepcopy(keys)
+  end
+  if opts.float ~= nil then
+    if type(opts.float) ~= "table" then
+      error("nvgui: float ayarları tablo olmalı", 2)
+    end
+    local next_float = vim.tbl_extend("force", config.float, opts.float)
+    for _, name in ipairs({ "width", "height" }) do
+      local v = next_float[name]
+      if type(v) ~= "number" or not (v > 0 and v <= 1) then
+        error("nvgui: float." .. name .. " 0 ile 1 arasında olmalı", 2)
+      end
+    end
+    if not ({ top_left = 1, top_right = 1, bottom_left = 1, bottom_right = 1 })[next_float.corner] then
+      error("nvgui: float.corner top_left, top_right, bottom_left ya da bottom_right olmalı", 2)
+    end
+    config.float = next_float
+  end
   if opts.markdown ~= nil then
     require("nvgui.markdown").setup(opts.markdown)
   end
@@ -297,6 +336,7 @@ function M._attach(chan, caps)
   wire()
   local response = sync._attach(chan, caps)
   gui.on_attach()
+  require("nvgui.transfer").on_attach()
   vim.schedule(image._on_attach)
   vim.schedule(pdf._on_attach)
   vim.schedule(function()

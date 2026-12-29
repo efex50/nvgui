@@ -30,6 +30,10 @@ connect.sh
 connect_time.sh
 audio.sh
 dmabuf.sh
+clipboard.sh
+dnd.sh
+float.sh
+clipboard_remote.sh
 image.sh
 media.sh
 ffvideo.sh

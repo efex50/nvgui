@@ -63,6 +63,8 @@ Resim görüntüleyicisinde `]`/`[` ya da `n`/`p` dizindeki sonraki/önceki resm
 
 SVG canlı önizleme: `.svg` buffer'ında `:Nvgui svg` (ya da `:Nvgui image %`) kaydedilmemiş metni yan pencerede gösterir. Geçersiz XML'de son geçerli görüntü kalır, winbar satır numaralı hatayı yazar. Göreli `<image href>` yalnız buffer'ın dizini altından yüklenir.
 
+Görüntüleyicide `y` resmi panoya PNG olarak kopyalar.
+
 PDF: `:Nvgui pdf [dosya]` ya da PDF dosyasını açmak yeterli (PDFium pakette gelir). `[sayı]G`/`gg` sayfaya git, `J`/`K` sayfa, `+`/`-`/`0` yakınlık, `/` `n` `N` arama, `o` içindekiler, `f` bağlantılar, `t` sayfa metni, `yy` metni kopyala, `r` yeniden yükle, `g?` yardım. Dosya değişince kendiliğinden yenilenir, kalınan sayfa hatırlanır; Telescope önizlemesi de çalışır. Ayar: `pdf = { auto_open = true, telescope = true, remember = true, reload = true }`. Kaynaktan derlerken `scripts/fetch-pdfium` gerekir.
 
 PDF notları: `v` seçim kipi (sürükleyip metin seç; `H` vurgula, `y` kopyala, `1`–`4` renk), `D` çizim kipi (`<`/`>` kalınlık), `<Esc>` çıkar. `m{harf}` ve `` `{harf} `` yer imi, `M` notlar listesi (`<CR>` gider, `dd` siler), `X` fare altındaki notu siler, `u` geri alır. Notlar PDF'e yazılmaz; `stdpath("state")/nvgui/pdf-notes/` altında tutulur, taşınan dosyada da bulunur.
@@ -101,7 +103,17 @@ Görsel git karşılaştırması: `:Nvgui diff [rev1] [rev2] [dosya]` (varsayıl
 
 Pencere: `<F11>` ya da `:Nvgui fullscreen [on|off]` tam ekran, `<S-F11>` ya da `:Nvgui zoom` bölmeyi tüm pencereye yayar ve geri alır (uygulama odaktayken de çalışır). `<C-+>`/`<C-->`/`<C-0>` yazı boyutu; kalıcı font için `vim.o.guifont = "Fira Code:h14"`. Tuşlar: `keys = { fullscreen = "<F11>", zoom = "<S-F11>", font_larger = { "<C-+>", "<C-=>" }, font_smaller = "<C-->", font_reset = "<C-0>" }`, `false` kapatır. Komut satırında `--fullscreen`.
 
+Uygulamanın kendi tam ekran isteği (tarayıcıda video, foot'un `fullscreen` tuş ataması) de bölmeyi aynı yolla büyütür; çıkınca düzen ve uygulama odağı geri gelir.
+
+Yüzen pencere: `:Nvgui float [buf]` uygulamayı (ya da herhangi bir buffer'ı) köşede yüzen pencereye alır, yinelemek eski yerine döndürür. Kenarlıktan fareyle taşınır, sağ alt köşeden boyutlanır (`mouse` açıkken); klavyede `<C-w><C-oklar>` taşır, `<C-w><S-oklar>` boyutlandırır. `:q`/`:bd` uygulamayı kapatır; `<C-w>o` (`:only`) da yüzen pencereyi kapattığı için aynı sonucu verir. Ayar: `float = { width = 0.35, height = 0.35, corner = "bottom_right" }`.
+
+Pano: gömülü uygulamalar, Neovim (`"+y`/`"+p`) ve masaüstü aynı panoyu kullanır (düz metin, dosya listesi, PNG; en çok 64 MiB). `vim.g.clipboard` tanımlamışsan ona dokunulmaz. Uygulama buffer'ında normal kipte `p`, `P` ya da `<C-v>` yazmacın metnini uygulamaya yapıştırır (`"ap` de olur); terminallere `Ctrl+Shift+V` gider, ayar: `wayland = { paste_keys = { ["app_id"] = "<C-S-v>" } }`. Masaüstünün X11 olduğu yerde pano paylaşımı yoktur.
+
+Sürükle-bırak: dosya yöneticisinden Neovim penceresine bırakılan dosya o pencerede açılır (birden çoksa bölünerek, 10'dan fazlası sorulur); hedef pencere sürüklerken vurgulanır ve kaydedilmemiş buffer kaybolmaz. Dosya kabul eden gömülü uygulamanın üstüne bırakılan ona gider.
+
 Uzak oturum: `nvgui --connect efeserver` (ssh takma adı ya da `[kullanıcı@]sunucu[:port]`). İkinci sözcük oturum adıdır, verilmezse `0`: `nvgui --connect efeserver api --dir projeler/api`. Oturum varsa ona bağlanır, yoksa açar. Bağlantı koparsa kendiliğinden yeniden bağlanır; pencereyi kapatmak oturumu bitirmez, `:qa` bitirir. `--list-sessions` sunucudakileri listeler.
+
+Uzak pencerede masaüstü panosu varsayılan olarak **kapalıdır**: `--clipboard` ya da bu bilgisayardaki `init.lua`da `setup({ clipboard = { remote = true } })` açar; izin yokken masaüstü panosunun ne içeriği ne türleri sunucuya gider. Sunucudaki Neovim ve uygulamalar kendi aralarında her zaman paylaşır. Uzak pencereye bırakılan dosya sunucuya kopyalanmaz, ileti çıkar. `:Nvgui remote` uygulaması panoyu ne alır ne verir.
 
 - **Tam:** sunucuda nvgui ve bir Vulkan sürücüsü (yazılımsal da olur) gerekir. İki uçtaki nvgui sürümü farklıysa ayrıca iki tarafta `waypipe` gerekir ve açılış yavaşlar. ssh bağlantısı pencere kapandıktan sonra 10 dakika açık tutulur, böylece sonraki açılış hızlıdır. Uygulamalar, resim ve PDF sunucuda çalışır. Zip paketinden `nvgui --connect efeserver --install` bu sürümü sunucuda `~/opt/nvgui` altına kurar ya da günceller. `--audio` sunucudaki uygulamaların sesini bu bilgisayarda çalar (iki uçta `pulseaudio-utils`; var olan oturum bu sürümle başlatılmış olmalı).
 - **Düz:** bunlardan biri eksikse nedenini yazar ve [nvssh](https://github.com/efex50/nvssh) gibi çalışır: sunucuda `nvim` yeter, pencereyi yerel nvgui çizer, gömülü uygulama yoktur. Aynı adlı canlı bir nvssh oturumu varsa ona bağlanır. `--ui-only` bu yolu zorlar.

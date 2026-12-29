@@ -133,6 +133,15 @@ pub(crate) fn run_loop(
             let mut arm_timer = false;
             for cmd in cmd_queue.drain(..) {
                 match cmd {
+                    WaylandCmd::Isolate(owner) => state.isolate(owner),
+                    WaylandCmd::Data(data) => state.selection(data),
+                    WaylandCmd::Paste(owner, shift) => {
+                        state.paste(owner, shift);
+                        arm_timer = true;
+                    }
+                    WaylandCmd::Drag(id, key, p) => state.drag(id, key, p),
+                    WaylandCmd::EndDrag(drop) => state.end_drag(drop),
+                    WaylandCmd::Fullscreen(owner, on) => state.set_fullscreen(owner, on),
                     WaylandCmd::Spawn(sref, spec) => {
                         if let Some(listener) = state.spawn_surface(sref, spec) {
                             let mut dh_clone = dh.clone();
@@ -257,7 +266,9 @@ pub(crate) fn run_loop(
                 if let Some(token) = timer_token.take() {
                     loop_handle.remove(token);
                 }
-                if let Some(next_at) = state.tick_processes() {
+                let paste_at = state.tick_paste();
+                let next = state.tick_processes().into_iter().chain(paste_at).min();
+                if let Some(next_at) = next {
                     let dur = next_at.saturating_duration_since(Instant::now());
                     let flag = std::rc::Rc::clone(&timer_fired_cb);
                     match loop_handle.insert_source(Timer::from_duration(dur), move |_, _, _| {

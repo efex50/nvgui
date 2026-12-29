@@ -1,6 +1,7 @@
 //! Kalıcı oturum sunucusu: `Session`'ı penceresiz çalıştırır, bağlı `nvgui-present`'e
 //! bitmiş kareyi paylaşılan bellekle verir. Pencere yokken çizim yapılmaz.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use nvgui_ipc::present::{
     OutputLease, PRESENT_VERSION, PresentEvent, PresentServer, PresenterConn, ToPresenter, ToServer,
 };
 use nvgui_ipc::shm::ShmRegion;
+use nvgui_ipc::transfer::Tunnel;
 use nvgui_session::{
     Endpoint, Engine, Offscreen, Session, SessionConfig, SessionEvent, TextureFormat,
 };
@@ -28,6 +30,7 @@ const DEFAULT_SIZE: Size = Size {
     height: 800,
 };
 const SLOTS: u32 = 2;
+const MAX_PENDING_CONNS: usize = 64;
 
 enum Event {
     Wake,
@@ -51,6 +54,38 @@ struct Output {
     last: Vec<u8>,
     next_seq: u64,
     awaiting_done: bool,
+    /// Pano içeriği; bağlantıyla birlikte düşer.
+    tunnel: Tunnel,
+}
+
+/// Henüz `Attach` göndermemiş bağlantılar; dolunca en eski düşer.
+#[derive(Default)]
+struct PendingConns {
+    conns: HashMap<u64, PresenterConn>,
+    order: VecDeque<u64>,
+}
+
+impl PendingConns {
+    fn insert(&mut self, id: u64, conn: PresenterConn) {
+        if self.conns.contains_key(&id) {
+            self.order.retain(|&pending_id| pending_id != id);
+        } else {
+            while self.conns.len() >= MAX_PENDING_CONNS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.conns.remove(&oldest);
+            }
+        }
+        self.order.push_back(id);
+        self.conns.insert(id, conn);
+    }
+
+    fn remove(&mut self, id: u64) -> Option<PresenterConn> {
+        let conn = self.conns.remove(&id)?;
+        self.order.retain(|&pending_id| pending_id != id);
+        Some(conn)
+    }
 }
 
 pub fn run(args: SessionArgs, paths: &SessionPaths) -> Result<ExitCode> {
@@ -77,6 +112,7 @@ pub fn run(args: SessionArgs, paths: &SessionPaths) -> Result<ExitCode> {
     // Çökmüş bir önceki oturumun soketi kalmış olabilir; kilit bizde.
     let _ = std::fs::remove_file(&paths.nvim);
 
+    let data_wake: Arc<dyn Fn() + Send + Sync> = waker.clone();
     let mut cfg = SessionConfig::new(
         Endpoint::Embed {
             program: args.nvim_prog,
@@ -102,7 +138,7 @@ pub fn run(args: SessionArgs, paths: &SessionPaths) -> Result<ExitCode> {
     .context("oturum soketi açılamadı")?;
     tracing::info!(dir = %paths.dir.display(), "oturum hazır");
 
-    let mut pending: Option<(u64, PresenterConn)> = None;
+    let mut pending = PendingConns::default();
     let mut output: Option<Output> = None;
     let mut dirty = true;
     while !session.should_exit() {
@@ -125,17 +161,25 @@ pub fn run(args: SessionArgs, paths: &SessionPaths) -> Result<ExitCode> {
         for event in first.into_iter().chain(rx.try_iter()) {
             match event {
                 Event::Wake => {
-                    wake_pending.store(false, Ordering::Release);
+                    wake_pending.swap(false, Ordering::AcqRel);
                     dirty |= session.pump();
                 }
-                Event::Present(PresentEvent::Connected(id, conn)) => pending = Some((id, conn)),
+                Event::Present(PresentEvent::Connected(id, conn)) => pending.insert(id, conn),
                 Event::Present(PresentEvent::Disconnected(id)) => {
+                    pending.remove(id);
                     if output.as_ref().is_some_and(|o| o.id == id) {
                         detach(&mut session, &mut output);
                     }
                 }
                 Event::Present(PresentEvent::Message(id, msg)) => {
-                    dirty |= handle_message(&mut session, &mut output, &mut pending, id, msg);
+                    dirty |= handle_message(
+                        &mut session,
+                        &mut output,
+                        &mut pending,
+                        &data_wake,
+                        id,
+                        msg,
+                    );
                 }
             }
         }
@@ -165,6 +209,7 @@ fn detach(session: &mut Session, output: &mut Option<Output>) {
     if output.take().is_some() {
         tracing::info!("pencere ayrıldı");
         session.dispatch(SessionEvent::Platform(PlatformEvent::Focus(false)));
+        session.reset_presenter();
         session.set_output_visible(false);
     }
 }
@@ -172,7 +217,8 @@ fn detach(session: &mut Session, output: &mut Option<Output>) {
 fn handle_message(
     session: &mut Session,
     output: &mut Option<Output>,
-    pending: &mut Option<(u64, PresenterConn)>,
+    pending: &mut PendingConns,
+    wake: &Arc<dyn Fn() + Send + Sync>,
     id: u64,
     msg: ToServer,
 ) -> bool {
@@ -182,7 +228,7 @@ fn handle_message(
         scale,
     } = msg
     {
-        let Some((_, conn)) = pending.take_if(|(pid, _)| *pid == id) else {
+        let Some(conn) = pending.remove(id) else {
             return false;
         };
         if version != PRESENT_VERSION {
@@ -210,6 +256,7 @@ fn handle_message(
             return false;
         }
         tracing::info!(connection = id, ?size, scale, "pencere bağlandı");
+        session.reset_presenter();
         session.set_output_visible(true);
         session.dispatch(SessionEvent::Platform(PlatformEvent::Resize {
             size,
@@ -224,6 +271,7 @@ fn handle_message(
             last: Vec::new(),
             next_seq: 1,
             awaiting_done: false,
+            tunnel: Tunnel::new(true, wake.clone()),
         });
         return true;
     }
@@ -232,6 +280,10 @@ fn handle_message(
         return false;
     };
     match msg {
+        ToServer::Data(wire) => out
+            .tunnel
+            .receive(wire)
+            .is_some_and(|data| session.desktop_data(data)),
         ToServer::Input(PlatformEvent::CloseRequested) | ToServer::Detach => {
             detach(session, output);
             false
@@ -251,11 +303,7 @@ fn handle_message(
             false
         }
         ToServer::Release(lease) => {
-            if let Some(slot) = out.slots.get_mut(lease.slot as usize)
-                && slot.lease_seq == Some(lease.seq)
-            {
-                slot.lease_seq = None;
-            }
+            release_slot(out.id, &mut out.slots, lease);
             false
         }
         ToServer::FrameDone => {
@@ -266,9 +314,33 @@ fn handle_message(
     }
 }
 
+fn release_slot(connection: u64, slots: &mut [Slot], lease: OutputLease) -> bool {
+    if lease.connection != connection {
+        return false;
+    }
+    if let Some(slot) = slots.get_mut(lease.slot as usize)
+        && slot.lease_seq == Some(lease.seq)
+    {
+        slot.lease_seq = None;
+        return true;
+    }
+    false
+}
+
+fn apply_empty_damage(dirty: &mut bool, on_presented: impl FnOnce() -> bool) {
+    // `SessionEvent::Presented` içindeki `redraw_needed` tüketilir; `false` yazılırsa kare kaybolur.
+    *dirty = on_presented();
+}
+
 impl Output {
     /// Pencere ayarlarını ve gerekiyorsa yeni kareyi gönderir.
     fn sync(&mut self, session: &mut Session, dirty: &mut bool) -> Result<()> {
+        while let Some(data) = session.take_data() {
+            self.tunnel.send(data);
+        }
+        while let Some(wire) = self.tunnel.pop() {
+            self.conn.send(&ToPresenter::Data(wire), &[])?;
+        }
         if let Some(title) = session.take_title_update() {
             self.conn.send(&ToPresenter::Title(title), &[])?;
         }
@@ -303,7 +375,7 @@ impl Output {
         let damage = changed_rows(&self.last, pixels, self.size);
         if damage.is_empty() {
             // Görüntü aynı; yine de uygulamaların çizim ritmi ilerlesin.
-            session.dispatch(SessionEvent::Presented);
+            apply_empty_damage(dirty, || session.dispatch(SessionEvent::Presented));
             return Ok(());
         }
         self.last.clear();
@@ -402,5 +474,158 @@ mod tests {
             .map(|r| (r.y, r.height))
             .collect();
         assert_eq!(got, vec![(3, 8), (60, 1)]);
+    }
+
+    #[test]
+    fn empty_damage_preserves_redraw_requested_by_presented() {
+        let mut dirty = false;
+        apply_empty_damage(&mut dirty, || true);
+        assert!(dirty);
+        apply_empty_damage(&mut dirty, || false);
+        assert!(!dirty);
+    }
+
+    #[test]
+    fn release_slot_requires_matching_connection_and_seq() {
+        let mut slots = vec![Slot {
+            region: ShmRegion::create_writable(c"nvgui-test", 4).unwrap(),
+            lease_seq: Some(7),
+        }];
+        let wrong_conn = OutputLease {
+            connection: 1,
+            slot: 0,
+            seq: 7,
+        };
+        let wrong_seq = OutputLease {
+            connection: 2,
+            slot: 0,
+            seq: 6,
+        };
+        let wrong_slot = OutputLease {
+            connection: 2,
+            slot: 3,
+            seq: 7,
+        };
+        let valid = OutputLease {
+            connection: 2,
+            slot: 0,
+            seq: 7,
+        };
+        assert!(!release_slot(2, &mut slots, wrong_conn));
+        assert!(!release_slot(2, &mut slots, wrong_seq));
+        assert!(!release_slot(2, &mut slots, wrong_slot));
+        assert_eq!(slots[0].lease_seq, Some(7));
+        assert!(release_slot(2, &mut slots, valid));
+        assert_eq!(slots[0].lease_seq, None);
+    }
+
+    #[test]
+    fn pending_conns_keeps_waiting_client_when_another_disconnects() {
+        use nvgui_ipc::present::PresentClient;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nvgui-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.sock");
+        let (tx, rx) = mpsc::channel();
+        let server = PresentServer::bind(
+            &path,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )
+        .unwrap();
+
+        let mut pending = PendingConns::default();
+        let timeout = Duration::from_secs(3);
+
+        let client1 = PresentClient::connect(&path).unwrap();
+        let PresentEvent::Connected(id1, conn1) = rx.recv_timeout(timeout).unwrap() else {
+            panic!("Connected beklendi");
+        };
+        pending.insert(id1, conn1);
+
+        let client2 = PresentClient::connect(&path).unwrap();
+        let PresentEvent::Connected(id2, conn2) = rx.recv_timeout(timeout).unwrap() else {
+            panic!("Connected beklendi");
+        };
+        assert_ne!(id1, id2);
+        pending.insert(id2, conn2);
+        drop(client2);
+
+        let PresentEvent::Disconnected(id) = rx.recv_timeout(timeout).unwrap() else {
+            panic!("Disconnected beklendi");
+        };
+        assert_eq!(id, id2);
+        assert!(pending.remove(id).is_some());
+
+        let conn1 = pending
+            .remove(id1)
+            .expect("bağlantı 1 hâlâ bekliyor olmalı");
+        assert!(pending.conns.is_empty());
+        assert!(pending.order.is_empty());
+
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = msg_tx.send(client1.recv());
+        });
+        conn1
+            .send(&ToPresenter::Title("hazır".to_owned()), &[])
+            .unwrap();
+        let (msg, _) = msg_rx.recv_timeout(timeout).unwrap().unwrap();
+        let ToPresenter::Title(title) = msg else {
+            panic!("Title beklendi");
+        };
+        assert_eq!(title, "hazır");
+        reader.join().unwrap();
+
+        drop(conn1);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_conns_enforces_limit() {
+        use nvgui_ipc::present::PresentClient;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("nvgui-pending-lim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.sock");
+        let (tx, rx) = mpsc::channel();
+        let server = PresentServer::bind(
+            &path,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        )
+        .unwrap();
+
+        let mut pending = PendingConns::default();
+        let timeout = Duration::from_secs(3);
+        let mut clients = Vec::with_capacity(MAX_PENDING_CONNS + 1);
+        let mut ids = Vec::with_capacity(MAX_PENDING_CONNS + 1);
+        for _ in 0..=MAX_PENDING_CONNS {
+            clients.push(PresentClient::connect(&path).unwrap());
+            let PresentEvent::Connected(id, conn) = rx.recv_timeout(timeout).unwrap() else {
+                panic!("Connected beklendi");
+            };
+            ids.push(id);
+            pending.insert(id, conn);
+            assert!(pending.conns.len() <= MAX_PENDING_CONNS);
+            assert_eq!(pending.order.len(), pending.conns.len());
+        }
+
+        assert_eq!(pending.conns.len(), MAX_PENDING_CONNS);
+        assert_eq!(pending.order.len(), MAX_PENDING_CONNS);
+        assert!(pending.remove(ids[0]).is_none());
+        assert!(pending.remove(ids[MAX_PENDING_CONNS]).is_some());
+
+        drop(pending);
+        drop(clients);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

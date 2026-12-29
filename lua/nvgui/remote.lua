@@ -608,6 +608,7 @@ function M.open(opts)
     cwd = "",
     placement = placement,
     deferred = true,
+    remote = true,
   })
   local entry = lifecycle.get(obj.buf)
   entry.host = opts.host

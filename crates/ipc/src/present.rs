@@ -1,11 +1,13 @@
 //! nvgui-present <-> kalıcı oturum. Yalnızca bitmiş sahne ve girdi taşınır.
 
 use crate::shm::{self, MAX_SLOTS, ShmError, ShmRegion};
+use crate::transfer::{CHUNK, Wire};
 use crate::wire::{
     self, WireError, decode_damage, decode_key, decode_layout, decode_mods, decode_size,
     encode_value_ref, expect_bool, expect_f32, expect_f64, expect_str, expect_u32, expect_u64,
     read_root, v_damage, v_key, v_layout, v_mods, v_size, v_str, v_u32, v_u64,
 };
+use nvgui_core::clipboard::supported;
 use nvgui_core::{
     frame::PixelLayout,
     geometry::{PixelRect, Point, Size},
@@ -26,11 +28,16 @@ use std::time::Duration;
 use thiserror::Error;
 
 /// Bilinmeyen ileti bağlantıyı keser; her yeni ileti sürümü artırır.
-/// v2: `ime_allowed`, v3: `fullscreen`, v4: `modifiers`.
-pub const PRESENT_VERSION: u32 = 4;
+/// v2: `ime_allowed`, v3: `fullscreen`, v4: `modifiers`, v5: pano ve dosya bırakma.
+pub const PRESENT_VERSION: u32 = 5;
 
 /// Presenter okumayı bıraktıysa sunucuyu bundan uzun bekletemez.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Yazma zaman aşımı (`WRITE_TIMEOUT`): karşı uç okumayı bırakmışsa çerçeve yarım kalabilir.
+pub fn is_write_timeout(err: &WireError) -> bool {
+    matches!(err, WireError::Io(rustix::io::Errno::AGAIN))
+}
 
 /// `connection` her bağlantıda artar; kopan bağlantının slotları geçersizdir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +49,7 @@ pub struct OutputLease {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToServer {
+    Data(Wire),
     Attach {
         version: u32,
         size: Size,
@@ -60,6 +68,7 @@ pub enum ToServer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToPresenter {
+    Data(Wire),
     Attached {
         version: u32,
         connection: u64,
@@ -92,6 +101,87 @@ fn arr(items: Vec<ValueRef<'_>>) -> ValueRef<'_> {
     ValueRef::Array(items)
 }
 
+fn encode_data(wire: &Wire) -> ValueRef<'_> {
+    use ValueRef::{Binary, Boolean, F32};
+    match wire {
+        Wire::Offer(seq, mimes) => arr(vec![
+            v_str("data_offer"),
+            v_u64(*seq),
+            arr(mimes.iter().map(|m| v_str(m)).collect()),
+        ]),
+        Wire::Read { req, seq, mime } => arr(vec![
+            v_str("data_read"),
+            v_u64(*req),
+            v_u64(*seq),
+            v_str(mime),
+        ]),
+        Wire::Drop { req } => arr(vec![v_str("data_drop"), v_u64(*req)]),
+        Wire::Chunk { req, bytes, last } => arr(vec![
+            v_str("data_chunk"),
+            v_u64(*req),
+            Binary(bytes),
+            Boolean(*last),
+        ]),
+        Wire::Ack(req) => arr(vec![v_str("data_ack"), v_u64(*req)]),
+        Wire::Abort(req) => arr(vec![v_str("data_abort"), v_u64(*req)]),
+        Wire::Drag(id, p) => arr(vec![v_str("data_drag"), v_u64(*id), F32(p.x), F32(p.y)]),
+        Wire::Accept(id, yes) => arr(vec![v_str("data_accept"), v_u64(*id), Boolean(*yes)]),
+        Wire::Leave => arr(vec![v_str("data_leave")]),
+        Wire::RemoteDrop => arr(vec![v_str("data_remote_drop")]),
+    }
+}
+
+/// `None`: ileti pano iletisi değil.
+fn decode_data(root: &ValueRef<'_>) -> Result<Option<Wire>, WireError> {
+    let Some((tag, args)) = root.as_array().and_then(|a| a.split_first()) else {
+        return Ok(None);
+    };
+    let mime = |v: &ValueRef<'_>| -> Result<String, WireError> {
+        let mime = expect_str(v)?;
+        if !supported(mime) {
+            return Err(WireError::Decode("geçersiz pano türü".into()));
+        }
+        Ok(mime.to_owned())
+    };
+    Ok(Some(match (expect_str(tag)?, args) {
+        ("data_offer", [seq, ValueRef::Array(list)]) if list.len() <= 16 => Wire::Offer(
+            expect_u64(seq)?,
+            list.iter().map(mime).collect::<Result<_, _>>()?,
+        ),
+        ("data_read", [req, seq, m]) => Wire::Read {
+            req: expect_u64(req)?,
+            seq: expect_u64(seq)?,
+            mime: mime(m)?,
+        },
+        ("data_drop", [req]) => Wire::Drop {
+            req: expect_u64(req)?,
+        },
+        ("data_chunk", [req, ValueRef::Binary(bytes), last]) if bytes.len() <= CHUNK => {
+            Wire::Chunk {
+                req: expect_u64(req)?,
+                bytes: bytes.to_vec(),
+                last: expect_bool(last)?,
+            }
+        }
+        ("data_ack", [req]) => Wire::Ack(expect_u64(req)?),
+        ("data_abort", [req]) => Wire::Abort(expect_u64(req)?),
+        ("data_drag", [id, x, y]) => Wire::Drag(
+            expect_u64(id)?,
+            Point {
+                x: expect_f32(x)?,
+                y: expect_f32(y)?,
+            },
+        ),
+        ("data_accept", [id, yes]) => Wire::Accept(expect_u64(id)?, expect_bool(yes)?),
+        ("data_leave", []) => Wire::Leave,
+        ("data_remote_drop", []) => Wire::RemoteDrop,
+        (other, _) if other.starts_with("data_") => {
+            return Err(WireError::Decode(format!("bozuk pano iletisi: {other}")));
+        }
+        _ => return Ok(None),
+    }))
+}
+
 fn v_lease(l: OutputLease) -> ValueRef<'static> {
     arr(vec![v_u64(l.connection), v_u32(l.slot), v_u64(l.seq)])
 }
@@ -107,6 +197,7 @@ fn decode_lease(val: &ValueRef<'_>) -> Result<OutputLease, WireError> {
 
 pub fn encode_to_server(msg: &ToServer) -> Result<Vec<u8>, WireError> {
     let val = match msg {
+        ToServer::Data(data) => encode_data(data),
         ToServer::Attach {
             version,
             size,
@@ -158,6 +249,7 @@ pub fn encode_to_server(msg: &ToServer) -> Result<Vec<u8>, WireError> {
 
 pub fn encode_to_presenter(msg: &ToPresenter) -> Result<Vec<u8>, WireError> {
     let val = match msg {
+        ToPresenter::Data(data) => encode_data(data),
         ToPresenter::Attached {
             version,
             connection,
@@ -208,6 +300,9 @@ fn split<'a>(
 
 pub fn decode_to_server(bytes: &[u8]) -> Result<ToServer, WireError> {
     let root = read_root(bytes)?;
+    if let Some(data) = decode_data(&root)? {
+        return Ok(ToServer::Data(data));
+    }
     let (tag, f) = split(&root, |tag| {
         Some(match tag {
             "attach" => 3,
@@ -259,6 +354,9 @@ pub fn decode_to_server(bytes: &[u8]) -> Result<ToServer, WireError> {
 
 pub fn decode_to_presenter(bytes: &[u8]) -> Result<ToPresenter, WireError> {
     let root = read_root(bytes)?;
+    if let Some(data) = decode_data(&root)? {
+        return Ok(ToPresenter::Data(data));
+    }
     let (tag, f) = split(&root, |tag| {
         Some(match tag {
             "attached" | "buffers" | "frame" => 2,
@@ -421,6 +519,7 @@ impl PresentClient {
     pub fn connect(path: &Path) -> Result<Self, PresentError> {
         let stream =
             UnixStream::connect(path).map_err(|e| PresentError::Socket(path.to_path_buf(), e))?;
+        let _ = set_socket_timeout(&stream, Timeout::Send, Some(WRITE_TIMEOUT));
         Ok(Self { stream })
     }
 
@@ -636,5 +735,36 @@ mod tests {
         drop(server);
         assert!(!path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_send_times_out_when_server_stops_reading() {
+        let dir = std::env::temp_dir().join(format!("nvgui-present-to-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = PresentClient::connect(&path).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        let payload = ToServer::Keymap("x".repeat(32 * 1024));
+        let start = std::time::Instant::now();
+        let mut last_err = None;
+        for _ in 0..512 {
+            if let Err(err) = client.send(&payload) {
+                last_err = Some(err);
+                break;
+            }
+        }
+        let elapsed = start.elapsed();
+        drop(client);
+        drop(server_stream);
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = last_err.expect("yazma zaman aşımı bekleniyordu");
+        assert!(is_write_timeout(&err), "beklenmeyen yazma hatası: {err}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "çok uzun sürdü: {elapsed:?}"
+        );
     }
 }

@@ -29,6 +29,9 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
             argv: get_argv(payload, "argv")?,
             cwd: get_string(payload, "cwd")?,
             env: parse_env(payload)?,
+            isolated: map_get(payload, "isolated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         "create_canvas" => LuaEvent::CreateCanvas {
             buf: BufId(get_i64(payload, "buf")?),
@@ -41,6 +44,9 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
             argv: get_argv(payload, "argv")?,
             cwd: get_string(payload, "cwd")?,
             env: parse_env(payload)?,
+            isolated: map_get(payload, "isolated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         },
         "log" => LuaEvent::Log {
             buf: BufId(get_i64(payload, "buf")?),
@@ -361,6 +367,7 @@ mod tests {
                 argv: vec!["mpv".into(), "a.mp4".into()],
                 env: Environment::default(),
                 cwd: "/tmp".into(),
+                isolated: false,
             })
         );
         assert_eq!(
@@ -496,6 +503,69 @@ mod tests {
                 ]),
             ]),
             None
+        );
+    }
+
+    #[test]
+    fn parses_isolated_flag_for_spawn_wayland_and_restart() {
+        let spawn = |extra: Vec<(&str, Value)>| {
+            let mut fields = vec![
+                ("buf", Value::from(7i64)),
+                ("argv", Value::from(vec![Value::from("waypipe")])),
+                ("cwd", Value::from("/tmp")),
+            ];
+            fields.extend(extra);
+            parse_lua_notification(&[Value::from("spawn_wayland"), map(fields)])
+        };
+        assert_eq!(
+            spawn(vec![]),
+            Some(LuaEvent::SpawnWayland {
+                buf: BufId(7),
+                argv: vec!["waypipe".into()],
+                cwd: "/tmp".into(),
+                env: Environment::default(),
+                isolated: false,
+            })
+        );
+        assert_eq!(
+            spawn(vec![("isolated", Value::from(true))]),
+            Some(LuaEvent::SpawnWayland {
+                buf: BufId(7),
+                argv: vec!["waypipe".into()],
+                cwd: "/tmp".into(),
+                env: Environment::default(),
+                isolated: true,
+            })
+        );
+
+        let restart = |extra: Vec<(&str, Value)>| {
+            let mut fields = vec![
+                ("buf", Value::from(9i64)),
+                ("argv", Value::from(vec![Value::from("foot")])),
+                ("cwd", Value::from("/home")),
+            ];
+            fields.extend(extra);
+            parse_lua_notification(&[Value::from("restart"), map(fields)])
+        };
+        assert_eq!(
+            restart(vec![]),
+            Some(LuaEvent::Restart {
+                buf: BufId(9),
+                argv: vec!["foot".into()],
+                cwd: "/home".into(),
+                env: Environment::default(),
+                isolated: false,
+            })
+        );
+        assert_eq!(
+            restart(vec![("isolated", Value::from(true))]),
+            Some(LuaEvent::Restart {
+                buf: BufId(9),
+                argv: vec!["foot".into()],
+                cwd: "/home".into(),
+                env: Environment::default(),
+                isolated: true,
+            })
         );
     }
 }

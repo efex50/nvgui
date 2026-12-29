@@ -38,11 +38,13 @@ end
 
 --- GUI'ye süreci başlattırır. Ertelenmiş (`deferred`) surface'te bir kez çağrılır.
 function WaylandSurface:start(argv)
+  local entry = lifecycle.get(self.buf)
   return sync.notify("spawn_wayland", {
     buf = self.buf,
     argv = copy_list(argv),
     cwd = self.cwd,
-    env = (lifecycle.get(self.buf) or {}).env,
+    env = (entry or {}).env,
+    isolated = require("nvgui.transfer").is_isolated(entry),
   })
 end
 
@@ -54,28 +56,38 @@ function WaylandSurface:on(event, fn)
   return self
 end
 
+local EDIT_KEYS = vim.split(
+  "x X d D c C s S o O r R u U <C-r> J gJ gi gI gr gR gp gP . ~ g~ gu gU gq gw < > = ! & <C-a> <C-x> <Del> <Insert>",
+  " "
+)
+local VISUAL_EDIT_KEYS = vim.split("x X d D c C s S r R u U J p P ~ < > = ! I A <Del>", " ")
+
 local function install_keymaps(obj)
   if not keymaps_enabled_fn() then
     return
   end
   local buf = obj.buf
+  local function map(mode, lhs, rhs, desc)
+    vim.keymap.set(mode, lhs, rhs, { buffer = buf, silent = true, nowait = true, desc = desc })
+  end
+  -- Buffer salt okunurdur; düzenleme tuşları E21 yerine sessiz kalır.
+  for _, lhs in ipairs(EDIT_KEYS) do
+    map("n", lhs, "<Nop>", "nvgui: düzenleme yok")
+  end
+  for _, lhs in ipairs(VISUAL_EDIT_KEYS) do
+    map("x", lhs, "<Nop>", "nvgui: düzenleme yok")
+  end
+  for _, lhs in ipairs({ "i", "a", "I", "A", "<CR>" }) do
+    map("n", lhs, function()
+      obj:focus()
+    end, "nvgui: uygulamaya odaklan")
+  end
+  for _, lhs in ipairs({ "p", "P", "<C-v>" }) do
+    map("n", lhs, function()
+      require("nvgui.transfer").paste(buf, vim.v.register)
+    end, "nvgui: uygulamaya yapıştır")
+  end
   lifecycle.map_restart(buf)
-  vim.keymap.set("n", "i", function()
-    obj:focus()
-  end, {
-    buffer = buf,
-    silent = true,
-    nowait = true,
-    desc = "nvgui: uygulamaya odaklan",
-  })
-  vim.keymap.set("n", "<CR>", function()
-    obj:focus()
-  end, {
-    buffer = buf,
-    silent = true,
-    nowait = true,
-    desc = "nvgui: uygulamaya odaklan",
-  })
 end
 
 function M.set_keymaps_enabled(fn)
@@ -113,6 +125,7 @@ function M.spawn(opts)
     cwd = entry.cwd,
   }, WaylandSurface)
 
+  entry.remote = opts.remote == true
   install_keymaps(obj)
 
   if not opts.deferred then

@@ -9,6 +9,7 @@ pub mod present;
 pub mod server;
 pub mod shm;
 pub mod stream;
+pub mod transfer;
 pub mod wire;
 
 pub const PROTOCOL_VERSION: u32 = 1;

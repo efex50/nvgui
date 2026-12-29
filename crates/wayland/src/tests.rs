@@ -1,5 +1,7 @@
 //! `nvgui-wayland` birim ve gerçek `foot` entegrasyon testleri.
 
+mod data;
+
 use std::{
     fs,
     os::unix::fs::PermissionsExt,

@@ -30,6 +30,7 @@ const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
 #[derive(Debug, Clone)]
 enum UserEvent {
+    Data(nvgui_core::clipboard::Data),
     Wake,
     Keymap(String),
     LayoutGroup(u32),
@@ -43,6 +44,7 @@ struct App {
     /// Session kurulmadan gelen tekrar ayarı.
     repeat: Option<(i32, i32)>,
     proxy: EventLoopProxy<UserEvent>,
+    device: Option<nvgui_host::data_device::Device>,
     window: Option<Arc<Window>>,
     session: Option<Session>,
     input: HostInput,
@@ -65,6 +67,7 @@ impl App {
             keymap,
             repeat: None,
             proxy,
+            device: None,
             window: None,
             session: None,
             input,
@@ -94,6 +97,11 @@ impl App {
         let (Some(window), Some(session)) = (&self.window, &mut self.session) else {
             return;
         };
+        while let Some(d) = session.take_data() {
+            if let Some(dev) = &self.device {
+                dev.send(d)
+            }
+        }
         if let Some(title) = session.take_title_update() {
             window.set_title(&title);
         }
@@ -179,6 +187,7 @@ impl ApplicationHandler<UserEvent> for App {
         let mut cfg = SessionConfig::new(args.endpoint, size, waker);
         cfg.lua_dir = args.lua_dir;
         cfg.ui_only = args.ui_only;
+        cfg.share_clipboard = args.ui_only && args.clipboard;
         cfg.output_scale = scale;
         cfg.font_family = args.font_family;
         cfg.font_size = args.font_size;
@@ -202,6 +211,14 @@ impl ApplicationHandler<UserEvent> for App {
 
         session.pump();
         self.dirty = true;
+        let proxy = self.proxy.clone();
+        self.device = nvgui_host::data_device::Device::start(
+            window.clone(),
+            !args.ui_only || args.clipboard,
+            move |data| {
+                let _ = proxy.send_event(UserEvent::Data(data));
+            },
+        );
         self.window = Some(window);
         self.session = Some(session);
         self.sync_window();
@@ -225,6 +242,13 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Data(d) => {
+                if let Some(session) = &mut self.session {
+                    self.dirty |= session.desktop_data(d);
+                }
+                self.sync_window();
+                self.request_redraw_if_needed();
+            }
             UserEvent::Wake => {
                 if let Some(session) = &mut self.session
                     && session.pump()

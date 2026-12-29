@@ -9,6 +9,7 @@ use std::{
     time::Instant,
 };
 
+mod data;
 use calloop::{Interest, LoopHandle, RegistrationToken, channel::Sender};
 use nvgui_core::{
     frame::{
@@ -21,9 +22,9 @@ use nvgui_core::{
 use smithay::{
     backend::allocator::{Buffer as _, Format, Fourcc, Modifier, dmabuf::Dmabuf},
     backend::input::{Axis, AxisSource, ButtonState, KeyState},
-    delegate_compositor, delegate_cursor_shape, delegate_data_device, delegate_dmabuf,
-    delegate_kde_decoration, delegate_output, delegate_seat, delegate_viewporter,
-    delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_compositor, delegate_cursor_shape, delegate_dmabuf, delegate_kde_decoration,
+    delegate_output, delegate_seat, delegate_viewporter, delegate_xdg_decoration,
+    delegate_xdg_shell,
     input::{
         Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
@@ -43,6 +44,8 @@ use smithay::{
             protocol::{
                 wl_buffer::WlBuffer,
                 wl_callback::WlCallback,
+                wl_data_device_manager::WlDataDeviceManager,
+                wl_data_source::WlDataSource,
                 wl_seat::WlSeat,
                 wl_shm::{self, WlShm},
                 wl_shm_pool::{self, WlShmPool},
@@ -67,7 +70,8 @@ use smithay::{
         selection::{
             SelectionHandler,
             data_device::{
-                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, DataSourceUserData,
+                ServerDndGrabHandler,
             },
         },
         shell::kde::decoration::{KdeDecorationHandler, KdeDecorationState},
@@ -283,7 +287,8 @@ pub(crate) struct State {
     _output_manager_state: OutputManagerState,
     output: Output,
     seat_state: SeatState<Self>,
-    _seat: Seat<Self>,
+    seat: Seat<Self>,
+    transfer: data::Transfer,
     keyboard: KeyboardHandle<Self>,
     pointer: PointerHandle<Self>,
     data_device_state: DataDeviceState,
@@ -307,6 +312,7 @@ pub(crate) struct State {
     pointer_lock: Option<PointerLock>,
     /// Oturumun klavyeyi verdiği surface; içindeki yüzeyi compositor seçer.
     keyboard_owner: Option<SurfaceRef>,
+    focused_at: Instant,
     cursor: Option<&'static str>,
     host_layout_group: u32,
 }
@@ -394,7 +400,8 @@ impl State {
             _output_manager_state: output_manager_state,
             output,
             seat_state,
-            _seat: seat,
+            seat,
+            transfer: Default::default(),
             keyboard,
             pointer,
             data_device_state,
@@ -409,6 +416,7 @@ impl State {
             pressed_buttons: HashSet::new(),
             pointer_lock: None,
             keyboard_owner: None,
+            focused_at: Instant::now(),
             cursor: Some("default"),
             host_layout_group: 0,
         };
@@ -553,6 +561,7 @@ impl State {
         }
         if self.keyboard_owner != owner {
             self.release_pressed_keys();
+            self.focused_at = Instant::now();
         }
         self.keyboard_owner = owner;
         self.refresh_keyboard_focus();
@@ -585,6 +594,8 @@ impl State {
         if event.repeat {
             return;
         }
+        // Yapıştırmadan sonra yazılan, metnin önüne geçmesin.
+        self.flush_paste();
         // Ham evdev kodu XKB keycode'una +8 ile çevrilir.
         let keycode = Keycode::new(event.evdev.saturating_add(8));
         let state = if event.pressed {
@@ -850,6 +861,7 @@ impl State {
             if let Some(mut record) = self.surfaces.remove(&sref) {
                 record.cleanup_socket(&mut self.pending_listener_removals);
             }
+            self.remove_isolated(sref);
             self.clear_focus_for_surface(sref);
             self.events.push(WaylandEvent::Exited {
                 surface: sref,
@@ -895,6 +907,7 @@ impl State {
             }
         }
         ChildProcess::terminate_all_blocking(&mut procs);
+        self.clear_isolated();
         self.pointer_lock = None;
         self.pressed_buttons.clear();
     }
@@ -910,6 +923,7 @@ impl State {
                 procs.push(proc);
             }
         }
+        self.clear_isolated();
         self.pointer_lock = None;
         self.pressed_buttons.clear();
         self.pending_listener_removals.clear();
@@ -1758,6 +1772,29 @@ impl XdgShellHandler for State {
         self.emit_layout_if_changed(sref);
     }
 
+    fn app_id_changed(&mut self, surface: ToplevelSurface) {
+        if let Some(owner) = surface_ref_of_wl(surface.wl_surface()) {
+            let id = with_states(surface.wl_surface(), |s| {
+                s.data_map
+                    .get::<XdgToplevelSurfaceData>()
+                    .and_then(|d| d.lock().ok()?.app_id.clone())
+            });
+            if let Some(id) = id {
+                self.events.push(WaylandEvent::AppId(owner, id))
+            }
+        }
+    }
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        self.request_zoom(surface, true);
+    }
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.request_zoom(surface, false);
+    }
+
     fn title_changed(&mut self, surface: ToplevelSurface) {
         let Some(sref) = surface_ref_of_wl(surface.wl_surface()) else {
             return;
@@ -1852,7 +1889,16 @@ impl SeatHandler for State {
         &mut self.seat_state
     }
 
-    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let client = focused
+            .filter(|s| !self.is_isolated(s))
+            .and_then(Resource::client);
+        smithay::wayland::selection::data_device::set_data_device_focus(
+            &self.display_handle,
+            seat,
+            client,
+        );
+    }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         let name = match image {
@@ -1868,12 +1914,7 @@ impl SeatHandler for State {
     }
 }
 
-impl SelectionHandler for State {
-    type SelectionUserData = ();
-}
-
 impl ClientDndGrabHandler for State {}
-impl ServerDndGrabHandler for State {}
 
 impl DataDeviceHandler for State {
     fn data_device_state(&self) -> &DataDeviceState {
@@ -2003,7 +2044,10 @@ delegate_dispatch!(State: [WlShm: ()] => ShmState);
 delegate_dispatch!(State: [WlBuffer: ShmBufferUserData] => ShmState);
 delegate_output!(State);
 delegate_seat!(State);
-delegate_data_device!(State);
+// `delegate_data_device!` yerine elle: yalıtılmış istemcinin seçimi süzülür (bkz. `state/data.rs`).
+delegate_global_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
+delegate_dispatch!(State: [WlDataDeviceManager: ()] => DataDeviceState);
+delegate_dispatch!(State: [WlDataSource: DataSourceUserData] => DataDeviceState);
 delegate_viewporter!(State);
 delegate_cursor_shape!(State);
 
