@@ -20,6 +20,7 @@ Seçenekler:
                       Oturum yoksa başlatılır, varsa ona bağlanılır.
   --tty               --session ile: oturumu bu terminalde aç (nvim --remote-ui)
   --headless          --session ile: oturum sunucusunu ön planda çalıştır
+  --relay <sürüm>     --session ile: uzak pencere akışı (--connect kullanır)
   --start             --session ile: oturumu arka planda başlat, pencere açma
   --connect <sunucu> [oturum]
                       Uzak oturum: [kullanıcı@]sunucu[:port][/oturum] ya da ssh
@@ -51,13 +52,15 @@ pub struct CliArgs {
     pub fullscreen: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionMode {
     Window,
     Tty,
     Headless,
     Start,
     List,
+    /// Uzak pencerenin sunucu ucu; değer istemcinin akış sürümü.
+    Relay(String),
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +143,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
                 );
             }
             mode = m;
+            continue;
+        }
+        if let Some(val) = take_value(&arg, "--relay", &mut args)? {
+            mode = SessionMode::Relay(val);
             continue;
         }
         if let Some(val) = take_value(&arg, "--connect", &mut args)? {

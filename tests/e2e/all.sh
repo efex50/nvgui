@@ -24,6 +24,7 @@ session.sh
 tty.sh
 remote.sh
 connect.sh
+connect_time.sh
 dmabuf.sh
 image.sh
 media.sh

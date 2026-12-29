@@ -1,9 +1,11 @@
 //! `nvgui`: yerel Wayland/winit penceresinde `Session`'ı çalıştıran giriş noktası.
 
+mod bridge;
 mod cli;
 mod connect;
 mod headless;
 mod launch;
+mod relay;
 
 use std::process::ExitCode;
 use std::sync::Arc;
