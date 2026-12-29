@@ -49,6 +49,7 @@ local function install_keymaps(obj)
     return
   end
   local buf = obj.buf
+  lifecycle.map_restart(buf)
   vim.keymap.set("n", "i", function()
     obj:focus()
   end, {
@@ -89,6 +90,7 @@ function M.spawn(opts)
     argv = argv,
     name = opts.name,
     cwd = opts.cwd,
+    env = opts.env, profile = opts.profile, extra = opts.extra,
   })
 
   local obj = setmetatable({
@@ -106,6 +108,7 @@ function M.spawn(opts)
     buf = entry.buf,
     argv = copy_list(entry.argv),
     cwd = entry.cwd,
+    env = entry.env,
   })
 
   local win = lifecycle.place(entry.buf, placement)

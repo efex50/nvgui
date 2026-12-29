@@ -157,6 +157,7 @@ function M.setup(opts)
       gui.install_keys()
     end
   end
+  if opts.profiles ~= nil then require("nvgui.profiles").setup(opts.profiles) end
   if opts.handlers ~= nil then
     config.handlers = normalize_handlers(opts.handlers)
   end
@@ -311,6 +312,10 @@ end
 
 function M.list()
   return lifecycle.list()
+end
+
+function M.restart(buf)
+  return lifecycle.restart(buf)
 end
 
 function M.close(buf)

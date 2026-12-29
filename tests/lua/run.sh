@@ -37,4 +37,9 @@ timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/t
 echo "==> tests/lua/test_mpv.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_mpv.lua"
 
+for t in apps workspace health; do
+  echo "==> tests/lua/test_$t.lua"
+  timeout 45 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_$t.lua"
+done
+
 echo "==> Tüm Lua testleri geçti"

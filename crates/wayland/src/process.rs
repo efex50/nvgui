@@ -24,6 +24,7 @@ enum ClosingPhase {
 }
 
 pub(crate) struct ChildProcess {
+    pub(crate) output: crate::OutputReader,
     child: Child,
     pid: Pid,
     closing: Option<ClosingPhase>,
@@ -38,8 +39,6 @@ impl ChildProcess {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             // Kendi süreç grubunda başlasın; SIGTERM/SIGKILL yalnızca bu gruba gider.
             .process_group(0)
             .env("XDG_SESSION_TYPE", "wayland")
@@ -51,9 +50,8 @@ impl ChildProcess {
             cmd.current_dir(&spec.cwd);
         }
 
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
+        nvgui_core::ui::Environment(spec.env.clone()).apply(&mut cmd);
+        let output = crate::OutputReader::capture(&mut cmd).map_err(|e| e.to_string())?;
 
         // Soket izolasyonu çağıran env tarafından ezilemesin.
         cmd.env("WAYLAND_DISPLAY", socket_path)
@@ -72,14 +70,22 @@ impl ChildProcess {
         };
 
         Ok(Self {
+            output,
             child,
             pid,
             closing: None,
         })
     }
 
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub(crate) fn try_reap(&mut self) -> io::Result<Option<Option<i32>>> {
-        Ok(self.child.try_wait()?.map(|status| status.code()))
+        Ok(self.child.try_wait()?.map(|status| {
+            self.output.finish(status);
+            status.code()
+        }))
     }
 
     pub(crate) fn begin_close(&mut self, now: Instant) {

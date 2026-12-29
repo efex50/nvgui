@@ -137,6 +137,7 @@ local function install_keymaps(obj)
     return
   end
   local buf = obj.buf
+  lifecycle.map_restart(buf)
   local function map(lhs, fn, desc)
     vim.keymap.set("n", lhs, fn, {
       buffer = buf,
@@ -311,6 +312,7 @@ function M.new(opts)
     argv = argv,
     name = opts.name,
     cwd = opts.cwd,
+    env = opts.env, profile = opts.profile, extra = opts.extra,
   })
   viewports[entry.buf] = {}
 
@@ -329,6 +331,7 @@ function M.new(opts)
     buf = entry.buf,
     argv = copy_list(entry.argv),
     cwd = entry.cwd,
+    env = entry.env,
   })
 
   local win = lifecycle.place(entry.buf, placement)

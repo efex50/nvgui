@@ -591,8 +591,8 @@ open_path = function(session, abs_path, opts)
 
   session.last_open_id = session.last_open_id + 1
   local id = session.last_open_id
-  local restore = nil
-  if not is_reload and session.remember and config.remember then
+  local restore = opts.restore
+  if not restore and not is_reload and session.remember and config.remember then
     restore = store_get(abs_path)
   end
   session.pending_open = {
@@ -1211,7 +1211,10 @@ local function install_pdf_keymaps(session, opts)
   end, "sayfa metnini kayda yaz")
 
   map("r", function()
-    if session.path then
+    local lifecycle = require("nvgui.lifecycle")
+    if lifecycle.is_exited(buf) then
+      lifecycle.restart(buf)
+    elseif session.path then
       open_path(session, session.path, { is_reload = session.loaded })
     end
   end, "yeniden yükle")
@@ -1324,6 +1327,13 @@ function M.available()
     return false
   end
   return h.bin_exists(config.cmd)
+end
+
+function M.workspace(win)
+  local s = sessions[win]
+  if s and not s.closed and vim.api.nvim_win_get_buf(win) == s.canvas.buf then
+    return { kind = "pdf", path = s.path, zoom = s.canvas:view(win).zoom, page = s.page }
+  end
 end
 
 function M.attach(win, path, opts)
@@ -1480,41 +1490,60 @@ function M.attach(win, path, opts)
     end
   end)
 
-  local augroup = vim.api.nvim_create_augroup("nvgui_pdf_win_" .. win, { clear = true })
-  session.augroup = augroup
+  local function watch()
+    local augroup = vim.api.nvim_create_augroup("nvgui_pdf_win_" .. win, { clear = true })
+    session.augroup = augroup
 
-  vim.api.nvim_create_autocmd("WinClosed", {
-    group = augroup,
-    callback = function(ev)
-      if tonumber(ev.match) == session.win then
-        cleanup_session(session, true, false, false)
-      end
-    end,
-  })
+    vim.api.nvim_create_autocmd("WinClosed", {
+      group = augroup,
+      callback = function(ev)
+        if tonumber(ev.match) == session.win then
+          cleanup_session(session, true, false, false)
+        end
+      end,
+    })
 
-  vim.api.nvim_create_autocmd("BufWipeout", {
-    group = augroup,
-    buffer = cv.buf,
-    callback = function()
-      cleanup_session(session, false, false, false)
-    end,
-  })
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      group = augroup,
+      buffer = cv.buf,
+      callback = function()
+        cleanup_session(session, false, false, false)
+      end,
+    })
 
-  vim.api.nvim_create_autocmd("BufWinEnter", {
-    group = augroup,
-    callback = function()
-      if session.closed then
+    vim.api.nvim_create_autocmd("BufWinEnter", {
+      group = augroup,
+      callback = function()
+        if session.closed then
+          return
+        end
+        if h.is_showing_canvas(session) then
+          apply_winbar(session)
+        else
+          h.restore_winbar(session)
+        end
+      end,
+    })
+  end
+  watch()
+
+  -- Yeniden başlayan üreticinin belgesi yoktur; kalınan yer yeniden açtırılır.
+  require("nvgui.lifecycle").on(cv.buf, "restart", function()
+    if session.closed then
+      if sessions[win] and sessions[win] ~= session or not vim.api.nvim_win_is_valid(win) then
         return
       end
-      if h.is_showing_canvas(session) then
-        apply_winbar(session)
-      else
-        h.restore_winbar(session)
-      end
-    end,
-  })
+      session.closed = false
+      sessions[win] = session
+      watch()
+    end
+    clear_error(session)
+    local restore = session.loaded and { page = session.page, zoom = cv:view(win).zoom } or nil
+    session.loaded, session.meta, session.outline_items = false, nil, nil
+    open_path(session, session.path, { restore = restore })
+  end)
 
-  open_path(session, abs_path)
+  open_path(session, abs_path, {restore = opts.restore})
   return handle
 end
 

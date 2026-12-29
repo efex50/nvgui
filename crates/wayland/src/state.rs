@@ -478,6 +478,11 @@ impl State {
             }
         };
 
+        self.events.push(WaylandEvent::Started(
+            sref,
+            child.pid(),
+            child.output.log.clone(),
+        ));
         self.surfaces.insert(
             sref,
             SurfaceRecord::new(socket_path, spec.size, Some(child)),

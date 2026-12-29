@@ -34,6 +34,14 @@ PDF: `:Nvgui pdf [dosya]` ya da PDF dosyasını açmak yeterli (PDFium pakette g
 
 Müzik ve video (`mpv` gerekir): `:Nvgui music <dosya|dizin|m3u>` düzenlenebilir bir çalma listesi açar; `dd`/`p` listeyi değiştirir, `:w liste.m3u` kaydeder, `q` ile pencere kapanınca müzik sürer. `:Nvgui music pause|next|prev|stop|volume N|seek N` her yerden çalışır; statusline için `require('nvgui.music').status()`. `:Nvgui video <dosya|url>`: `<Space>` duraklat, `h`/`l` 5 sn, `H`/`L` 60 sn, `j`/`k` ses, `[`/`]` hız, `a` ses izi, `v`/`J` altyazı, `c` bölüm, `f` tam ekran, `q` kapat. Ayar: `mpv = { cmd = "mpv", args = {}, pause_hidden = true, autoplay_next = false }`. Video bitince son kare kalır, `<Space>` baştan oynatır; `autoplay_next = true` klasördeki sonraki videoya geçer.
 
+**Uygulama yönetimi** · `:Nvgui manager` açık uygulamaları listeler: `<CR>` odaklan, `d` kapat, `r` yeniden başlat, `l` hata günlüğü (son 64 KiB; kapanan son 20 uygulama için de durur), `R` yenile, `q` çık, `g?` yardım. Çöken uygulamanın buffer'ında `r` aynı bölmede yeniden başlatır; `:Nvgui restart [buf]` çalışanı da yeniden başlatır. Video oynatıcıyı kendi modülü yönetir.
+
+**Başlatma profilleri** · `setup({ profiles = { sunum = { argv = { "foot" }, cwd = "~/iş", env = { LANG = "C", SIR = false }, placement = "vsplit" } } })` tanımlar, `:Nvgui run @sunum [ek argümanlar]` çalıştırır. `env` değerleri hiçbir listede ve günlükte gösterilmez, `false` değişkeni kaldırır. Tırnaklı argüman tek argümandır: `:Nvgui run prog "a b"`.
+
+**Ölçüm ve tanı** · `:Nvgui stats` FPS, kare süreleri, bellek ve gizli/etkin uygulama sayısını gösteren küçük paneli açıp kapatır. `:checkhealth nvgui` eksik yardımcı programları ve etkilenen özellikleri yazar.
+
+**Çalışma alanları** · `:Nvgui workspace save|load|list|delete <ad>` sekmeleri, bölmeleri, dosyaları ve uygulamaları saklar ve geri açar. Başka yerden gelen ya da elle değiştirilen profil, onay vermeden program çalıştırmaz.
+
 **Seçici önizlemesi** · `require('telescope').load_extension('nvgui')` ile resim, PDF, videodan bir kare ve müzik kapağı görünür. Kapak yoksa parça bilgileri gösterilir. Diğer seçiciler `require('nvgui.preview').attach(win, yol)` çağırabilir. Video ve müzik önizlemesi için `ffmpeg` ve `ffprobe`, oynatma için `mpv` ayrıca kurulur. Fedora'da `sudo dnf install ffmpeg-free mpv` yeterlidir. `preview = { telescope = false }` yalnızca video ve müzik önizlemesini kapatır.
 
 Pencere: `<F11>` ya da `:Nvgui fullscreen [on|off]` tam ekran, `<S-F11>` ya da `:Nvgui zoom` bölmeyi tüm pencereye yayar ve geri alır (uygulama odaktayken de çalışır). `<C-+>`/`<C-->`/`<C-0>` yazı boyutu; kalıcı font için `vim.o.guifont = "Fira Code:h14"`. Tuşlar: `keys = { fullscreen = "<F11>", zoom = "<S-F11>", font_larger = { "<C-+>", "<C-=>" }, font_smaller = "<C-->", font_reset = "<C-0>" }`, `false` kapatır. Komut satırında `--fullscreen`.

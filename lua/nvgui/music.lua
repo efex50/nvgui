@@ -1434,6 +1434,10 @@ local function append_tracks(tracks)
   end
 end
 
+function M.workspace(buf)
+  if buf == state.buf then return state.current_path or (state.mpv_items[1] or {}).path end
+end
+
 function M.open(items, opts)
   opts = opts or {}
   local p = ensure_player(opts)

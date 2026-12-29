@@ -16,7 +16,7 @@ thiserror.workspace = true
 tracing.workspace = true
 calloop.workspace = true
 smithay.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["event"] }
 
 [dev-dependencies]
 wayland-client = "0.31.15"

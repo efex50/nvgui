@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nvgui_core::geometry::{Point, Size};
+use nvgui_core::id::{BufId, SurfaceRef};
 use nvgui_core::input::{InputMode, KeyEvent, Modifiers, PlatformEvent, PointerEvent};
 use nvgui_core::scene::Draw;
 use nvgui_core::surface::SurfaceState;
 use nvgui_core::ui::{Cell, InputConfig, LuaEvent, UiOp};
 use nvgui_nvim::{Endpoint, NvimEvent};
+use nvgui_wayland::WaylandEvent;
 use rustix::process::{Pid, Signal, kill_process};
 
 use crate::{Engine, Session, SessionConfig, SessionEvent};
@@ -850,4 +852,277 @@ fn spawn_after_compositor_death_fails_visibly() {
     session.exec_lua_for_test(r#"require("nvgui").spawn({ argv = { "foot" } })"#);
     pump_until(&mut session, TIMEOUT, |s| has_grid_text(s, "Failed"));
     assert!(!session.should_exit());
+}
+
+/// Ortam değişkeni `key=value` taşıyan canlı süreçler; sızıntı sayımı için.
+fn processes_with_env(entry: &str) -> usize {
+    fs::read_dir("/proc")
+        .expect("/proc")
+        .filter_map(Result::ok)
+        .filter(|d| {
+            d.file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        })
+        .filter_map(|d| fs::read(d.path().join("environ")).ok())
+        .filter(|env| env.split(|b| *b == 0).any(|v| v == entry.as_bytes()))
+        .count()
+}
+
+fn pump_for(session: &mut Session, duration: Duration) -> usize {
+    let end = Instant::now() + duration;
+    let mut redraws = 0;
+    while Instant::now() < end {
+        redraws += usize::from(session.pump());
+        if let Some(d) = session.next_deadline()
+            && Instant::now() >= d
+        {
+            redraws += usize::from(session.dispatch(SessionEvent::Timer));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    redraws
+}
+
+fn only_surface(session: &Session) -> Option<SurfaceRef> {
+    (1..100).find_map(|n| session.table().surface_for_buf(BufId(n)))
+}
+
+fn only_buf(session: &Session) -> BufId {
+    (1..100)
+        .map(BufId)
+        .find(|b| session.table().surface_for_buf(*b).is_some())
+        .expect("surface yok")
+}
+
+fn state_of(session: &Session, sref: SurfaceRef) -> Option<SurfaceState> {
+    session.table().entry(sref.id).map(|e| e.state.clone())
+}
+
+#[test]
+fn restart_ignores_late_events_of_previous_generation() {
+    let (mut session, _tmp) = new_test_session("restart-stale");
+    wait_ready_ui(&mut session);
+    session.exec_lua_for_test(r#"require("nvgui").spawn({ argv = { "sleep", "30" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let old = only_surface(&session).expect("ilk surface");
+    let buf = only_buf(&session);
+
+    session.exec_lua_for_test(&format!("require('nvgui').restart({})", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.table().surface_for_buf(buf).is_some_and(|n| n != old)
+    });
+    let new = session.table().surface_for_buf(buf).expect("yeni surface");
+    assert_eq!((new.id, new.generation), (old.id, old.generation + 1));
+
+    // Ters sıra: önce yeni neslin olayı, sonra eskisinin gecikmiş kapanışı ve hatası.
+    session.wayland_event_for_test(WaylandEvent::Mapped(new));
+    let before = state_of(&session, new);
+    session.wayland_event_for_test(WaylandEvent::Exited {
+        surface: old,
+        code: Some(1),
+    });
+    session.wayland_event_for_test(WaylandEvent::Failed(old, "eski hata".into()));
+    assert_eq!(state_of(&session, new), before);
+    assert!(matches!(
+        state_of(&session, new),
+        Some(SurfaceState::Initializing | SurfaceState::Ready | SurfaceState::Suspended)
+    ));
+    assert_eq!(session.active_wayland_count(), 1);
+    pump_for(&mut session, Duration::from_millis(300));
+    assert!(!has_grid_text(&session, "eski hata"));
+}
+
+#[test]
+fn crashing_program_runs_once_per_request() {
+    let (mut session, tmp) = new_test_session("restart-loop");
+    wait_ready_ui(&mut session);
+    let mark = tmp.path().join("kac-kez");
+    session.exec_lua_for_test(&format!(
+        r#"require("nvgui").spawn({{ argv = {{ "sh", "-c", 'echo x >> "$0"; echo patladim >&2; exit 7', {} }} }})"#,
+        lua_quote(&mark.to_string_lossy())
+    ));
+    let runs = || fs::read_to_string(&mark).map_or(0, |s| s.lines().count());
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_some_and(|r| state_of(s, r) == Some(SurfaceState::Disconnected))
+    });
+    pump_for(&mut session, Duration::from_secs(1));
+    assert_eq!(runs(), 1, "kendiliğinden yeniden denendi");
+    let first = only_surface(&session).expect("surface");
+    let buf = only_buf(&session);
+    let log = session.reports.text(buf);
+    assert!(
+        log.contains("patladim") && log.contains("Çıkış kodu 7"),
+        "{log}"
+    );
+    pump_until(&mut session, TIMEOUT, |s| {
+        has_grid_text(s, "patladim") && has_grid_text(s, "Çıkış:    7")
+    });
+
+    // Aynı buffer'da `r` tuşu tek bir deneme daha yapar.
+    session.exec_lua_for_test(&format!(
+        "vim.api.nvim_buf_call({}, function() vim.cmd('normal r') end)",
+        buf.0
+    ));
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.table().surface_for_buf(buf).is_some_and(|r| {
+            r.generation == first.generation + 1
+                && state_of(s, r) == Some(SurfaceState::Disconnected)
+        })
+    });
+    pump_for(&mut session, Duration::from_millis(500));
+    assert_eq!(runs(), 2);
+}
+
+fn twenty_restarts(prefix: &str, spawn: &str, mark: &str, open_sockets: usize) {
+    let (mut session, _tmp) = new_test_session(prefix);
+    wait_ready_ui(&mut session);
+    session.exec_lua_for_test(spawn);
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_some() && processes_with_env(mark) == 1
+    });
+    let first = only_surface(&session).expect("surface");
+    let buf = only_buf(&session);
+    session.exec_lua_for_test(&format!(
+        "for _ = 1, 20 do require('nvgui').restart({}) end",
+        buf.0
+    ));
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.table()
+            .surface_for_buf(buf)
+            .is_some_and(|r| r.generation == first.generation + 20)
+            && processes_with_env(mark) == 1
+            && !s.has_closing_producers_for_test()
+    });
+    let sockets = |s: &Session| {
+        let mut n = 0;
+        let mut dirs = vec![s.runtime_dir().to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let kind = entry.file_type().expect("tür");
+                if kind.is_dir() {
+                    dirs.push(entry.path());
+                } else if std::os::unix::fs::FileTypeExt::is_socket(&kind) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    // Canvas soketi üretici bağlanınca silinir; Wayland soketi yüzey boyunca durur.
+    pump_until(&mut session, TIMEOUT, |s| sockets(s) == open_sockets);
+    session.send_command_for_test(&format!("bwipeout! {}", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        processes_with_env(mark) == 0 && sockets(s) == 0
+    });
+}
+
+#[test]
+fn twenty_fast_wayland_restarts_leak_nothing() {
+    let mark = format!("NVGUI_TEST_MARK=w{}", std::process::id());
+    let value = mark.split_once('=').expect("=").1;
+    twenty_restarts(
+        "restart-20w",
+        &format!(
+            r#"require("nvgui.wayland").spawn({{ argv = {{ "sleep", "40" }}, env = {{ NVGUI_TEST_MARK = "{value}" }} }})"#
+        ),
+        &mark,
+        1,
+    );
+}
+
+#[test]
+fn twenty_fast_canvas_restarts_leak_nothing() {
+    let mark = format!("NVGUI_TEST_MARK=c{}", std::process::id());
+    let value = mark.split_once('=').expect("=").1;
+    twenty_restarts(
+        "restart-20c",
+        &format!(
+            r#"require("nvgui").canvas({{ argv = {{ {} }}, env = {{ NVGUI_TEST_MARK = "{value}" }} }})"#,
+            lua_quote(&triangle_bin().to_string_lossy())
+        ),
+        &mark,
+        0,
+    );
+}
+
+#[test]
+fn env_values_never_reach_ui_text_or_log_view() {
+    let (mut session, _tmp) = new_test_session("env-gizli");
+    wait_ready_ui(&mut session);
+    const SECRET: &str = "cok-gizli-7781";
+    session.exec_lua_for_test(&format!(
+        r#"
+        require("nvgui").setup({{ profiles = {{ gizli = {{
+          argv = {{ "sh", "-c", 'echo "deger=$SIR yol=${{HOME-yok}}" >/dev/stderr; exit 3' }},
+          env = {{ SIR = "{SECRET}", HOME = false }},
+        }} }} }})
+        vim.cmd("Nvgui run @gizli")
+        "#
+    ));
+    pump_until(&mut session, TIMEOUT, |s| has_grid_text(s, "yol=yok"));
+    let buf = only_buf(&session);
+    assert!(has_grid_text(&session, "deger=***"));
+    assert!(!has_grid_text(&session, SECRET));
+    assert!(!session.reports.text(buf).contains(SECRET));
+
+    session.send_command_for_test(&format!("lua require('nvgui.lifecycle').log({})", buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        has_grid_text(s, "Uygulama günlüğü")
+    });
+    session.exec_lua_for_test(
+        "vim.api.nvim_buf_set_lines(vim.api.nvim_create_buf(false, true), 0, -1, false, {}) \
+         local out = vim.inspect(require('nvgui').list()) \
+         assert(out:find('sleep') == nil and out:find('7781') == nil) vim.g.liste_temiz = true",
+    );
+    session.send_command_for_test(
+        "lua vim.api.nvim_echo({{ 'LISTE=' .. tostring(vim.g.liste_temiz) }}, false, {})",
+    );
+    session.send_command_for_test("Nvgui manager");
+    pump_until(&mut session, TIMEOUT, |s| {
+        has_grid_text(s, "Ad                  Durum")
+    });
+    assert!(!has_grid_text(&session, SECRET), "{}", grid_dump(&session));
+}
+
+#[test]
+fn stats_cost_nothing_while_closed_and_split_hidden_surfaces() {
+    let (mut session, _tmp) = new_test_session("stats");
+    wait_ready_ui(&mut session);
+    session.exec_lua_for_test(
+        r#"
+        require("nvgui").spawn({ argv = { "sleep", "30" }, placement = "current" })
+        vim.cmd("tabnew")
+        require("nvgui").spawn({ argv = { "sleep", "30" }, placement = "current" })
+        "#,
+    );
+    pump_until(&mut session, TIMEOUT, |s| s.active_wayland_count() == 2);
+    pump_for(&mut session, Duration::from_millis(500));
+    assert_eq!(session.reports.requests, 0);
+    assert!(session.reports.stats.is_none());
+    assert_eq!(pump_for(&mut session, Duration::from_millis(1200)), 0);
+
+    session.send_command_for_test("Nvgui stats");
+    pump_until(&mut session, TIMEOUT, |s| {
+        has_grid_text(s, "Etkin 1   Gizli 1") && s.reports.requests >= 2
+    });
+    assert!(
+        has_grid_text(&session, "(gizli)"),
+        "{}",
+        grid_dump(&session)
+    );
+
+    session.send_command_for_test("Nvgui stats");
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.reports.stats.is_none() && !has_grid_text(s, "Etkin 1")
+    });
+    pump_for(&mut session, Duration::from_millis(300));
+    let requests = session.reports.requests;
+    let redraws = pump_for(&mut session, Duration::from_millis(2300));
+    assert_eq!(
+        session.reports.requests, requests,
+        "kapalı panel istek yapıyor"
+    );
+    assert_eq!(redraws, 0, "kapalı panel yeniden çizdiriyor");
 }
