@@ -57,9 +57,9 @@ jobs:
         run: scripts/dev bash tests/lua/run.sh
 
   # ubuntu-latest'te GPU yok; senaryolar lavapipe ile koşar. Bunlar matris dışı, çünkü
-  # dmabuf ve media /dev/dri olmadan geçmiyor (elle, GPU'lu makinede `scripts/dev tests/e2e/all.sh dmabuf media`):
+  # dmabuf, media ve video_pool /dev/dri olmadan geçmiyor (elle, GPU'lu makinede `scripts/dev tests/e2e/all.sh dmabuf media video_pool`):
   #   dmabuf: nvgui DMA-BUF biçimi sunamaz (formats=0), mpv Vulkan aygıtı bulamaz.
-  #   media: nvgui içindeki mpv görüntü çıkışı açamaz (Vulkan aygıtı yok, EGL yazılım çizici).
+  #   media, video_pool: nvgui içindeki mpv görüntü çıkışı açamaz (Vulkan aygıtı yok, EGL yazılım çizici).
   #   pickers: depoda olmayan üç eklentinin yerel kopyasını ister (NVGUI_PICKERS_DIR).
   e2e:
     name: e2e (${{ matrix.group }})
@@ -79,6 +79,8 @@ jobs:
             scenarios: window preview telescope manage color
           - group: belge
             scenarios: markdown jupyter gallery pdf_notes synctex gitdiff mpris
+          - group: pano
+            scenarios: clipboard dnd float clipboard_remote remote_app ffvideo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
