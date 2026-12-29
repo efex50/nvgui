@@ -11,6 +11,7 @@
 //! - `{type = "scroll", y}`
 //! - `{type = "pan", dx, dy}`: göreli kaydırma
 //! - `{type = "zoom", factor}`: göreli yakınlaştırma; 0 sıfırlar
+//! - `{type = "view", first, last}`: ekrandaki Markdown satır aralığı
 //!
 //! Tüm satır ve sütun değerleri 0 tabanlıdır; `col` bayt cinsindendir.
 
@@ -89,6 +90,10 @@ pub enum OutboundMsg {
     },
     Zoom {
         factor: f32,
+    },
+    View {
+        first: usize,
+        last: usize,
     },
 }
 
@@ -184,6 +189,11 @@ pub fn encode_outbound(msg: &OutboundMsg) -> Result<Vec<u8>, ProtocolError> {
             (Value::from("type"), Value::from("pan")),
             (Value::from("dx"), Value::F64(f64::from(*dx))),
             (Value::from("dy"), Value::F64(f64::from(*dy))),
+        ]),
+        OutboundMsg::View { first, last } => Value::Map(vec![
+            (Value::from("type"), Value::from("view")),
+            (Value::from("first"), Value::from(*first as u64)),
+            (Value::from("last"), Value::from(*last as u64)),
         ]),
         OutboundMsg::Zoom { factor } => Value::Map(vec![
             (Value::from("type"), Value::from("zoom")),

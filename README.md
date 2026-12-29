@@ -14,6 +14,8 @@ target/release/nvgui --clean belge.typ
 | Komut | İş |
 |---|---|
 | `:Nvgui typst` | Canlı typst önizlemesi (kaydetmeden güncellenir) |
+| `:Nvgui markdown` | Markdown'da önizleme ile düz metin arasında geçiş |
+| `:Nvgui jupyter run` | `# %%` hücresini Jupyter çekirdeğinde çalıştırır |
 | `:Nvgui triangle` | RGBA üçgen, canvas testi |
 | `:Nvgui run <program>` | Wayland uygulamasını split'te açar; `i` ile içine gir, `Esc Esc` ya da `Ctrl+\` ile çık |
 | `:Nvgui remote <hedef> <komut...>` | Yalnız o uygulamayı sunucuda çalıştırıp yerel split'te gösterir |
@@ -28,6 +30,10 @@ target/release/nvgui --clean belge.typ
 Kalıcı oturum: `nvgui --session is` pencereyi kapatsan da yaşar, aynı komut geri döner. `--tty` aynı oturumu terminalde açar, `:detach` grafik görünümü geri getirir. `--list-sessions` listeler, `:qa` bitirir. Dosyaları `~/.local/state/nvgui/sessions/` altındadır.
 
 `:Show <dosya>` (uzun adı `:Nvgui open`) dosyayı türüne göre açar: resim, PDF, video ve müzik kendi görüntüleyicisinde, `.typ` önizlemesiyle, metin normal düzenleyicide, diğer ikili dosyalar ve web adresleri sistem uygulamasıyla. Tür uzantıdan, uzantı yoksa içerikten anlaşılır. `:edit` ve yerleşik `:Open` (sistem uygulaması) değişmez. Bir uzantıyı harici uygulamaya bağlamak için: `handlers = { pdf = { "zathura" }, svg = false }` (`false`: metin olarak aç).
+
+Markdown: `.md` açılınca pencerede doğrudan önizleme görünür (GUI yoksa sıradan metin). `i` `a` `I` `A` `o` `<CR>` ya da çift tık aynı pencerede metne geçer; `<Esc>` önce normal moda, bir kez daha basılınca önizlemeye döner. Pencerede hep dosyanın kendisi durur: `:w`, `:q`, `:bd`, `gf` her zamanki gibi çalışır. Belirli satıra atlayan açılışlar (`+120`, quickfix, arama), diff, kayan pencere, git iletisi ve 1 MB üstü dosyalar metin açılır. Önizlemede metni değiştiren tuşlar (`d` `c` `x` `p` `u`, görsel mod, `@`…) gizli metne dokunmaz, yalnız bir ileti verir; `:` komutları, `/`, `y` ve kendi eşlemeleriniz çalışır. Önizlemede `hjkl`, `gg`/`G`, `+`/`-`/`0` ve tekerlek gezdirir; tek tık imleci taşır; `:vs` ile yan yana metin ve önizleme olur. Kod renklendirme, tablo, görev listesi, dipnot, belge dizinindeki yerel resimler, LaTeX formülleri (`$…$`, `$$…$$`) ve Mermaid desteklenir: `mmdc` varsa onunla, yoksa yerleşik basit akış/sıra diyagramı çizicisiyle. `:Nvgui markdown export [dosya.pdf]` PDF yazar (ayrıca `nvgui-typst belge.md --pdf çıktı.pdf`). Ayar: `markdown = { auto = true }`; örnek: `examples/markdown/ornek.md`.
+
+Jupyter: `# %%` hücreli `.py` dosyaları ve `.ipynb` (hücreli metin olarak açılır, nbformat 4 olarak kaydedilir; üst veri ve çıktılar korunur, bozuk defterin üstüne yazılmaz). `:Nvgui jupyter run|run_all|run_above|interrupt|restart|stop|output`. Çıktı hücrenin altında görünür; matplotlib grafikleri yan bölmede açılır ve orada `hjkl` veriyi kaydırır, `+`/`-`/tekerlek yakınlaştırır, `0` sıfırlar (her seferinde yeniden çizilir). Seçilen Python'da `jupyter_client` ve `ipykernel` gerekir: `python3 -m venv .venv && .venv/bin/pip install jupyter_client ipykernel matplotlib`. Ayar: `jupyter = { python = "/yol/.venv/bin/python", max_lines = 12, keys = { run = "<leader>jr" } }` (tuşlar yalnız ayarlanırsa). `python` verilmezse `$VIRTUAL_ENV`, sonra `python3`. `.ipynb` içinde `:w`, bu oturumda çalıştırılan hücrelerin çıktılarını nbformat 4 olarak yazar; diğer hücrelerin eski çıktıları korunur ve açılışta hücre altında görünür (resimler `:Nvgui jupyter output` ile açılır).
 
 Resimler: `:Nvgui image [dosya]` ya da resim dosyasını açmak yeterli (PNG, JPEG, WebP, GIF, BMP; SVG metin olarak açılır, komutla görüntülenir). `0` sığdırır, `1` %100, `+`/`-` ve `hjkl`/oklar gezdirir. Ayar: `image = { auto_open = true, telescope = true }`. Başka eklentiler `require('nvgui.image').attach(win, yol)` kullanır.
 

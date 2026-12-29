@@ -3,22 +3,29 @@
 //! Kullanım:
 //!   `nvgui-typst <ana-dosya.typ> [--root <dizin>]`
 //!   `nvgui-typst <ana-dosya.typ> [--root <dizin>] --ppm <çıktı.ppm> --size WxH`
+//!   `nvgui-typst <belge.md> [--markdown] [--pdf <çıktı.pdf>] [--stdin]`
+//!
+//! `.md` uzantısı ya da `--markdown` kaynağı Markdown sayar; `--stdin` metni
+//! diskten değil standart girdiden okur (kaydedilmemiş buffer).
 
 use nvgui_core::frame::{AlphaMode, PixelFormat};
 use nvgui_core::geometry::{PixelRect, Size};
 use nvgui_ipc::client::{CanvasClient, ClientError, Event};
 use nvgui_ipc::shm::MAX_DIM;
 use nvgui_typst::compiler::{
-    ClickAction, CompiledDoc, CompilerHandle, compile_once, resolve_click, resolve_cursor,
+    ClickAction, CompiledDoc, CompilerHandle, Frontend, compile_once, resolve_click, resolve_cursor,
 };
 use nvgui_typst::keys::view_action;
+use nvgui_typst::markdown::frontend::{MarkdownFrontend, MdView};
 use nvgui_typst::protocol::{InboundMsg, OutboundMsg, decode_inbound, encode_outbound};
 use nvgui_typst::render::{DocLayout, PageCache, write_ppm};
 use nvgui_typst::world::PreviewWorld;
 use std::env;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+use typst::introspection::PagedPosition;
 
 const DEFAULT_SIZE: Size = Size {
     width: 800,
@@ -33,7 +40,12 @@ struct Args {
     root: Option<PathBuf>,
     ppm: Option<PathBuf>,
     size: Size,
+    pdf: Option<PathBuf>,
+    markdown: bool,
+    stdin: bool,
 }
+
+const USAGE: &str = "kullanım: nvgui-typst <belge.typ|belge.md> [--root <dizin>] [--markdown] [--stdin] [--pdf <çıktı>] [--ppm <çıktı> --size WxH]";
 
 fn parse_size(raw: &str) -> Result<Size, String> {
     let (w_str, h_str) = raw
@@ -59,6 +71,9 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
     let mut root: Option<PathBuf> = None;
     let mut ppm: Option<PathBuf> = None;
     let mut size = DEFAULT_SIZE;
+    let mut pdf = None;
+    let mut markdown = false;
+    let mut stdin = false;
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -75,18 +90,26 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
                     .ok_or_else(|| "--ppm için çıktı yolu gerekli".to_owned())?;
                 ppm = Some(PathBuf::from(val));
             }
+            "--pdf" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--pdf için çıktı yolu gerekli".to_owned())?;
+                pdf = Some(PathBuf::from(val));
+            }
+            "--markdown" => markdown = true,
+            "--stdin" => stdin = true,
+            "--" => {
+                if let Some(path) = args.next() {
+                    main_file = Some(PathBuf::from(path));
+                }
+            }
             "--size" => {
                 let val = args
                     .next()
                     .ok_or_else(|| "--size için WxH gerekli".to_owned())?;
                 size = parse_size(&val)?;
             }
-            "--help" | "-h" => {
-                return Err(
-                    "kullanım: nvgui-typst <ana-dosya.typ> [--root <dizin>] [--ppm <çıktı> --size WxH]"
-                        .into(),
-                );
-            }
+            "--help" | "-h" => return Err(USAGE.into()),
             other if other.starts_with('-') => {
                 return Err(format!("bilinmeyen seçenek: {other}"));
             }
@@ -99,16 +122,20 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
         }
     }
 
-    let main_file = main_file.ok_or_else(|| {
-        "kullanım: nvgui-typst <ana-dosya.typ> [--root <dizin>] [--ppm <çıktı> --size WxH]"
-            .to_owned()
-    })?;
+    let main_file = main_file.ok_or_else(|| USAGE.to_owned())?;
+    markdown |= main_file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"));
 
     Ok(Args {
         main_file,
         root,
         ppm,
         size,
+        pdf,
+        markdown,
+        stdin,
     })
 }
 
@@ -126,18 +153,78 @@ fn send_msg(client: &mut CanvasClient, msg: &OutboundMsg) -> Result<(), ClientEr
     Ok(())
 }
 
-fn run_ppm(args: &Args, out_path: &Path) -> Result<(), String> {
+fn source_text(args: &Args) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    if args.stdin {
+        std::io::stdin()
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("girdi okunamadı: {e}"))?;
+    } else {
+        match std::fs::read(&args.main_file) {
+            Ok(b) => bytes = b,
+            // Henüz kaydedilmemiş belge: içerik ilk mesajla gelir.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", args.main_file.display())),
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn compile_batch(args: &Args) -> Result<CompiledDoc, String> {
     let mut world =
         PreviewWorld::new(&args.main_file, args.root.as_deref()).map_err(|e| e.to_string())?;
-    let compiled = compile_once(&mut world, 1);
-    let Some(doc) = compiled.compiled else {
+    let compiled = if args.markdown {
+        let text = source_text(args)?;
+        let mut frontend = MarkdownFrontend::new(&world, text, None);
+        let out = frontend.compile(&mut world, Default::default(), 1);
+        for w in &out.warnings {
+            eprintln!("nvgui-typst: {}. satır: {}", w.line + 1, w.message);
+        }
+        out
+    } else {
+        if args.stdin {
+            let text = source_text(args)?;
+            let main = world.main_path().to_path_buf();
+            world.set_overlay(&main, text).map_err(|e| e.to_string())?;
+        }
+        compile_once(&mut world, 1)
+    };
+    compiled.compiled.ok_or_else(|| {
         let msgs: Vec<String> = compiled
             .diagnostics
             .iter()
             .map(|d| format!("{}:{}:{}: {}", d.path, d.line + 1, d.col + 1, d.message))
             .collect();
-        return Err(format!("derleme hatası:\n{}", msgs.join("\n")));
-    };
+        format!("derleme hatası:\n{}", msgs.join("\n"))
+    })
+}
+
+/// Yarım dosya bırakmamak için geçici dosyaya yazıp yerine taşır.
+fn run_pdf(args: &Args, out_path: &Path) -> Result<(), String> {
+    let doc = compile_batch(args)?;
+    let bytes = typst_pdf::pdf(&doc.document, &typst_pdf::PdfOptions::default()).map_err(|e| {
+        format!(
+            "PDF üretilemedi: {}",
+            e.iter()
+                .map(|d| d.message.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    })?;
+    let mut name = std::ffi::OsString::from(".");
+    name.push(out_path.file_name().ok_or("geçersiz PDF yolu")?);
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = out_path.with_file_name(name);
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, out_path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("PDF yazılamadı ({}): {e}", out_path.display())
+        })
+}
+
+fn run_ppm(args: &Args, out_path: &Path) -> Result<(), String> {
+    let doc = compile_batch(args)?;
 
     let layout = DocLayout::compute(&doc.document, args.size.width, 1.0);
     let stride = args.size.width * 4;
@@ -158,10 +245,38 @@ fn run_ppm(args: &Args, out_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("PPM yazılamadı ({}): {e}", out_path.display()))
 }
 
+/// Ekranda görünen ilk ve son Markdown satırı.
+fn visible_lines(md: &MdView, layout: &DocLayout, top: u32, height: u32) -> Option<(usize, usize)> {
+    let (top, bottom) = (top as f32, top as f32 + height as f32);
+    let mut range: Option<(usize, usize)> = None;
+    for a in &md.anchors {
+        let position = PagedPosition {
+            page: std::num::NonZeroUsize::new(a.page + 1)?,
+            point: a.point,
+        };
+        let y = layout.position_to_content_y(&position)?;
+        if y >= top - 1.0 && y < bottom {
+            let line = md.line_col(a.md).0;
+            range = Some(range.map_or((line, line), |(f, l)| (f.min(line), l.max(line))));
+        }
+    }
+    range
+}
+
 fn run_live(args: &Args) -> Result<(), String> {
     let world =
         PreviewWorld::new(&args.main_file, args.root.as_deref()).map_err(|e| e.to_string())?;
-    let mut compiler = CompilerHandle::spawn(world);
+    let main_path = world.main_path().to_path_buf();
+    let mut compiler = if args.markdown {
+        let text = source_text(args)?;
+        CompilerHandle::spawn_with(world, move |world, waker| {
+            Box::new(MarkdownFrontend::new(world, text, Some(waker)))
+        })
+    } else {
+        CompilerHandle::spawn(world)
+    };
+    // Markdown düzenleyiciye görünen satırları bildirir.
+    let mut last_view = None;
 
     let mut client = CanvasClient::connect_from_env().map_err(|e| e.to_string())?;
     let mut size = DEFAULT_SIZE;
@@ -185,6 +300,7 @@ fn run_live(args: &Args) -> Result<(), String> {
     let mut layout: Option<DocLayout> = None;
     let mut last_content_size: Option<Size> = None;
     let mut dirty = false;
+    let mut view_dirty = true;
 
     loop {
         if let Some(output) = compiler.try_recv_latest() {
@@ -210,7 +326,23 @@ fn run_live(args: &Args) -> Result<(), String> {
                 layout = Some(new_layout);
                 current = Some(compiled);
                 dirty = true;
+                view_dirty = true;
             }
+        }
+
+        if view_dirty
+            && let (Some(compiled), Some(doc_layout)) = (current.as_ref(), layout.as_ref())
+            && let Some(md) = &compiled.markdown
+            && visible
+        {
+            let (_, top) = doc_layout.clamp_scroll(scroll_x, scroll_y, size.width, size.height);
+            if let Some((first, last)) = visible_lines(md, doc_layout, top, size.height)
+                && last_view != Some((first, last))
+            {
+                last_view = Some((first, last));
+                let _ = send_msg(&mut client, &OutboundMsg::View { first, last });
+            }
+            view_dirty = false;
         }
 
         if dirty
@@ -287,12 +419,14 @@ fn run_live(args: &Args) -> Result<(), String> {
                         layout = Some(new_layout);
                     }
                     dirty = true;
+                    view_dirty = true;
                 }
             }
             Some(Event::Visible(v)) => {
                 visible = v;
                 if visible {
                     dirty = true;
+                    view_dirty = true;
                 }
             }
             Some(Event::Viewport(vp)) => {
@@ -327,6 +461,7 @@ fn run_live(args: &Args) -> Result<(), String> {
                 }
                 if zoom_changed || scroll_changed {
                     dirty = true;
+                    view_dirty = true;
                 }
             }
             Some(Event::Click { u, v, .. }) => {
@@ -370,14 +505,23 @@ fn run_live(args: &Args) -> Result<(), String> {
             }
             Some(Event::Message(raw)) => match decode_inbound(&raw) {
                 Ok(InboundMsg::Source { path, text }) => {
-                    let abs = PathBuf::from(path);
+                    let mut abs = PathBuf::from(path);
+                    // Kaynak yolu sembolik bağlantı içerebilir.
+                    if args.markdown {
+                        abs.clone_from(&main_path);
+                    }
                     if let Err(err) = compiler.submit_source(abs, text) {
                         eprintln!("nvgui-typst: kaynak reddedildi: {err}");
                     }
                 }
                 Ok(InboundMsg::Cursor { path, byte }) => {
+                    let path = if args.markdown {
+                        main_path.clone()
+                    } else {
+                        PathBuf::from(path)
+                    };
                     if let (Some(compiled), Some(doc_layout)) = (current.as_ref(), layout.as_ref())
-                        && let Some(pos) = resolve_cursor(compiled, Path::new(&path), byte)
+                        && let Some(pos) = resolve_cursor(compiled, &path, byte)
                         && let Some(target_y) = doc_layout.position_to_content_y(&pos)
                     {
                         let (vx, vy) =
@@ -413,9 +557,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = match args.ppm.as_deref() {
-        Some(path) => run_ppm(&args, path),
-        None => run_live(&args),
+    let result = match (args.pdf.as_deref(), args.ppm.as_deref()) {
+        (Some(path), _) => run_pdf(&args, path),
+        (None, Some(path)) => run_ppm(&args, path),
+        (None, None) => run_live(&args),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

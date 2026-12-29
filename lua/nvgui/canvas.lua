@@ -68,21 +68,21 @@ local function resolve_win(buf, explicit_win)
     if not w or w <= 0 then
       error("nvgui: geçersiz pencere kimliği: " .. tostring(explicit_win), 2)
     end
-    if not vim.api.nvim_win_is_valid(w) or vim.api.nvim_win_get_buf(w) ~= buf then
+    if not vim.api.nvim_win_is_valid(w) or sync.shown_buf(w) ~= buf then
       return nil
     end
     return w
   end
 
   local cur = vim.api.nvim_get_current_win()
-  if vim.api.nvim_win_is_valid(cur) and vim.api.nvim_win_get_buf(cur) == buf then
+  if vim.api.nvim_win_is_valid(cur) and sync.shown_buf(cur) == buf then
     return cur
   end
 
   local wins = vim.api.nvim_list_wins()
   for i = 1, #wins do
     local w = wins[i]
-    if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) == buf then
+    if vim.api.nvim_win_is_valid(w) and sync.shown_buf(w) == buf then
       return w
     end
   end
@@ -281,10 +281,10 @@ end
 
 function Canvas:view(win)
   local target_win = resolve_win(self.buf, win)
-  if not target_win then
-    return default_viewport()
-  end
-  local vp = get_or_init_vp(self.buf, target_win)
+  -- Pencere şu an başka içerik gösteriyorsa kalınan yer okunur, kayıt açılmaz.
+  local vp = target_win and get_or_init_vp(self.buf, target_win)
+    or (viewports[self.buf] or {})[sync.to_int(win) or 0]
+    or default_viewport()
   return {
     scroll_x = vp.scroll_x,
     scroll_y = vp.scroll_y,
@@ -311,7 +311,9 @@ function M.new(opts)
   end
 
   local argv = lifecycle.validate_argv(opts.argv)
-  local placement = lifecycle.validate_placement(opts.placement)
+  -- "hidden": pencereye yerleştirmeden (Markdown önizlemesi pencereyi kendisi eşler).
+  local hidden = opts.placement == "hidden"
+  local placement = not hidden and lifecycle.validate_placement(opts.placement)
 
   local entry = lifecycle.create_proxy({
     kind = "canvas",
@@ -344,13 +346,15 @@ function M.new(opts)
     error("nvgui: GUI bağlı değil" .. (err and (": " .. tostring(err)) or ""), 2)
   end
 
-  local placed, win = pcall(lifecycle.place, entry.buf, placement)
-  if not placed then
-    lifecycle.close(entry.buf)
-    error(win, 0)
+  if not hidden then
+    local placed, win = pcall(lifecycle.place, entry.buf, placement)
+    if not placed then
+      lifecycle.close(entry.buf)
+      error(win, 0)
+    end
+    obj.win = win
+    ensure_buf_viewports(entry.buf)[win] = default_viewport()
   end
-  obj.win = win
-  ensure_buf_viewports(entry.buf)[win] = default_viewport()
   sync.sync_wins()
 
   return obj
@@ -374,6 +378,14 @@ end
 function M._on_viewport(win, scroll_x, scroll_y, zoom)
   local id = sync.to_int(win)
   if not id or not is_finite(scroll_x) or not is_finite(scroll_y) or not is_finite(zoom) or zoom <= 0 then
+    return false
+  end
+  local active = sync.win_buf(id)
+  if active ~= nil then
+    if viewports[active] or lifecycle.get(active) then
+      ensure_buf_viewports(active)[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
+      return true
+    end
     return false
   end
   for _, map in pairs(viewports) do
