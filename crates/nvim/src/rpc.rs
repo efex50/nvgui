@@ -7,9 +7,10 @@ use crate::{Endpoint, NvimEvent, RequestId};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select};
 use rmpv::Value;
 use std::io::{self, BufReader, Read, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 /// Okuyucu -> tüketici FIFO kapasitesi (mimari §5).
 const EVENT_QUEUE_CAP: usize = 128;
@@ -17,6 +18,8 @@ const EVENT_QUEUE_CAP: usize = 128;
 const WRITE_QUEUE_CAP: usize = 256;
 /// Ters yönlü RPC isteklerinin hata yanıtları için öncelikli kuyruk.
 const REPLY_QUEUE_CAP: usize = 64;
+/// Boru kapandıktan sonra gömülü Neovim'in çıkmasına tanınan süre.
+const EXIT_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NvimError {
@@ -40,6 +43,8 @@ pub struct NvimClient {
     shutdown_tx: Option<Sender<()>>,
     next_id: AtomicU32,
     closed: Arc<AtomicBool>,
+    /// Temiz EOF dışındaki ilk kopma nedeni.
+    failure: Arc<OnceLock<String>>,
     guard: Option<TransportGuard>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
@@ -54,7 +59,10 @@ impl NvimClient {
         let (reply_tx, reply_rx) = bounded(REPLY_QUEUE_CAP);
         let (shutdown_tx, shutdown_rx) = bounded::<()>(0);
         let closed = Arc::new(AtomicBool::new(false));
+        let failure = Arc::new(OnceLock::new());
 
+        let reader_failure = Arc::clone(&failure);
+        let writer_failure = Arc::clone(&failure);
         let reader_closed = Arc::clone(&closed);
         let reader_waker = Arc::clone(&waker);
         let reader_shutdown = shutdown_rx.clone();
@@ -68,6 +76,7 @@ impl NvimClient {
                     reader_shutdown,
                     reader_closed,
                     reader_waker,
+                    &reader_failure,
                 );
             })
             .map_err(|e| NvimError::Thread(e.to_string()))?;
@@ -86,6 +95,7 @@ impl NvimClient {
                     shutdown_handle,
                     writer_closed,
                     writer_waker,
+                    &writer_failure,
                 );
             }) {
             Ok(handle) => handle,
@@ -107,6 +117,7 @@ impl NvimClient {
             shutdown_tx: Some(shutdown_tx),
             next_id: AtomicU32::new(1),
             closed,
+            failure,
             guard,
             reader: Some(reader),
             writer: Some(writer),
@@ -153,6 +164,26 @@ impl NvimClient {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// `Closed` sonrasında: kapanış olağan değilse nedeni. `:qa` ve sunucunun bağlantıyı
+    /// temiz kapatması olağandır.
+    pub fn failure_report(&mut self) -> Option<String> {
+        let failure = self.failure.get().cloned();
+        let status = self.guard.as_mut().and_then(|g| g.exit_status(EXIT_WAIT));
+        match status {
+            Some(Ok(Some(status))) if status.success() => None,
+            Some(Ok(Some(status))) => Some(match failure {
+                Some(err) => format!("neovim bitti: {status}\nrpc: {err}"),
+                None => format!("neovim bitti: {status}"),
+            }),
+            Some(Ok(None)) => Some(format!(
+                "neovim çalışırken bağlantı koptu: {}",
+                failure.as_deref().unwrap_or("neden bilinmiyor")
+            )),
+            Some(Err(err)) => Some(format!("neovim durumu okunamadı: {err}")),
+            None => failure,
+        }
     }
 
     fn enqueue(&self, frame: Value) -> Result<(), NvimError> {
@@ -210,6 +241,7 @@ fn reader_loop(
     shutdown_rx: Receiver<()>,
     closed: Arc<AtomicBool>,
     waker: Waker,
+    failure: &OnceLock<String>,
 ) {
     let mut reader = BufReader::new(EintrReader(io));
     let mut redraw = RedrawParser::new();
@@ -222,7 +254,12 @@ fn reader_loop(
             Ok(v) => v,
             Err(err) => {
                 if !closed.load(Ordering::Acquire) {
-                    tracing::debug!(error = %err, "nvim rpc read loop ended");
+                    if is_eof(&err) {
+                        tracing::debug!(error = %err, "nvim rpc read loop ended");
+                    } else {
+                        tracing::warn!(error = %err, "nvim rpc okunamadı");
+                        let _ = failure.set(format!("okuma: {err}"));
+                    }
                 }
                 break;
             }
@@ -243,6 +280,15 @@ fn reader_loop(
     if event_tx.send(NvimEvent::Closed).is_ok() || !was_closed {
         waker();
     }
+}
+
+fn is_eof(err: &rmpv::decode::Error) -> bool {
+    use rmpv::decode::Error;
+    matches!(
+        err,
+        Error::InvalidMarkerRead(e) | Error::InvalidDataRead(e)
+            if matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset)
+    )
 }
 
 fn handle_message(
@@ -353,6 +399,8 @@ fn send_error_reply(
     }
 }
 
+// İş parçacığı giriş noktası: her bağımsız değişken ayrı bir kanal ya da bayraktır.
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     mut io: TransportWriter,
     write_rx: Receiver<Vec<u8>>,
@@ -361,6 +409,7 @@ fn writer_loop(
     shutdown_handle: TransportShutdown,
     closed: Arc<AtomicBool>,
     waker: Waker,
+    failure: &OnceLock<String>,
 ) {
     loop {
         if closed.load(Ordering::Acquire) {
@@ -387,7 +436,11 @@ fn writer_loop(
 
         if let Err(err) = write_all_retry(&mut io, &frame) {
             if !closed.load(Ordering::Acquire) {
-                tracing::debug!(error = %err, "nvim rpc write loop failed");
+                tracing::warn!(error = %err, "nvim rpc yazılamadı");
+                // Neovim biterken boruyu kapatır; o durumda belirleyici olan çıkış durumudur.
+                if err.kind() != io::ErrorKind::BrokenPipe {
+                    let _ = failure.set(format!("yazma: {err}"));
+                }
             }
             closed.store(true, Ordering::Release);
             shutdown_handle.shutdown();
@@ -483,10 +536,13 @@ mod tests {
 
     fn embed_client() -> (NvimClient, Arc<AtomicUsize>) {
         let (waker, count) = noop_waker();
+        // Temiz ortamda günlük dizini yoktur; nvim'in uyarısı ENTER isteminde takılır.
         let client = NvimClient::connect(
             Endpoint::Embed {
-                program: "nvim".into(),
+                program: "env".into(),
                 args: vec![
+                    "NVIM_LOG_FILE=/dev/null".into(),
+                    "nvim".into(),
                     "--clean".into(),
                     "-u".into(),
                     "NONE".into(),
@@ -612,6 +668,18 @@ mod tests {
     }
 
     #[test]
+    fn only_abnormal_nvim_exit_is_reported() {
+        for (command, abnormal) in [("qall!", false), ("cquit 3", true)] {
+            let (mut client, _) = embed_client();
+            attach_ui(&client);
+            let _ = client.notify("nvim_command", vec![Value::from(command)]);
+            assert!(wait_event(&client, TIMEOUT, |ev| matches!(ev, NvimEvent::Closed)).is_some());
+            let report = client.failure_report();
+            assert_eq!(report.is_some(), abnormal, "{command}: {report:?}");
+        }
+    }
+
+    #[test]
     fn lua_notification_arrives_before_flush() {
         let (client, _) = embed_client();
         attach_ui(&client);
@@ -624,7 +692,18 @@ mod tests {
             other => panic!("unexpected api_info: {other:?}"),
         };
 
-        // Drain initial redraw events.
+        // Açılış bitmeden `redraw` etkisizdir; yük altında sabit bekleme yetmez.
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let id = client
+                .request("nvim_eval", vec![Value::from("v:vim_did_enter")])
+                .expect("vim_did_enter");
+            if wait_reply(&client, id).expect("eval") == Value::from(1) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "nvim açılışı bitmedi");
+            thread::sleep(Duration::from_millis(5));
+        }
         let drain_until = Instant::now() + Duration::from_millis(150);
         while Instant::now() < drain_until {
             if client.try_recv().is_none() {

@@ -14,8 +14,11 @@ target/release/nvgui --clean belge.typ
 | Komut | İş |
 |---|---|
 | `:Nvgui typst` | Canlı typst önizlemesi (kaydetmeden güncellenir) |
+| `:Nvgui markdown` | Markdown'da önizleme ile düz metin arasında geçiş |
+| `:Nvgui jupyter run` | `# %%` hücresini Jupyter çekirdeğinde çalıştırır |
 | `:Nvgui triangle` | RGBA üçgen, canvas testi |
 | `:Nvgui run <program>` | Wayland uygulamasını split'te açar; `i` ile içine gir, `Esc Esc` ya da `Ctrl+\` ile çık |
+| `:Nvgui remote <hedef> <komut...>` | Yalnız o uygulamayı sunucuda çalıştırıp yerel split'te gösterir |
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — kararlar, sahiplik, protokoller
 - [docs/ROADMAP.md](docs/ROADMAP.md) — kilometre taşları ve iş paketleri
@@ -28,20 +31,52 @@ Kalıcı oturum: `nvgui --session is` pencereyi kapatsan da yaşar, aynı komut 
 
 `:Show <dosya>` (uzun adı `:Nvgui open`) dosyayı türüne göre açar: resim, PDF, video ve müzik kendi görüntüleyicisinde, `.typ` önizlemesiyle, metin normal düzenleyicide, diğer ikili dosyalar ve web adresleri sistem uygulamasıyla. Tür uzantıdan, uzantı yoksa içerikten anlaşılır. `:edit` ve yerleşik `:Open` (sistem uygulaması) değişmez. Bir uzantıyı harici uygulamaya bağlamak için: `handlers = { pdf = { "zathura" }, svg = false }` (`false`: metin olarak aç).
 
+Markdown: `.md` açılınca pencerede doğrudan önizleme görünür (GUI yoksa sıradan metin). `i` `a` `I` `A` `o` `<CR>` ya da çift tık aynı pencerede metne geçer; `<Esc>` önce normal moda, bir kez daha basılınca önizlemeye döner. Pencerede hep dosyanın kendisi durur: `:w`, `:q`, `:bd`, `gf` her zamanki gibi çalışır. Belirli satıra atlayan açılışlar (`+120`, quickfix, arama), diff, kayan pencere, git iletisi ve 1 MB üstü dosyalar metin açılır. Önizlemede metni değiştiren tuşlar (`d` `c` `x` `p` `u`, görsel mod, `@`…) gizli metne dokunmaz, yalnız bir ileti verir; `:` komutları, `/`, `y` ve kendi eşlemeleriniz çalışır. Önizlemede `hjkl`, `gg`/`G`, `+`/`-`/`0` ve tekerlek gezdirir; tek tık imleci taşır; `:vs` ile yan yana metin ve önizleme olur. Kod renklendirme, tablo, görev listesi, dipnot, belge dizinindeki yerel resimler, LaTeX formülleri (`$…$`, `$$…$$`) ve Mermaid desteklenir: `mmdc` varsa onunla, yoksa yerleşik basit akış/sıra diyagramı çizicisiyle. `:Nvgui markdown export [dosya.pdf]` PDF yazar (ayrıca `nvgui-typst belge.md --pdf çıktı.pdf`). Ayar: `markdown = { auto = true }`; örnek: `examples/markdown/ornek.md`.
+
+Jupyter: `# %%` hücreli `.py` dosyaları ve `.ipynb` (hücreli metin olarak açılır, nbformat 4 olarak kaydedilir; üst veri ve çıktılar korunur, bozuk defterin üstüne yazılmaz). `:Nvgui jupyter run|run_all|run_above|interrupt|restart|stop|output`. Çıktı hücrenin altında görünür; matplotlib grafikleri yan bölmede açılır ve orada `hjkl` veriyi kaydırır, `+`/`-`/tekerlek yakınlaştırır, `0` sıfırlar (her seferinde yeniden çizilir). Seçilen Python'da `jupyter_client` ve `ipykernel` gerekir: `python3 -m venv .venv && .venv/bin/pip install jupyter_client ipykernel matplotlib`. Ayar: `jupyter = { python = "/yol/.venv/bin/python", max_lines = 12, keys = { run = "<leader>jr" } }` (tuşlar yalnız ayarlanırsa). `python` verilmezse `$VIRTUAL_ENV`, sonra `python3`. `.ipynb` içinde `:w`, bu oturumda çalıştırılan hücrelerin çıktılarını nbformat 4 olarak yazar; diğer hücrelerin eski çıktıları korunur ve açılışta hücre altında görünür (resimler `:Nvgui jupyter output` ile açılır).
+
 Resimler: `:Nvgui image [dosya]` ya da resim dosyasını açmak yeterli (PNG, JPEG, WebP, GIF, BMP; SVG metin olarak açılır, komutla görüntülenir). `0` sığdırır, `1` %100, `+`/`-` ve `hjkl`/oklar gezdirir. Ayar: `image = { auto_open = true, telescope = true }`. Başka eklentiler `require('nvgui.image').attach(win, yol)` kullanır.
+
+Resim görüntüleyicisinde `]`/`[` ya da `n`/`p` dizindeki sonraki/önceki resme geçer (`5]` sayı öneki; `1` ile başlayan önek `1` = %100 tuşu yüzünden kullanılamaz), `:Nvgui image next|prev` aynısını yapar. Sıra doğaldır (`a2` < `a10`), uçta başa döner (`image = { wrap = false }` kapatır), winbar `3/17 ad` gösterir.
+
+SVG canlı önizleme: `.svg` buffer'ında `:Nvgui svg` (ya da `:Nvgui image %`) kaydedilmemiş metni yan pencerede gösterir. Geçersiz XML'de son geçerli görüntü kalır, winbar satır numaralı hatayı yazar. Göreli `<image href>` yalnız buffer'ın dizini altından yüklenir.
 
 PDF: `:Nvgui pdf [dosya]` ya da PDF dosyasını açmak yeterli (PDFium pakette gelir). `[sayı]G`/`gg` sayfaya git, `J`/`K` sayfa, `+`/`-`/`0` yakınlık, `/` `n` `N` arama, `o` içindekiler, `f` bağlantılar, `t` sayfa metni, `yy` metni kopyala, `r` yeniden yükle, `g?` yardım. Dosya değişince kendiliğinden yenilenir, kalınan sayfa hatırlanır; Telescope önizlemesi de çalışır. Ayar: `pdf = { auto_open = true, telescope = true, remember = true, reload = true }`. Kaynaktan derlerken `scripts/fetch-pdfium` gerekir.
 
+PDF notları: `v` seçim kipi (sürükleyip metin seç; `H` vurgula, `y` kopyala, `1`–`4` renk), `D` çizim kipi (`<`/`>` kalınlık), `<Esc>` çıkar. `m{harf}` ve `` `{harf} `` yer imi, `M` notlar listesi (`<CR>` gider, `dd` siler), `X` fare altındaki notu siler, `u` geri alır. Notlar PDF'e yazılmaz; `stdpath("state")/nvgui/pdf-notes/` altında tutulur, taşınan dosyada da bulunur.
+
+Alıntı: seçim varken `c` açık Markdown, Typst ya da LaTeX dosyasının imleç konumuna sayfalı alıntı ekler. Yakındaki `.bib` (ve `bibliography` bildirimi) içinde dosya yolu, DOI ya da tam başlık eşleşirse alıntı anahtarı, eşleşmezse yalnız dosya bağlantısı yazılır; `gc` anahtarı elle seçtirir. LaTeX bağlantısı `hyperref` ister.
+
+SyncTeX (`pdflatex -synctex=1`; ayrı `synctex` aracı gerekmez): PDF'te `Ctrl+tık` ya da `gs` kaynağa gider; `.tex` dosyasında `:Nvgui synctex` (`require('nvgui.pdf').forward()`) PDF'te o yeri gösterir. Ana dosya `% !TEX root`, aynı adlı PDF ya da dizindeki tek `.synctex.gz` ile bulunur.
+
 Müzik ve video (`mpv` gerekir): `:Nvgui music <dosya|dizin|m3u>` düzenlenebilir bir çalma listesi açar; `dd`/`p` listeyi değiştirir, `:w liste.m3u` kaydeder, `q` ile pencere kapanınca müzik sürer. `:Nvgui music pause|next|prev|stop|volume N|seek N` her yerden çalışır; statusline için `require('nvgui.music').status()`. `:Nvgui video <dosya|url>`: `<Space>` duraklat, `h`/`l` 5 sn, `H`/`L` 60 sn, `j`/`k` ses, `[`/`]` hız, `a` ses izi, `v`/`J` altyazı, `c` bölüm, `f` tam ekran, `q` kapat. Ayar: `mpv = { cmd = "mpv", args = {}, pause_hidden = true, autoplay_next = false }`. Video bitince son kare kalır, `<Space>` baştan oynatır; `autoplay_next = true` klasördeki sonraki videoya geçer.
 
+**Uygulama yönetimi** · `:Nvgui manager` açık uygulamaları listeler: `<CR>` odaklan, `d` kapat, `r` yeniden başlat, `l` hata günlüğü (son 64 KiB; kapanan son 20 uygulama için de durur), `R` yenile, `q` çık, `g?` yardım. Çöken uygulamanın buffer'ında `r` aynı bölmede yeniden başlatır; `:Nvgui restart [buf]` çalışanı da yeniden başlatır. Video oynatıcıyı kendi modülü yönetir.
+
+**Başlatma profilleri** · `setup({ profiles = { sunum = { argv = { "foot" }, cwd = "~/iş", env = { LANG = "C", SIR = false }, placement = "vsplit" } } })` tanımlar, `:Nvgui run @sunum [ek argümanlar]` çalıştırır. `env` değerleri hiçbir listede ve günlükte gösterilmez, `false` değişkeni kaldırır. Tırnaklı argüman tek argümandır: `:Nvgui run prog "a b"`.
+
+**Ölçüm ve tanı** · `:Nvgui stats` FPS, kare süreleri, bellek ve gizli/etkin uygulama sayısını gösteren küçük paneli açıp kapatır. `:checkhealth nvgui` eksik yardımcı programları ve etkilenen özellikleri yazar.
+
+**Çalışma alanları** · `:Nvgui workspace save|load|list|delete <ad>` sekmeleri, bölmeleri, dosyaları ve uygulamaları saklar ve geri açar. Başka yerden gelen ya da elle değiştirilen profil, onay vermeden program çalıştırmaz.
+
 **Seçici önizlemesi** · `require('telescope').load_extension('nvgui')` ile resim, PDF, videodan bir kare ve müzik kapağı görünür. Kapak yoksa parça bilgileri gösterilir. Diğer seçiciler `require('nvgui.preview').attach(win, yol)` çağırabilir. Video ve müzik önizlemesi için `ffmpeg` ve `ffprobe`, oynatma için `mpv` ayrıca kurulur. Fedora'da `sudo dnf install ffmpeg-free mpv` yeterlidir. `preview = { telescope = false }` yalnızca video ve müzik önizlemesini kapatır.
+
+snacks.nvim, fzf-lua ve oil.nvim'de aynı önizleme için `require('nvgui').setup({ preview = { snacks = true, fzf_lua = true, oil = true } })` (ya da `require('nvgui.integrations.snacks').setup()`; `fzf_lua`, `oil` aynı biçimde). Eklenti yoksa ya da GUI bağlı değilse hiçbir şey değişmez.
+
+Medya tuşları (MPRIS): `setup({ music = { mpris = true } })` ile müzik `org.mpris.MediaPlayer2.nvgui.*` adıyla veri yolunda görünür; masaüstünün medya tuşları ve `playerctl` çalışır. Bu kipte müzik mpv'si `--input-media-keys=no --load-scripts=no` ile açılır (çift komut olmasın diye): kendi mpv betikleriniz müzikte çalışmaz. D-Bus yoksa sessizce devre dışı kalır.
+
+Renk seçici: imleç bir rengin üstündeyken `:Nvgui color` (`#rgb[a]`, `#rrggbb[aa]`, `rgb()`, `hsl()`, `0x…`, Typst `rgb("#…")`). Fareyle sürükleyin ya da `h`/`l` doygunluk, `j`/`k` parlaklık (`HJKL` kaba), `t`/`T` ton, `a`/`A` alfa; `<CR>` özgün biçimde yazar, `q`/`<Esc>` vazgeçer.
+
+Görsel git karşılaştırması: `:Nvgui diff [rev1] [rev2] [dosya]` (varsayılan HEAD ↔ çalışma ağacı, geçerli dosya; PNG, JPEG, WebP, GIF ilk kare, SVG, PDF). `1` yan yana, `2` kaydırıcı (fareyle sürükle, `h`/`l`), `3` fark (`+`/`-` eşik), `<Tab>` döner; `hjkl`/oklar gezdirir, `z`/`Z` (yan yana ve kaydırıcıda `+`/`-`) yakınlaştırır, `0` sığdırır, PDF sayfaları `J`/`K`, `q` kapatır. Takip edilmeyen dosyaya `mv` ile taşıma yeniden adlandırma sayılmaz; `git mv` sayılır.
 
 Pencere: `<F11>` ya da `:Nvgui fullscreen [on|off]` tam ekran, `<S-F11>` ya da `:Nvgui zoom` bölmeyi tüm pencereye yayar ve geri alır (uygulama odaktayken de çalışır). `<C-+>`/`<C-->`/`<C-0>` yazı boyutu; kalıcı font için `vim.o.guifont = "Fira Code:h14"`. Tuşlar: `keys = { fullscreen = "<F11>", zoom = "<S-F11>", font_larger = { "<C-+>", "<C-=>" }, font_smaller = "<C-->", font_reset = "<C-0>" }`, `false` kapatır. Komut satırında `--fullscreen`.
 
 Uzak oturum: `nvgui --connect efeserver` (ssh takma adı ya da `[kullanıcı@]sunucu[:port]`). İkinci sözcük oturum adıdır, verilmezse `0`: `nvgui --connect efeserver api --dir projeler/api`. Oturum varsa ona bağlanır, yoksa açar. Bağlantı koparsa kendiliğinden yeniden bağlanır; pencereyi kapatmak oturumu bitirmez, `:qa` bitirir. `--list-sessions` sunucudakileri listeler.
 
-- **Tam:** iki tarafta `waypipe`, sunucuda nvgui ve bir Vulkan sürücüsü (yazılımsal da olur) gerekir. Uygulamalar, resim ve PDF sunucuda çalışır. Zip paketinden `nvgui --connect efeserver --install` bu sürümü sunucuda `~/opt/nvgui` altına kurar ya da günceller. Ses taşınmaz.
+- **Tam:** sunucuda nvgui ve bir Vulkan sürücüsü (yazılımsal da olur) gerekir. İki uçtaki nvgui sürümü farklıysa ayrıca iki tarafta `waypipe` gerekir ve açılış yavaşlar. ssh bağlantısı pencere kapandıktan sonra 10 dakika açık tutulur, böylece sonraki açılış hızlıdır. Uygulamalar, resim ve PDF sunucuda çalışır. Zip paketinden `nvgui --connect efeserver --install` bu sürümü sunucuda `~/opt/nvgui` altına kurar ya da günceller. `--audio` sunucudaki uygulamaların sesini bu bilgisayarda çalar (iki uçta `pulseaudio-utils`; var olan oturum bu sürümle başlatılmış olmalı).
 - **Düz:** bunlardan biri eksikse nedenini yazar ve [nvssh](https://github.com/efex50/nvssh) gibi çalışır: sunucuda `nvim` yeter, pencereyi yerel nvgui çizer, gömülü uygulama yoktur. Aynı adlı canlı bir nvssh oturumu varsa ona bağlanır. `--ui-only` bu yolu zorlar.
+
+Tek uzak uygulama: `:Nvgui remote efeserver foot -T "iki sözcük"` ya da `require('nvgui').remote({ host = 'ssh://efe@sunucu:2222', argv = { 'foot' }, cwd = '~/proje', placement = 'split' })`. Neovim ve dosyalar yerelde kalır. Hedef `kullanıcı@sunucu`, `~/.ssh/config` takma adı (sekmeyle tamamlanır) ya da `ssh://` adresidir. İki tarafta `waypipe` gerekir, sunucuda nvgui gerekmez. Parola, anahtar parolası ya da bilinmeyen host anahtarı altta açılan terminalde sorulur. Aynı hedefteki uygulamalar tek SSH bağlantısını paylaşır; son uygulama kapandıktan 60 sn sonra bağlantı da kapanır. Buffer'ı silmek uzaktaki uygulamayı sonlandırır. Bağlantı koparsa yalnız o yüzey düşer ve nedeni yazar; uzaktaki süreç en geç yaklaşık 20 sn içinde temizlenir. Sunucudaki giriş kabuğu POSIX uyumlu olmalıdır. Ses taşınmaz.
 
 Ayarlar (`init.lua`):
 
@@ -70,6 +105,10 @@ Gerçek pencere kabul testleri (ekransız Sway, podman içinde):
 ```sh
 scripts/dev cargo build --workspace && scripts/dev tests/e2e/all.sh
 ```
+
+Başarım ölçümleri: `tests/perf/run.sh` (yöntem ve sonuçlar [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
+
+nvgui beklenmedik biçimde kapanırsa kısa bir tanı raporu `stdpath("state")/nvgui/crash/` altına yazılır (en çok 10 dosya, buffer metni içermez) ve yolu stderr'e basılır.
 
 ## Fedora paketi
 

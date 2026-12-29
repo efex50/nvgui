@@ -8,11 +8,10 @@ local pdf = require("nvgui.pdf")
 local sync = require("nvgui.sync")
 local typst = require("nvgui.typst")
 local video = require("nvgui.video")
-local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close", "zoom", "fullscreen" }
+local SUBCOMMANDS = { "color", "diff", "open", "run", "remote", "canvas", "triangle", "typst", "markdown", "jupyter", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -43,15 +42,19 @@ local function safe_getcompletion(arg_lead, kind)
   return {}
 end
 
-function M.execute(fargs)
+function M.execute(fargs, args)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|pdf|music|video|list|close|zoom|fullscreen> ...")
+    notify_err("kullanım: :Nvgui <" .. table.concat(SUBCOMMANDS, "|") .. "> ...")
     return
   end
 
   local sub = fargs[1]
 
-  if sub == "open" then
+  if sub == "color" then
+    return require("nvgui.color").pick()
+  elseif sub == "diff" then
+    return require("nvgui.diff").open(slice_from(fargs, 2))
+  elseif sub == "open" then
     return open.open(table.concat(fargs, " ", 2))
   elseif sub == "run" then
     if not ensure_attached() then
@@ -62,7 +65,26 @@ function M.execute(fargs)
       notify_err("kullanım: :Nvgui run <komut...>")
       return
     end
-    return wayland.spawn({ argv = argv })
+    return require("nvgui.profiles").run(argv, args)
+  elseif sub == "remote" then
+    if not ensure_attached() then
+      return
+    end
+    local remote = require("nvgui.remote")
+    -- Ham satır: tırnaklı argümanlar tek parça kalsın.
+    local words = args and remote.split_args(args) or fargs
+    if #words < 3 then
+      notify_err("kullanım: :Nvgui remote <hedef> <komut...>")
+      return
+    end
+    return remote.open({ host = words[2], argv = slice_from(words, 3) })
+  elseif sub == "restart" then
+    return lifecycle.restart(fargs[2] and (tonumber(fargs[2]) or -1))
+  elseif sub == "workspace" then
+    return require("nvgui.workspace").command(fargs[2], fargs[3])
+  elseif sub == "stats" or sub == "manager" then
+    if ensure_attached() then return require("nvgui." .. sub).open() end
+    return
   elseif sub == "canvas" then
     if not ensure_attached() then
       return
@@ -83,6 +105,14 @@ function M.execute(fargs)
       return
     end
     return typst.open()
+  elseif sub == "svg" then
+    return require("nvgui.svg").open()
+  elseif sub == "synctex" then
+    return pdf.forward()
+  elseif sub == "markdown" then
+    return require("nvgui.markdown").command(slice_from(fargs, 2))
+  elseif sub == "jupyter" then
+    return require("nvgui.jupyter").command(slice_from(fargs, 2))
   elseif sub == "image" then
     if not ensure_attached() then
       return
@@ -92,6 +122,10 @@ function M.execute(fargs)
       local raw = #fargs == 2 and fargs[2] or table.concat(fargs, " ", 2)
       -- `%` geçerli dosyadır; `~` image.open içinde açılır.
       path = raw ~= "%" and raw or nil
+    end
+    if path == "next" or path == "prev" then return image.move(path == "next" and 1 or -1) end
+    if fargs[2] == "%" and vim.api.nvim_buf_get_name(0):lower():match("%.svg$") then
+      return require("nvgui.svg").open()
     end
     return image.open(path)
   elseif sub == "pdf" then
@@ -192,8 +226,24 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
     end
     return items
   end
-  if sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
+  if sub == "markdown" or sub == "jupyter" then
+    local choices = sub == "markdown" and { "export" } or require("nvgui.jupyter").COMMANDS
+    if sub == "markdown" and arg_index > 3 then
+      return safe_getcompletion(arg_lead, "file")
+    end
+    return vim.tbl_filter(function(s)
+      return vim.startswith(s, arg_lead)
+    end, choices)
+  end
+  if sub == "diff" or sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
     return safe_getcompletion(arg_lead, "file")
+  elseif sub == "remote" then
+    if arg_index ~= 3 then
+      return {}
+    end
+    return vim.tbl_filter(function(host)
+      return vim.startswith(host, arg_lead)
+    end, require("nvgui.remote").ssh_hosts())
   elseif sub == "music" then
     local matches = {}
     if arg_index == 3 then
@@ -209,6 +259,10 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
       matches[#matches + 1] = files[i]
     end
     return matches
+  elseif sub == "workspace" then
+    return require("nvgui.workspace").complete(arg_lead, arg_index, tokens[3])
+  elseif sub == "run" and arg_index == 3 and arg_lead:sub(1, 1) == "@" then
+    return require("nvgui.profiles").complete(arg_lead)
   elseif sub == "run" or sub == "canvas" then
     if arg_index == 3 then
       return safe_getcompletion(arg_lead, "shellcmd")
@@ -218,7 +272,7 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
     return vim.tbl_filter(function(s)
       return vim.startswith(s, arg_lead)
     end, { "on", "off", "toggle" })
-  elseif sub == "close" then
+  elseif sub == "close" or sub == "restart" then
     local items = lifecycle.list()
     local matches = {}
     for i = 1, #items do
@@ -236,14 +290,14 @@ end
 function M.setup(get_config)
   open.setup(get_config)
   vim.api.nvim_create_user_command("Nvgui", function(opts)
-    local ok, err = pcall(M.execute, opts.fargs)
+    local ok, err = pcall(M.execute, opts.fargs, opts.args)
     if not ok then
       notify_err(tostring(err))
     end
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, pdf, music, video, list, close, zoom, fullscreen)",
+    desc = "nvgui komutları (" .. table.concat(SUBCOMMANDS, ", ") .. ")",
   })
 end
 

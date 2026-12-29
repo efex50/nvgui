@@ -16,6 +16,8 @@ modes.sh
 unicode.sh
 triangle.sh
 typst.sh
+markdown.sh
+jupyter.sh
 pan.sh
 keymap.sh
 popup.sh
@@ -23,13 +25,25 @@ workspace.sh
 session.sh
 tty.sh
 remote.sh
+remote_app.sh
 connect.sh
+connect_time.sh
+audio.sh
 dmabuf.sh
 image.sh
 media.sh
 window.sh
 preview.sh
+telescope.sh
 pdf.sh
+gallery.sh
+pdf_notes.sh
+synctex.sh
+manage.sh
+color.sh
+gitdiff.sh
+mpris.sh
+pickers.sh
 "
 
 # Argüman verilirse yalnızca o senaryolar: all.sh popup workspace
@@ -53,6 +67,10 @@ for s in $SCENARIOS; do
   fi
   limit=90
   if [ "$name" = "preview" ] || [ "$name" = "ime" ]; then limit=60; fi
+  # ControlPersist=60 temizliği beklenir.
+  if [ "$name" = "remote_app" ]; then limit=180; fi
+  # Üç eklenti, her biri dört tür ve üç kapatma yolu.
+  if [ "$name" = "pickers" ]; then limit=180; fi
   if timeout "$limit" env $extra_env OUT="$scen_out" "$E2E_DIR/run.sh" "$E2E_DIR/$s"; then
     dur="$(($(date +%s) - start_ts))"
     PASS=$((PASS + 1))

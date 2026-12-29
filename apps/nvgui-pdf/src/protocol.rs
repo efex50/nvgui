@@ -30,6 +30,7 @@ pub enum ProtocolError {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InboundMsg {
+    Tool(Value),
     Open {
         id: u64,
         path: String,
@@ -85,11 +86,13 @@ pub enum LinkItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutboundMsg {
+    Tool(Value),
     Loaded {
         id: u64,
         path: String,
         pages: usize,
         title: String,
+        fingerprint: String,
         ms: u64,
     },
     Error {
@@ -204,6 +207,7 @@ pub fn decode_inbound(bytes: &[u8]) -> Result<InboundMsg, ProtocolError> {
         .ok_or(ProtocolError::InvalidType)?;
 
     match msg_type {
+        "pointer" | "forward" | "tool" | "notes" | "citation" => Ok(InboundMsg::Tool(value)),
         "open" => {
             let id = req_u64(entries, "id")?;
             let path = req_str(entries, "path")?.to_owned();
@@ -333,7 +337,9 @@ pub fn encode_outbound_with_limit(
     max_bytes: usize,
 ) -> Result<Vec<u8>, ProtocolError> {
     match msg {
+        OutboundMsg::Tool(v) => encode_value(v),
         OutboundMsg::Loaded {
+            fingerprint,
             id,
             path,
             pages,
@@ -341,6 +347,7 @@ pub fn encode_outbound_with_limit(
             ms,
         } => encode_value(&Value::Map(vec![
             (Value::from("type"), Value::from("loaded")),
+            ("fingerprint".into(), fingerprint.as_str().into()),
             (Value::from("id"), Value::from(*id)),
             (Value::from("path"), Value::from(path.as_str())),
             (Value::from("pages"), Value::from(*pages as u64)),

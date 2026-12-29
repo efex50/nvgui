@@ -478,6 +478,11 @@ impl State {
             }
         };
 
+        self.events.push(WaylandEvent::Started(
+            sref,
+            child.pid(),
+            child.output.log.clone(),
+        ));
         self.surfaces.insert(
             sref,
             SurfaceRecord::new(socket_path, spec.size, Some(child)),
@@ -736,6 +741,12 @@ impl State {
         self.apply_layout_group(group);
     }
 
+    pub(crate) fn set_repeat_info(&mut self, rate: i32, delay: i32) {
+        if rate >= 0 && delay >= 0 {
+            self.keyboard.change_repeat_info(rate, delay);
+        }
+    }
+
     pub(crate) fn set_layout_group(&mut self, group: u32) {
         self.host_layout_group = group;
         self.apply_layout_group(group);
@@ -789,6 +800,16 @@ impl State {
         }
         if let Some(proc) = record.process.as_mut() {
             proc.begin_close(now);
+        }
+    }
+
+    pub(crate) fn terminate_surface(&mut self, sref: SurfaceRef) {
+        let now = Instant::now();
+        let Some(record) = self.surfaces.get_mut(&sref) else {
+            return;
+        };
+        if let Some(proc) = record.process.as_mut() {
+            proc.begin_terminate(now);
         }
     }
 
@@ -1081,6 +1102,13 @@ impl State {
                         self.events.push(WaylandEvent::Failed(
                             sref,
                             "wl_shm tamponu okunamadı (SIGBUS)".to_owned(),
+                        ));
+                        return;
+                    }
+                    Err(CopyError::InvalidGeometry) => {
+                        self.events.push(WaylandEvent::Failed(
+                            sref,
+                            "geçersiz veya aşırı büyük wl_shm tamponu".to_owned(),
                         ));
                         return;
                     }
@@ -1631,6 +1659,7 @@ impl CompositorHandler for State {
         };
         if let Some(record) = self.surfaces.get_mut(&sref) {
             record.remove_surface(&surface.id());
+            record.part_ids.remove(&surface.id());
         }
         self.emit_layout_if_changed(sref);
     }
@@ -1964,3 +1993,253 @@ delegate_seat!(State);
 delegate_data_device!(State);
 delegate_viewporter!(State);
 delegate_cursor_shape!(State);
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+            mpsc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use calloop::EventLoop;
+    use nvgui_core::{geometry::Size, id::SurfaceId};
+    use smithay::reexports::wayland_server::Display;
+    use wayland_client::{
+        Connection, Dispatch, QueueHandle, delegate_noop,
+        protocol::{
+            wl_compositor::WlCompositor,
+            wl_registry::{self, WlRegistry},
+            wl_surface::WlSurface,
+        },
+    };
+    use wayland_protocols::xdg::shell::client::{
+        xdg_popup::{self, XdgPopup},
+        xdg_positioner::XdgPositioner,
+        xdg_surface::{self, XdgSurface},
+        xdg_toplevel::XdgToplevel,
+        xdg_wm_base::{self, XdgWmBase},
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct TestClient {
+        compositor: Option<WlCompositor>,
+        wm_base: Option<XdgWmBase>,
+    }
+
+    impl Dispatch<WlRegistry, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            registry: &WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(registry.bind(name, version.min(6), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl Dispatch<XdgWmBase, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            wm_base: &XdgWmBase,
+            event: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = event {
+                wm_base.pong(serial);
+            }
+        }
+    }
+
+    impl Dispatch<XdgSurface, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            xdg_surface: &XdgSurface,
+            event: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure { serial } = event {
+                xdg_surface.ack_configure(serial);
+            }
+        }
+    }
+
+    impl Dispatch<XdgPopup, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &XdgPopup,
+            _: xdg_popup::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    delegate_noop!(TestClient: ignore WlCompositor);
+    delegate_noop!(TestClient: ignore WlSurface);
+    delegate_noop!(TestClient: ignore XdgToplevel);
+    delegate_noop!(TestClient: ignore XdgPositioner);
+
+    #[test]
+    fn destroyed_cleans_part_ids_for_popup_and_root() {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "nvgui-wl-partids-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("geçici dizin");
+
+        let mut display: Display<State> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let event_loop: EventLoop<'static, State> = EventLoop::try_new().expect("event loop");
+        let (cmd_tx, _cmd_rx) = calloop::channel::channel();
+        let events = Arc::new(EventQueue::new(Arc::new(|| {})));
+        let pending = Arc::new(AtomicBool::new(false));
+        let mut state = State::new(
+            &dh,
+            dir.clone(),
+            Size {
+                width: 320,
+                height: 240,
+            },
+            None,
+            None,
+            event_loop.handle(),
+            cmd_tx,
+            events,
+            pending,
+        )
+        .expect("state");
+
+        let sref = SurfaceRef {
+            id: SurfaceId(99),
+            generation: 0,
+        };
+        state.surfaces.insert(
+            sref,
+            SurfaceRecord::new(
+                dir.join("unused.sock"),
+                Size {
+                    width: 320,
+                    height: 240,
+                },
+                None,
+            ),
+        );
+
+        let (server_stream, client_stream) = UnixStream::pair().expect("socketpair");
+        server_stream.set_nonblocking(true).expect("nonblock");
+        dh.insert_client(server_stream, Arc::new(ClientState::new(sref)))
+            .expect("insert_client");
+
+        let (step_tx, step_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+        let client_thread = thread::spawn(move || {
+            let conn = Connection::from_socket(client_stream).expect("conn");
+            let mut queue = conn.new_event_queue();
+            let qh = queue.handle();
+            let mut cs = TestClient::default();
+            let _reg = conn.display().get_registry(&qh, ());
+            queue.roundtrip(&mut cs).expect("reg roundtrip");
+
+            let comp = cs.compositor.clone().expect("wl_compositor");
+            let wm = cs.wm_base.clone().expect("xdg_wm_base");
+            let root_wl = comp.create_surface(&qh, ());
+            let root_xdg = wm.get_xdg_surface(&root_wl, &qh, ());
+            let root_tl = root_xdg.get_toplevel(&qh, ());
+            root_wl.commit();
+            queue.roundtrip(&mut cs).expect("root roundtrip");
+
+            let pos = wm.create_positioner(&qh, ());
+            pos.set_size(40, 30);
+            pos.set_anchor_rect(0, 0, 10, 10);
+            let popup_wl = comp.create_surface(&qh, ());
+            let popup_xdg = wm.get_xdg_surface(&popup_wl, &qh, ());
+            let popup = popup_xdg.get_popup(Some(&root_xdg), &pos, &qh, ());
+            popup_wl.commit();
+            queue.roundtrip(&mut cs).expect("popup roundtrip");
+            step_tx.send("created").expect("send created");
+            go_rx.recv_timeout(Duration::from_secs(5)).expect("go 1");
+
+            popup.destroy();
+            popup_xdg.destroy();
+            popup_wl.destroy();
+            queue.roundtrip(&mut cs).expect("popup destroy roundtrip");
+            step_tx
+                .send("popup_destroyed")
+                .expect("send popup_destroyed");
+            go_rx.recv_timeout(Duration::from_secs(5)).expect("go 2");
+
+            root_tl.destroy();
+            root_xdg.destroy();
+            root_wl.destroy();
+            queue.roundtrip(&mut cs).expect("root destroy roundtrip");
+            step_tx.send("root_destroyed").expect("send root_destroyed");
+        });
+
+        let wait_step = |expected: &str, state: &mut State, display: &mut Display<State>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                display.dispatch_clients(state).expect("dispatch");
+                display.flush_clients().expect("flush");
+                match step_rx.try_recv() {
+                    Ok(msg) => {
+                        assert_eq!(msg, expected);
+                        return;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        panic!("istemci thread'i {expected} beklenirken kapandı");
+                    }
+                }
+                assert!(Instant::now() < deadline, "zaman aşımı: {expected}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        wait_step("created", &mut state, &mut display);
+        assert_eq!(state.surfaces[&sref].part_ids.len(), 2);
+
+        go_tx.send(()).expect("go 1");
+        wait_step("popup_destroyed", &mut state, &mut display);
+        assert_eq!(state.surfaces[&sref].part_ids.len(), 1);
+
+        go_tx.send(()).expect("go 2");
+        wait_step("root_destroyed", &mut state, &mut display);
+        assert!(state.surfaces[&sref].part_ids.is_empty());
+
+        client_thread.join().expect("client join");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

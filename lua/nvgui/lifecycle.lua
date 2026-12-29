@@ -23,6 +23,12 @@ local EXIT_STATES = {
 }
 
 local surfaces = {}
+local closed = {}
+
+local function refresh()
+  local manager = package.loaded["nvgui.manager"]
+  if manager then manager.refresh() end
+end
 
 local function copy_list(list)
   local out = {}
@@ -89,9 +95,27 @@ local function render_lines(entry)
   if entry.info and entry.info.code ~= nil then
     lines[#lines + 1] = "Çıkış:    " .. tostring(entry.info.code)
   end
+  if entry.info.signal then lines[#lines + 1] = "Sinyal: " .. entry.info.signal end
+  if EXIT_STATES[entry.state:lower()] then lines[#lines + 1] = "r ile yeniden başlat" end
   if entry.cwd and entry.cwd ~= "" then
     lines[#lines + 1] = "Dizin:    " .. entry.cwd
   end
+  if entry.host then
+    lines[#lines + 1] = "Sunucu:   " .. entry.host
+  end
+  if entry.remote_cwd then
+    lines[#lines + 1] = "Dizin:    " .. entry.remote_cwd
+  end
+  if entry.first_window_ms then
+    lines[#lines + 1] = "İlk pencere: " .. entry.first_window_ms .. " ms"
+  end
+  if EXIT_STATES[entry.state:lower()] and type(entry.info.tail) == "string" and entry.info.tail ~= "" then
+    lines[#lines + 1] = "Son çıktı:"
+    for _, line in ipairs(vim.split(entry.info.tail, "\n", { plain = true })) do
+      lines[#lines + 1] = "  " .. line
+    end
+  end
+  for i, line in ipairs(lines) do lines[i] = line:gsub("[%c]", " ") end
   return lines
 end
 
@@ -107,7 +131,10 @@ local function update_buffer_view(entry)
     argv = copy_list(entry.argv),
   }
 
-  local lines = render_lines(entry)
+  -- Uzak argümanlar yeni satır içerebilir.
+  local lines = vim.tbl_map(function(line)
+    return (line:gsub("\n", "\\n"))
+  end, render_lines(entry))
   local ok = pcall(function()
     vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -122,12 +149,12 @@ local function update_buffer_view(entry)
 end
 
 function M.validate_argv(argv)
-  if type(argv) ~= "table" or #argv == 0 then
+  if type(argv) ~= "table" or not vim.islist(argv) or #argv == 0 or argv[1] == "" then
     error("nvgui: argv boş olmayan bir dize listesi olmalı", 2)
   end
   local out = {}
   for i = 1, #argv do
-    if type(argv[i]) ~= "string" then
+    if type(argv[i]) ~= "string" or argv[i]:find("%z") then
       error("nvgui: argv[" .. tostring(i) .. "] dize olmalı", 2)
     end
     out[i] = argv[i]
@@ -152,11 +179,13 @@ function M.create_proxy(opts)
   end
 
   local argv = M.validate_argv(opts.argv)
+  local env = opts.env ~= nil and require("nvgui.profiles").env(opts.env) or nil
   local cwd = opts.cwd or vim.fn.getcwd()
-  if type(cwd) ~= "string" then
+  if type(cwd) ~= "string" or cwd:find("%z") then
     error("nvgui: cwd dize olmalı", 2)
   end
 
+  cwd = vim.fn.fnamemodify(cwd, ":p"):gsub("(.+)/$", "%1")
   local raw_name = opts.name or vim.fn.fnamemodify(argv[1], ":t")
   local name = sanitize_name(raw_name)
 
@@ -180,18 +209,30 @@ function M.create_proxy(opts)
     name = name,
     argv = argv,
     cwd = cwd,
+    env = env, profile = opts.profile, extra = opts.extra, generation = 1,
     state = "Initializing",
     info = {},
     resolution = nil,
     listeners = {},
   }
   surfaces[buf] = entry
+  refresh()
   update_buffer_view(entry)
+  -- Autocmd içinden ya da noautocmd ile silmede BufWipeout gelmez; bu geri çağrı yine gelir.
+  vim.api.nvim_buf_attach(buf, false, {
+    on_detach = function()
+      vim.schedule(M.sweep)
+    end,
+  })
   return entry
 end
 
 function M.place(buf, placement)
   local p = M.validate_placement(placement)
+  local id = sync.to_int(buf)
+  if not id or id <= 0 or not vim.api.nvim_buf_is_valid(id) then
+    error("nvgui: geçersiz buffer: " .. tostring(buf), 2)
+  end
   if p == "vsplit" then
     vim.cmd("vsplit")
   elseif p == "split" then
@@ -200,7 +241,7 @@ function M.place(buf, placement)
     vim.cmd("tab split")
   end
   local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
+  vim.api.nvim_win_set_buf(win, id)
   return win
 end
 
@@ -245,6 +286,18 @@ function M.emit(buf, event, ...)
   end
 end
 
+--- Görünümü yeniler; `message` verilirse durum satırının nedeni olur.
+function M.annotate(buf, message)
+  local entry = M.get(buf)
+  if not entry then
+    return
+  end
+  if message then
+    entry.info.message = message
+  end
+  update_buffer_view(entry)
+end
+
 --- GUI tarafından surface durumu değiştiğinde çağrılır.
 function M._on_state(buf, state, info)
   local id = sync.to_int(buf)
@@ -254,17 +307,70 @@ function M._on_state(buf, state, info)
   end
 
   local state_str, out_info = normalize_state(state, info)
+  if out_info.generation and out_info.generation < entry.generation then return false end
+  entry.generation = out_info.generation or entry.generation
+  if out_info.update then out_info = vim.tbl_extend("force", entry.info, out_info) end
   entry.state = state_str
   entry.info = out_info
   entry.resolution = format_resolution(out_info, entry.resolution)
 
   update_buffer_view(entry)
 
+  refresh()
+  if out_info.update then return true end
   M.emit(id, "state", state_str, out_info)
   if EXIT_STATES[state_str:lower()] or out_info.exited == true then
     M.emit(id, "exit", state_str, out_info)
   end
   return true
+end
+
+function M.is_exited(buf)
+  local entry = M.get(buf)
+  return entry ~= nil and EXIT_STATES[entry.state:lower()] == true
+end
+
+function M.map_restart(buf)
+  vim.keymap.set("n", "r", function()
+    if M.is_exited(buf) then M.restart(buf) end
+  end, { buffer = buf, silent = true, desc = "Duran uygulamayı yeniden başlat" })
+end
+
+function M.restart(buf)
+  local entry = M.get((buf and buf ~= 0) and buf or vim.api.nvim_get_current_buf())
+  if entry and not vim.api.nvim_buf_is_valid(entry.buf) then
+    M.sweep()
+    entry = nil
+  end
+  if not entry or not sync.is_attached() then
+    vim.notify(entry and "nvgui: GUI bağlı değil" or "nvgui: uygulama bulunamadı", vim.log.levels.ERROR)
+    return false
+  end
+  if entry.pending then
+    vim.notify("nvgui: uygulama henüz bağlanıyor", vim.log.levels.WARN)
+    return false
+  end
+  if entry.managed then
+    vim.notify("nvgui: bu yüzeyi " .. entry.managed .. " yönetiyor, çökerse kendisi yeniden başlatır", vim.log.levels.WARN)
+    return false
+  end
+  if not sync.notify("restart", { buf = entry.buf, argv = entry.spawn_argv or entry.argv, cwd = entry.cwd, env = entry.env }) then
+    vim.notify("nvgui: yeniden başlatma gönderilemedi", vim.log.levels.ERROR)
+    return false
+  end
+  entry.generation = entry.generation + 1
+  entry.resolution = nil
+  M._on_state(entry.buf, "Initializing", {})
+  M.emit(entry.buf, "restart")
+  return true
+end
+
+function M.log(buf)
+  return require("nvgui.manager").log(buf or vim.api.nvim_get_current_buf())
+end
+
+function M.closed()
+  return vim.deepcopy(closed)
 end
 
 function M.close(buf)
@@ -277,7 +383,9 @@ function M.close(buf)
     M.sweep()
     return ok
   end
+  -- Buffer autocmd içinden silinmişse BufWipeout tetiklenmemiştir; GUI de öğrenmeli.
   if surfaces[id] then
+    sync.buf_wiped(id)
     M._on_buf_wiped(id)
     return true
   end
@@ -290,14 +398,19 @@ function M.sweep()
   for buf in pairs(surfaces) do
     if not vim.api.nvim_buf_is_valid(buf) then
       sync.buf_wiped(buf)
+      -- Kancalar kurulu değilse de kayıt kalmasın.
+      surfaces[buf] = nil
     end
   end
 end
 
 function M._on_buf_wiped(buf)
   local id = sync.to_int(buf)
-  if id then
+  if id and surfaces[id] then
+    table.insert(closed, 1, {buf = id, name = surfaces[id].name, kind = surfaces[id].kind})
+    closed[21] = nil
     surfaces[id] = nil
+    refresh()
   end
 end
 
@@ -315,38 +428,38 @@ end
 
 --- `_attach` cevabı için `{buf, kind, argv, cwd}` listesi (buf'a göre sıralı).
 function M.get_surfaces()
+  M.sweep()
   local out = {}
   local ids = {}
   for buf in pairs(surfaces) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      ids[#ids + 1] = buf
-    else
-      surfaces[buf] = nil
-    end
+    ids[#ids + 1] = buf
   end
   table.sort(ids)
   for i = 1, #ids do
     local entry = surfaces[ids[i]]
-    out[i] = {
-      buf = entry.buf,
-      kind = entry.kind,
-      argv = copy_list(entry.argv),
-      cwd = entry.cwd,
-    }
+    -- Uzak uygulama henüz bağlanıyorsa GUI onu başlatmamalı.
+    if not entry.pending then
+      -- Yeni oturumun nesil sayacı baştan başlar; eskisi yeni durumları reddettirmesin.
+      entry.generation = 1
+      out[#out + 1] = {
+        buf = entry.buf,
+        kind = entry.kind,
+        argv = copy_list(entry.spawn_argv or entry.argv),
+        cwd = entry.cwd,
+        env = entry.env,
+      }
+    end
   end
   return out
 end
 
 --- `:Nvgui list` ve Lua denetimi için özet liste.
 function M.list()
+  M.sweep()
   local out = {}
   local ids = {}
   for buf in pairs(surfaces) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      ids[#ids + 1] = buf
-    else
-      surfaces[buf] = nil
-    end
+    ids[#ids + 1] = buf
   end
   table.sort(ids)
   for i = 1, #ids do
@@ -359,6 +472,7 @@ function M.list()
       argv = copy_list(entry.argv),
       cwd = entry.cwd,
       resolution = entry.resolution,
+      pid = entry.info.pid,
     }
   end
   return out

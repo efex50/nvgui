@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 
@@ -38,13 +39,6 @@ struct ShapedGlyph {
     y: i32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ShapeKey {
-    text: String,
-    bold: bool,
-    italic: bool,
-}
-
 pub(crate) struct TextEngine {
     font_system: FontSystem,
     swash: SwashCache,
@@ -55,7 +49,8 @@ pub(crate) struct TextEngine {
     features: FontFeatures,
     metrics: CellMetrics,
     font_version: u64,
-    shape_cache: HashMap<ShapeKey, Vec<ShapedGlyph>>,
+    /// Biçim (kalın, italik) başına küme → glifler; isabet yolu bellek ayırmaz.
+    shape_cache: [HashMap<String, Rc<[ShapedGlyph]>>; 4],
     colrv1_fonts: HashMap<fontdb::ID, bool>,
 }
 
@@ -140,7 +135,7 @@ impl TextEngine {
             features,
             metrics,
             font_version: 1,
-            shape_cache: HashMap::new(),
+            shape_cache: Default::default(),
             colrv1_fonts: HashMap::new(),
         }
     }
@@ -168,7 +163,7 @@ impl TextEngine {
         ));
         self.scratch.set_wrap(Wrap::None);
         self.scratch.set_size(None, None);
-        self.shape_cache.clear();
+        self.shape_cache.iter_mut().for_each(HashMap::clear);
         self.font_version = self.font_version.wrapping_add(1);
         true
     }
@@ -223,7 +218,7 @@ impl TextEngine {
         let slot_h = self.metrics.cell.height as f32;
         let baseline = self.metrics.baseline;
 
-        for sg in shaped {
+        for sg in shaped.iter() {
             let Some(bmp) =
                 self.rasterize_cached(sg.cache_key, device, queue, tex_bgl, glyph_sampler, atlas)
             else {
@@ -258,14 +253,10 @@ impl TextEngine {
         }
     }
 
-    fn shape_cluster(&mut self, text: &str, bold: bool, italic: bool) -> Vec<ShapedGlyph> {
-        let key = ShapeKey {
-            text: text.to_owned(),
-            bold,
-            italic,
-        };
-        if let Some(cached) = self.shape_cache.get(&key) {
-            return cached.clone();
+    fn shape_cluster(&mut self, text: &str, bold: bool, italic: bool) -> Rc<[ShapedGlyph]> {
+        let style = usize::from(bold) | usize::from(italic) << 1;
+        if let Some(cached) = self.shape_cache[style].get(text) {
+            return Rc::clone(cached);
         }
 
         let family = family_from_name(&self.resolved_family);
@@ -291,10 +282,11 @@ impl TextEngine {
             }
         }
 
-        if self.shape_cache.len() > 8192 {
-            self.shape_cache.clear();
+        let glyphs: Rc<[ShapedGlyph]> = glyphs.into();
+        if self.shape_cache[style].len() > 8192 {
+            self.shape_cache[style].clear();
         }
-        self.shape_cache.insert(key, glyphs.clone());
+        self.shape_cache[style].insert(text.to_owned(), Rc::clone(&glyphs));
         glyphs
     }
 

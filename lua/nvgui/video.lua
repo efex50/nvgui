@@ -579,6 +579,7 @@ local function spawn_surface_for_session(session, argv, on_exit)
   end
 
   session.surface = surface
+  require("nvgui.lifecycle").get(surface.buf).managed = "video oynatıcı"
   install_keymaps(session, surface.buf)
   install_autocmds(session)
   apply_winbar(session)
@@ -645,6 +646,7 @@ function M.open(items, opts)
 
   if active_session and active_session.backend ~= backend then active_session:close() end
   if active_session and not active_session.closed then
+    active_session.path = targets[1]
     for i = 1, #targets do
       local flag = (i == 1) and "replace" or "append"
       active_session.player:command({ "loadfile", targets[i], flag })
@@ -658,6 +660,7 @@ function M.open(items, opts)
   local session = {
     backend = backend,
     name = name,
+    path = targets[1],
     placement = opts.placement or "split",
     pause_hidden_override = opts.pause_hidden,
     surface = nil,

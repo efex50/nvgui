@@ -36,6 +36,10 @@ pub struct FrameOutput {
 
 #[derive(Debug)]
 pub enum WorkerEvent {
+    Tool {
+        doc_gen: u64,
+        data: rmpv::Value,
+    },
     Loaded {
         id: u64,
         doc_gen: u64,
@@ -43,6 +47,7 @@ pub enum WorkerEvent {
         is_reload: bool,
         page_sizes_pt: Vec<(f32, f32)>,
         title: String,
+        fingerprint: String,
         ms: u64,
     },
     OpenError {
@@ -96,6 +101,11 @@ struct RenderRequest {
 }
 
 enum WorkerCommand {
+    Tool {
+        doc_gen: u64,
+        data: rmpv::Value,
+        hit: Option<PageHit>,
+    },
     Open {
         id: u64,
         path: PathBuf,
@@ -219,6 +229,10 @@ impl PdfWorker {
 
     pub fn request_links(&self, page: usize) {
         self.push_command(WorkerCommand::Links { page });
+    }
+
+    pub fn tool(&self, doc_gen: u64, data: rmpv::Value, hit: Option<PageHit>) {
+        self.push_command(WorkerCommand::Tool { doc_gen, data, hit });
     }
 
     pub fn click(&self, doc_gen: u64, hit: PageHit) {
@@ -348,6 +362,7 @@ impl SearchState {
 }
 
 struct WorkerCtx {
+    tools: crate::notes::Tools,
     lib: Option<Library>,
     doc: Option<Document>,
     current_path: Option<PathBuf>,
@@ -364,6 +379,26 @@ struct WorkerCtx {
 impl WorkerCtx {
     fn handle_command(&mut self, cmd: WorkerCommand) {
         match cmd {
+            WorkerCommand::Tool { doc_gen, data, hit } => {
+                if doc_gen == self.doc_gen
+                    && let (Some(doc), Some(path)) = (&self.doc, &self.current_path)
+                {
+                    let reply = match self.tools.apply(doc, path, &data, hit) {
+                        Ok(v) => v,
+                        Err(e) => Some(rmpv::Value::Map(vec![
+                            ("type".into(), "notice".into()),
+                            ("message".into(), e.into()),
+                        ])),
+                    };
+                    if let Some(rmpv::Value::Map(mut fields)) = reply {
+                        fields.push(("request".into(), data["request"].clone()));
+                        let _ = self.tx.send(WorkerEvent::Tool {
+                            doc_gen,
+                            data: rmpv::Value::Map(fields),
+                        });
+                    }
+                }
+            }
             WorkerCommand::Open { id, path, password } => self.cmd_open(id, path, password),
             WorkerCommand::Search {
                 id,
@@ -424,6 +459,8 @@ impl WorkerCtx {
                 let is_reload = self.current_path.as_deref() == Some(path.as_path());
                 let page_sizes_pt = new_doc.page_sizes_pt();
                 let title = new_doc.title();
+                let fingerprint = new_doc.fingerprint();
+                self.tools = Default::default();
                 self.doc_gen = self.doc_gen.wrapping_add(1).max(1);
                 self.doc = Some(new_doc);
                 self.current_path = Some(path);
@@ -439,6 +476,7 @@ impl WorkerCtx {
                     is_reload,
                     page_sizes_pt,
                     title,
+                    fingerprint,
                     ms: start.elapsed().as_millis() as u64,
                 });
             }
@@ -806,6 +844,13 @@ impl WorkerCtx {
                 &mut buf,
                 stride,
             );
+            self.tools.paint(
+                doc,
+                &req.layout,
+                (req.scroll_x, req.scroll_y),
+                (req.width, req.height),
+                &mut buf,
+            );
         } else {
             for px in buf.chunks_exact_mut(4) {
                 px.copy_from_slice(&BG_COLOR);
@@ -855,6 +900,7 @@ fn worker_loop(
     cache_max_bytes: usize,
 ) {
     let mut ctx = WorkerCtx {
+        tools: Default::default(),
         lib: None,
         doc: None,
         current_path: None,

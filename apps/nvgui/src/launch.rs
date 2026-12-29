@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use rustix::fs::{FlockOperation, flock};
 
 use crate::cli::{SessionArgs, SessionMode, validate_session_name};
-use crate::headless;
+use crate::{audio, headless, relay};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -84,7 +84,22 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
     }
     let paths = SessionPaths::new(&args.name)?;
     if args.mode == SessionMode::Headless {
-        return headless::run(args, &paths);
+        let name = args.name.clone();
+        let result = headless::run(args, &paths);
+        audio::release(&name);
+        return result;
+    }
+    if let SessionMode::Relay { version, audio } = &args.mode {
+        if *version != relay::version() {
+            return Ok(ExitCode::from(relay::EXIT_VERSION));
+        }
+        if !paths.is_running()
+            && let Err(err) = start_server(&args, &paths)
+        {
+            eprintln!("nvgui: {err:#}");
+            return Ok(ExitCode::from(relay::EXIT_START_FAILED));
+        }
+        return relay::run(&paths.present, audio.then_some(&args.name));
     }
     if paths.is_running() {
         if !args.files.is_empty() {
@@ -96,6 +111,8 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
     if args.mode == SessionMode::Start {
         return Ok(ExitCode::SUCCESS);
     }
+    // Ses en son uzağa gidiyorduysa yeniden buradan çalsın.
+    audio::release(&args.name);
     let err = match args.mode {
         SessionMode::Tty => Command::new(&args.nvim_prog)
             .arg("--server")
@@ -114,7 +131,7 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
 }
 
 /// Aynı klasördeki programı, yoksa `PATH`'tekini kullanır.
-fn sibling(name: &str) -> Command {
+pub fn sibling(name: &str) -> Command {
     let beside = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
@@ -140,6 +157,9 @@ fn start_server(args: &SessionArgs, paths: &SessionPaths) -> Result<()> {
         cmd.arg("--clean");
     }
     cmd.arg("--").args(&args.files);
+    // Aktarım açılınca uygulamalar bu adla kurulan sanal çıkışı bulur; yoksa varsayılan çalar.
+    let sink = audio::sink_name(&args.name);
+    cmd.env("PULSE_SINK", &sink).env("PIPEWIRE_NODE", &sink);
     cmd.stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -165,7 +185,7 @@ fn start_server(args: &SessionArgs, paths: &SessionPaths) -> Result<()> {
                 paths.log.display()
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(2));
     }
     Ok(())
 }

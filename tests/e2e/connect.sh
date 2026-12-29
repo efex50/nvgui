@@ -128,3 +128,22 @@ nvim_cmd "$FULL" "qa!" || true
 rc=0; wait "$conn" || rc=$?
 echo "tam oturum :qa çıkış kodu: $rc"
 wait_for 5 no_window
+
+# 6) Sunucudaki nvgui akışı bilmiyorsa (eski sürüm) pencere waypipe ile taşınır.
+cat > "$XDG_RUNTIME_DIR/eski-nvgui" <<C
+#!/bin/sh
+[ "\$1" = --help ] && exit 0
+exec "$B/nvgui" "\$@"
+C
+chmod +x "$XDG_RUNTIME_DIR/eski-nvgui"
+nvgui --connect efes eski --remote-nvgui "$XDG_RUNTIME_DIR/eski-nvgui" 2>"$OUT/old.log" &
+conn=$!
+track_pid "$conn"
+OLD="$RHOME/.local/state/nvgui/sessions/eski/nvim.sock"
+wait_for 20 test -S "$OLD"
+wait_for 15 pgrep -x waypipe >/dev/null
+nvim_wait_attached "$OLD"
+wait_for 15 window
+nvim_cmd "$OLD" "qa!" || true
+wait "$conn" || true
+wait_for 5 no_window

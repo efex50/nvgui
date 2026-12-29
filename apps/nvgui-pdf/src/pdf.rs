@@ -264,6 +264,25 @@ impl Document {
         sizes
     }
 
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&self._bytes))
+    }
+
+    pub fn citation_info(&self) -> String {
+        let mut fields: Vec<_> = ["DOI", "Subject", "Keywords", "Title"]
+            .into_iter()
+            .filter_map(|key| CString::new(key).ok())
+            .map(|key| self.api.meta_text(self.raw, &key, MAX_META_BYTES))
+            .collect();
+        if let Some(page) = self.load_page(0)
+            && let Some(text) = page.load_text()
+        {
+            fields.push(text.range_text(0, text.char_count().min(65536)));
+        }
+        fields.join("\n")
+    }
+
     pub fn title(&self) -> String {
         let Ok(tag) = CString::new("Title") else {
             return String::new();
@@ -412,6 +431,10 @@ pub struct Page<'doc> {
 }
 
 impl<'doc> Page<'doc> {
+    pub fn size(&self) -> Option<(f32, f32)> {
+        self.doc.api.page_size_pt(self.doc.raw, self.page_index)
+    }
+
     pub fn index(&self) -> usize {
         self.page_index
     }
@@ -613,6 +636,10 @@ pub struct TextPage<'page> {
 }
 
 impl<'page> TextPage<'page> {
+    pub fn char_at(&self, x: f64, y: f64) -> Option<usize> {
+        self.api.char_at(self.raw, x, y)
+    }
+
     pub fn char_count(&self) -> usize {
         self.api.text_count_chars(self.raw)
     }

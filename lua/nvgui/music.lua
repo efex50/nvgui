@@ -68,6 +68,7 @@ local state = {
   shuffle = false,
   playing_pos = -1,
   playing_id = nil,
+  play_gen = 0,
   media_title = nil,
   current_path = nil,
   mpv_state = "kapali",
@@ -224,6 +225,8 @@ local function find_music_win_in_tab()
 end
 
 local function show_cover_path(path)
+  state.art = path
+  if state.publish then state.publish() end
   if not path or not image.available() then
     close_cover_window()
     return
@@ -273,7 +276,9 @@ end
 
 local function update_cover_art(force)
   local track = state.current_path
-  if not image.available() or not find_music_win_in_tab() then
+  local folder_cover = track and not is_url(track) and media.folder_cover(track)
+  if track ~= state.cover_track then state.art = folder_cover end
+  if not state.publish and (not image.available() or not find_music_win_in_tab()) then
     close_cover_window()
     return
   end
@@ -295,7 +300,6 @@ local function update_cover_art(force)
   state.cover_gen = state.cover_gen + 1
   local gen = state.cover_gen
 
-  local folder_cover = media.folder_cover(track)
   if folder_cover then
     show_cover_path(folder_cover)
     return
@@ -341,7 +345,7 @@ local function update_cover_art(force)
       end
       state.cover_job = nil
       local st = uv.fs_stat(out_file)
-      if obj and obj.code == 0 and st and st.size and st.size > 0 and image.available() and find_music_win_in_tab() then
+      if obj and obj.code == 0 and st and st.size and st.size > 0 then
         show_cover_path(out_file)
       else
         pcall(uv.fs_unlink, out_file)
@@ -1119,6 +1123,15 @@ local function ensure_buffer()
     end,
   })
 
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = state.augroup, buffer = buf,
+    callback = function()
+      if state.buf == buf then
+        state.buf = nil
+        M.close()
+      end
+    end,
+  })
   install_keymaps(buf)
 
   if state.attached_buf ~= buf then
@@ -1167,7 +1180,9 @@ local function ensure_player(opts)
     state.last_launcher = opts.launcher
   end
 
+  local bin = require("nvgui").get_config().music.mpris and require("nvgui.mpris").binary()
   local ok, p_or_err = pcall(mpv.new, {
+    mpris = bin ~= nil and bin ~= false,
     kind = "audio",
     cmd = opts.cmd,
     args = opts.args,
@@ -1234,6 +1249,7 @@ local function ensure_player(opts)
   p:observe("path", function(val)
     local next_path = type(val) == "string" and val or nil
     if next_path ~= state.current_path then
+      state.play_gen = state.play_gen + 1
       state.current_path = next_path
       update_cover_art(false)
     end
@@ -1279,6 +1295,7 @@ local function ensure_player(opts)
     render_ui()
   end)
 
+  state.publish = bin and require("nvgui.mpris").attach(state, bin) or nil
   return p
 end
 
@@ -1390,6 +1407,7 @@ local function append_tracks(tracks)
   local buf = ensure_buffer()
   local was_empty = #state.mpv_items == 0
   local start_flag = was_empty and "append-play" or "append"
+  local gen = state.play_gen
 
   local added = {}
   state.in_flight_syncs = state.in_flight_syncs + #tracks
@@ -1403,7 +1421,8 @@ local function append_tracks(tracks)
       state.in_flight_syncs = math.max(0, state.in_flight_syncs - 1)
       if not err and type(data) == "table" and type(data.playlist_entry_id) == "number" then
         item.id = math.floor(data.playlist_entry_id)
-        if was_empty and i == 1 then
+        -- Uçuşta stop/play_index/close/path geldiyse eski yanıt durumu ezmesin.
+        if was_empty and i == 1 and state.play_gen == gen then
           state.playing_pos = 0
           state.playing_id = item.id
           state.current_path = item.path
@@ -1432,6 +1451,10 @@ local function append_tracks(tracks)
     end
     write_buffer_lines(lines, ids)
   end
+end
+
+function M.workspace(buf)
+  if buf == state.buf then return state.current_path or (state.mpv_items[1] or {}).path end
 end
 
 function M.open(items, opts)
@@ -1476,6 +1499,7 @@ function M.play_index(idx)
   if n < 0 then
     n = 0
   end
+  state.play_gen = state.play_gen + 1
   p:command({ "playlist-play-index", n })
   p:set("pause", false)
   return true
@@ -1514,16 +1538,18 @@ function M.stop()
     return false
   end
   p:command({ "stop", "keep-playlist" })
+  state.play_gen = state.play_gen + 1
   state.paused = false
   state.time_pos = 0
   state.duration = 0
   state.playing_pos = -1
   state.playing_id = nil
-  state.current_path = nil
+  state.current_path, state.art = nil, nil
   state.media_title = nil
   close_cover_window()
   cleanup_cover_tmp()
   render_ui()
+  if state.publish then state.publish() end
   return true
 end
 
@@ -1594,6 +1620,7 @@ function M.toggle_shuffle()
     return false
   end
   flush_sync_to_mpv()
+  if state.publish then state.publish() end
   if state.shuffle then
     state.shuffle = false
     p:command({ "playlist-unshuffle" })
@@ -1654,6 +1681,8 @@ function M.close()
     pcall(state.player.close, state.player)
     state.player = nil
   end
+  state.play_gen = state.play_gen + 1
+  state.publish, state.art, state.shuffle = nil, nil, false
   state.mpv_state = "kapali"
   state.mpv_items = {}
   state.buf_ids = {}

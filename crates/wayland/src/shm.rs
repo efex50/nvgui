@@ -15,6 +15,7 @@ use smithay::{
 };
 
 const MAX_DAMAGE_RECTS: usize = 64;
+pub(crate) const MAX_SHM_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct CopiedBuffer {
@@ -32,6 +33,22 @@ pub(crate) enum CopyError {
     InvalidGeometry,
     #[error("istemci shm belleği erişilemez (SIGBUS / geçersiz boyut)")]
     BadMap,
+}
+
+pub(crate) fn alloc_shm_dst(
+    row_bytes: usize,
+    height: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CopyError> {
+    let dst_len = row_bytes
+        .checked_mul(height)
+        .filter(|&n| n <= max_bytes)
+        .ok_or(CopyError::InvalidGeometry)?;
+    let mut dst = Vec::new();
+    dst.try_reserve_exact(dst_len)
+        .map_err(|_| CopyError::InvalidGeometry)?;
+    dst.resize(dst_len, 0);
+    Ok(dst)
 }
 
 /// `wl_shm` tamponunu doğrular ve sıkıştırılmış (`width * 4` stride) sahipli belleğe kopyalar.
@@ -71,10 +88,7 @@ pub(crate) fn copy_shm_buffer(buffer: &WlBuffer) -> Result<CopiedBuffer, CopyErr
             return Err(CopyError::InvalidGeometry);
         }
 
-        let dst_len = row_bytes
-            .checked_mul(height_usize)
-            .ok_or(CopyError::InvalidGeometry)?;
-        let mut dst = vec![0u8; dst_len];
+        let mut dst = alloc_shm_dst(row_bytes, height_usize, MAX_SHM_BYTES)?;
 
         for row in 0..height_usize {
             let src_off = offset + row * src_stride;

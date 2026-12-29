@@ -15,3 +15,4 @@ nvgui-core.workspace = true
 thiserror.workspace = true
 rmpv.workspace = true
 rustix.workspace = true
+zstd.workspace = true
