@@ -1,6 +1,7 @@
 //! cosmic-text şekillendirme (hücre başına, ligature kapalı), swash raster ve atlas yerleşimi.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -16,6 +17,7 @@ use crate::atlas::{AtlasKind, GlyphAtlas, GlyphBitmap};
 use crate::colr;
 use crate::device::Options;
 use crate::emoji;
+use crate::fontcache;
 use crate::quad::GlyphInstance;
 
 #[derive(Debug, Clone, Copy)]
@@ -42,6 +44,8 @@ struct ShapedGlyph {
 
 pub(crate) struct TextEngine {
     font_system: FontSystem,
+    /// Doluysa `font_system` yalnızca varsayılan aileyi bilir; bkz. `need_all_fonts`.
+    full: Option<JoinHandle<FontSystem>>,
     swash: SwashCache,
     scratch: Buffer,
     options: Options,
@@ -57,21 +61,81 @@ pub(crate) struct TextEngine {
 }
 
 struct LoadedFonts {
+    /// Yalnızca varsayılan ailenin yüzleri; düz metin için yeter ve hemen hazırdır.
     font_system: FontSystem,
+    /// Bütün fontlar. İlk yüzleri `font_system`inkilerle aynı kimliktedir.
+    full: Option<JoinHandle<FontSystem>>,
     default_mono: Option<String>,
+    emoji_family: Option<String>,
 }
 
 impl LoadedFonts {
     fn load() -> Self {
-        let mut font_system = FontSystem::new();
-        let default_mono = resolve_default_monospace(font_system.db());
-        if let Some(mono) = &default_mono {
-            font_system.db_mut().set_monospace_family(mono.clone());
-        }
+        let path = fontcache::default_path();
+        let (db, default_mono) = match path.as_deref().and_then(fontcache::load) {
+            Some(cached) => (cached.db, cached.default_mono),
+            None => Self::scan(path),
+        };
+        Self::split(&db, default_mono)
+    }
+
+    fn split(db: &fontdb::Database, default_mono: Option<String>) -> Self {
+        let emoji_family = emoji::color_family(db);
+        let (own, rest): (Vec<_>, Vec<_>) =
+            fontcache::open_once(db).into_iter().partition(|face| {
+                face.families
+                    .first()
+                    .is_some_and(|(name, _)| Some(name) == default_mono.as_ref())
+            });
+        let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_owned());
+        let mono = default_mono
+            .clone()
+            .unwrap_or_else(|| "Noto Sans Mono".to_owned());
+        let build = move |faces: Vec<fontdb::FaceInfo>| {
+            let mut db = fontdb::Database::new();
+            for face in faces {
+                db.push_face_info(face);
+            }
+            // `FontSystem::new` ile aynı aileler.
+            db.set_sans_serif_family("Open Sans");
+            db.set_serif_family("DejaVu Serif");
+            db.set_monospace_family(mono.as_str());
+            FontSystem::new_with_locale_and_db(locale.clone(), db)
+        };
+        let small = (!own.is_empty()).then(|| build(own.clone()));
+        let all = move || {
+            let mut fonts = build(own.into_iter().chain(rest).collect());
+            // İlk eşleştirme bütün dosyaları açar; ana thread'i bekletmesin.
+            fonts.get_font_matches(&Attrs::new().family(Family::Monospace));
+            fonts
+        };
+        let (font_system, full) = match small {
+            Some(small) => {
+                let full = std::thread::Builder::new()
+                    .name("nvgui-fonts-all".to_owned())
+                    .spawn(all)
+                    .ok();
+                (small, full)
+            }
+            None => (all(), None),
+        };
         Self {
             font_system,
+            full,
             default_mono,
+            emoji_family,
         }
+    }
+
+    fn scan(path: Option<PathBuf>) -> (fontdb::Database, Option<String>) {
+        let watched = fontcache::watch();
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let default_mono = resolve_default_monospace(&db);
+        if let Some(path) = path {
+            fontcache::store(&path, &db, default_mono.as_deref(), &watched);
+        }
+        (db, default_mono)
     }
 }
 
@@ -95,6 +159,20 @@ pub(crate) fn has_family(db: &fontdb::Database, name: &str) -> bool {
     name.eq_ignore_ascii_case("monospace") || find_family_in_db(db, name).is_some()
 }
 
+fn is_default_family(name: &str) -> bool {
+    let name = name.trim();
+    name.is_empty() || name.eq_ignore_ascii_case("monospace")
+}
+
+/// Bütün fontlara geçer. Kimlikler ortak olduğundan önceki glifler geçerli kalır.
+fn use_all_fonts(font_system: &mut FontSystem, full: &mut Option<JoinHandle<FontSystem>>) {
+    match full.take().map(JoinHandle::join) {
+        Some(Ok(all)) => *font_system = all,
+        Some(Err(_)) => tracing::error!("font listesi hazırlanamadı"),
+        None => {}
+    }
+}
+
 fn take_fonts() -> LoadedFonts {
     let handle = PRELOADED
         .lock()
@@ -109,11 +187,15 @@ impl TextEngine {
     pub(crate) fn new(opts: Options) -> Self {
         let LoadedFonts {
             mut font_system,
+            mut full,
             default_mono,
+            emoji_family,
         } = take_fonts();
         let swash = SwashCache::new();
-        let emoji_family = emoji::color_family(font_system.db());
         let sanitized = sanitize_options(opts);
+        if !is_default_family(&sanitized.font_family) {
+            use_all_fonts(&mut font_system, &mut full);
+        }
         let resolved_family = resolve_font_family(
             font_system.db(),
             &sanitized.font_family,
@@ -130,6 +212,7 @@ impl TextEngine {
 
         Self {
             font_system,
+            full,
             swash,
             scratch,
             options: sanitized,
@@ -150,6 +233,9 @@ impl TextEngine {
             return false;
         }
         self.options = sanitized;
+        if !is_default_family(&self.options.font_family) {
+            use_all_fonts(&mut self.font_system, &mut self.full);
+        }
         self.resolved_family = resolve_font_family(
             self.font_system.db(),
             &self.options.font_family,
@@ -172,7 +258,10 @@ impl TextEngine {
         true
     }
 
-    pub(crate) fn has_family(&self, name: &str) -> bool {
+    pub(crate) fn has_family(&mut self, name: &str) -> bool {
+        if !is_default_family(name) {
+            use_all_fonts(&mut self.font_system, &mut self.full);
+        }
         has_family(self.font_system.db(), name)
     }
 
@@ -263,6 +352,24 @@ impl TextEngine {
             return Rc::clone(cached);
         }
 
+        let mut glyphs = self.shape(text, bold, italic);
+        // Aranan karakter ya da emoji varsayılan ailede yok: bütün fontlarla yeniden.
+        if self.full.is_some()
+            && (emoji::wants_color(text) || glyphs.iter().any(|g| g.cache_key.glyph_id == 0))
+        {
+            use_all_fonts(&mut self.font_system, &mut self.full);
+            glyphs = self.shape(text, bold, italic);
+        }
+
+        let glyphs: Rc<[ShapedGlyph]> = glyphs.into();
+        if self.shape_cache[style].len() > 8192 {
+            self.shape_cache[style].clear();
+        }
+        self.shape_cache[style].insert(text.to_owned(), Rc::clone(&glyphs));
+        glyphs
+    }
+
+    fn shape(&mut self, text: &str, bold: bool, italic: bool) -> Vec<ShapedGlyph> {
         let emoji = self
             .emoji_family
             .as_deref()
@@ -290,12 +397,6 @@ impl TextEngine {
                 });
             }
         }
-
-        let glyphs: Rc<[ShapedGlyph]> = glyphs.into();
-        if self.shape_cache[style].len() > 8192 {
-            self.shape_cache[style].clear();
-        }
-        self.shape_cache[style].insert(text.to_owned(), Rc::clone(&glyphs));
         glyphs
     }
 
@@ -622,6 +723,44 @@ fn clip_glyph(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_family_shapes_like_all_fonts() {
+        let mut engine = TextEngine::new(Options::default());
+        assert!(engine.full.is_some());
+        let shapes = |engine: &mut TextEngine| -> Vec<_> {
+            (' '..='~')
+                .flat_map(|c| {
+                    [
+                        (c, false, false),
+                        (c, true, false),
+                        (c, false, true),
+                        (c, true, true),
+                    ]
+                })
+                .map(|(c, bold, italic)| {
+                    let glyphs = engine.shape(&c.to_string(), bold, italic);
+                    glyphs
+                        .iter()
+                        .map(|g| (g.cache_key, g.x, g.y))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let small = shapes(&mut engine);
+        use_all_fonts(&mut engine.font_system, &mut engine.full);
+        assert_eq!(small, shapes(&mut engine));
+    }
+
+    #[test]
+    fn missing_character_switches_to_all_fonts() {
+        let mut engine = TextEngine::new(Options::default());
+        engine.shape_cluster("a", false, false);
+        assert!(engine.full.is_some());
+        let glyphs = engine.shape_cluster("漢", false, false);
+        assert!(engine.full.is_none());
+        assert!(glyphs.iter().all(|g| g.cache_key.glyph_id != 0));
+    }
 
     #[test]
     fn monospace_resolves_m_to_normal_style() {

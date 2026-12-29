@@ -426,6 +426,7 @@ impl Session {
         renderer: WgpuRenderer,
         window_surface: Option<WindowSurface>,
     ) -> Result<Self> {
+        tracing::info!(gecen = ?startup.started_at.elapsed(), "renderer hazır");
         let (runtime_dir, owns_runtime_dir) = ensure_runtime_dir(config.runtime_dir)?;
         let canvas_server = match CanvasServer::bind(&runtime_dir, Arc::clone(&config.waker)) {
             Ok(srv) => srv,
@@ -436,7 +437,7 @@ impl Session {
                 return Err(err).context("canvas sunucusu başlatılamadı");
             }
         };
-        let wayland = match nvgui_wayland::start(WaylandConfig {
+        let wayland = match nvgui_wayland::start_in_background(WaylandConfig {
             runtime_dir: runtime_dir.clone(),
             waker: Arc::clone(&config.waker),
             output_size: config.output_size,
@@ -453,6 +454,7 @@ impl Session {
             }
         };
         let is_remote_server = matches!(config.endpoint, Endpoint::Socket(_));
+        tracing::info!(gecen = ?startup.started_at.elapsed(), "oturum hazır");
 
         let mut session = Self {
             transfer: transfer::Transfer::new(config.waker.clone()),
@@ -779,6 +781,11 @@ impl Session {
     /// Kareyi texture biçiminde, sıkışık olarak `out`'a okur.
     pub fn read_offscreen_into(&self, target: &Offscreen, out: &mut [u8]) -> Result<(), GpuError> {
         target.read_into(&self.renderer, out)
+    }
+
+    /// Neovim'in ilk ekranı geldi.
+    pub fn has_content(&self) -> bool {
+        !self.published_grids.grids.is_empty()
     }
 
     pub fn render_window(&mut self) -> Result<bool, GpuError> {

@@ -147,7 +147,8 @@ impl CanvasProcess {
 
         let resolved = resolve_program(program);
         let mut cmd = Command::new(&resolved);
-        cmd.args(args)
+        nvgui_core::drivers::clean(&mut cmd)
+            .args(args)
             .stdin(Stdio::null())
             .process_group(0)
             .env("NVGUI_CANVAS_SOCKET", socket_path);

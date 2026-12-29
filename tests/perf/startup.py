@@ -19,7 +19,10 @@ for i in range(RUNS):
         proc = subprocess.Popen(
             ["nvgui", "--", "--clean", "-n", path], stderr=err, env=dict(os.environ, NVGUI_LOG="info")
         )
-    until(content_visible, 15, "pencerede içerik yok")
+    # `until` denemeler arasında uyur ve birkaç ekran yenilemesini gizler; burada aralıksız bakılır.
+    while not content_visible():
+        if time.monotonic() - t0 > 15:
+            raise SystemExit("BAŞARISIZ: pencerede içerik yok")
     visible.append((time.monotonic() - t0) * 1000)
     proc.terminate()
     proc.wait(timeout=10)

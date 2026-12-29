@@ -12,6 +12,7 @@ use nvgui_core::scene::{Draw, Scene};
 use crate::atlas::GlyphAtlas;
 use crate::cells::{GridCache, emit_cursor};
 use crate::device::{GpuContext, Options, WindowSurface};
+use crate::preload;
 use crate::quad::{
     GLYPH_STRIDE, GlyphInstance, GpuPipelines, GrowableBuffer, IMAGE_STRIDE, ImageInstance,
     RECT_STRIDE, RectInstance,
@@ -72,7 +73,21 @@ impl WgpuRenderer {
         opts: Options,
         on_cell_size: impl FnOnce(Size),
     ) -> Result<(Self, WindowSurface), GpuError> {
-        Self::build(|| GpuContext::for_window(target, size), opts, on_cell_size)
+        Self::build(
+            || {
+                if let Some(ready) = preload::take()
+                    && let Some((ctx, surface)) =
+                        ready
+                            .ctx
+                            .attach_window(&ready.instance, target.clone(), size)
+                {
+                    return Ok((ctx, Some(ready.pipelines), surface));
+                }
+                GpuContext::for_window(target, size).map(|(ctx, surface)| (ctx, None, surface))
+            },
+            opts,
+            on_cell_size,
+        )
     }
 
     pub fn headless(opts: Options, format: wgpu::TextureFormat) -> Result<Self, GpuError> {
@@ -85,7 +100,7 @@ impl WgpuRenderer {
         on_cell_size: impl FnOnce(Size),
     ) -> Result<Self, GpuError> {
         Self::build(
-            || GpuContext::headless(format).map(|ctx| (ctx, ())),
+            || GpuContext::headless(format).map(|ctx| (ctx, None, ())),
             opts,
             on_cell_size,
         )
@@ -94,7 +109,7 @@ impl WgpuRenderer {
 
     /// GPU'yu ayrı thread'de açar; bu sırada font ölçülür ve `on_cell_size` çağrılır.
     fn build<T: Send>(
-        open_gpu: impl FnOnce() -> Result<(GpuContext, T), GpuError> + Send,
+        open_gpu: impl FnOnce() -> Result<(GpuContext, Option<GpuPipelines>, T), GpuError> + Send,
         opts: Options,
         on_cell_size: impl FnOnce(Size),
     ) -> Result<(Self, T), GpuError> {
@@ -102,8 +117,10 @@ impl WgpuRenderer {
             let gpu = std::thread::Builder::new()
                 .name("nvgui-gpu-init".to_owned())
                 .spawn_scoped(scope, || {
-                    let (ctx, extra) = open_gpu()?;
-                    let pipelines = GpuPipelines::new(&ctx.device, ctx.format);
+                    let (ctx, ready, extra) = open_gpu()?;
+                    let pipelines = ready
+                        .filter(|_| ctx.format == preload::FORMAT)
+                        .unwrap_or_else(|| GpuPipelines::new(&ctx.device, ctx.format));
                     Ok((ctx, pipelines, extra))
                 })
                 .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
@@ -167,7 +184,7 @@ impl WgpuRenderer {
         self.ctx.dmabuf.clone()
     }
 
-    pub fn has_font_family(&self, name: &str) -> bool {
+    pub fn has_font_family(&mut self, name: &str) -> bool {
         self.text.has_family(name)
     }
 

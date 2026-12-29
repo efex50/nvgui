@@ -4,6 +4,7 @@
 pub mod apply;
 pub mod build;
 pub mod clipboard;
+pub mod drivers;
 pub mod escape;
 pub mod frame;
 pub mod geometry;

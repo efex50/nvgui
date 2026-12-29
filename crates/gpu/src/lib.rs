@@ -16,7 +16,9 @@ mod colr;
 mod device;
 mod dmabuf;
 mod emoji;
+mod fontcache;
 mod offscreen;
+mod preload;
 mod quad;
 mod renderer;
 mod text;
@@ -27,6 +29,7 @@ mod tests;
 
 pub use device::{Options, SurfaceFrame, WindowSurface};
 pub use offscreen::Offscreen;
+pub use preload::{limit_drivers, preload_gpu};
 pub use renderer::WgpuRenderer;
 pub use text::preload_fonts;
 pub use wgpu::TextureFormat;

@@ -9,8 +9,8 @@ mod launch;
 mod relay;
 
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use nvgui_core::input::PlatformEvent;
 use nvgui_host::{HostEvent, HostInput, apply_cursor, apply_fullscreen, keymap};
@@ -38,7 +38,12 @@ enum UserEvent {
     Repeat(i32, i32),
 }
 
+/// Neovim'in ilk ekranı bu kadar beklenir, sonra pencere boş açılır. Boş kare önce çizilirse
+/// içerik onun ekranda gösterilmesini, yani iki ekran yenilemesi, bekler.
+const FIRST_CONTENT_WAIT: Duration = Duration::from_millis(120);
+
 struct App {
+    started: Instant,
     args: Option<(CliArgs, NvimStartup)>,
     keymap: Option<String>,
     /// Session kurulmadan gelen tekrar ayarı.
@@ -63,6 +68,7 @@ impl App {
     ) -> Self {
         let input = HostInput::new(keymap.as_deref(), layout_group);
         Self {
+            started: Instant::now(),
             args: Some((args, startup)),
             keymap,
             repeat: None,
@@ -116,8 +122,18 @@ impl App {
         }
     }
 
+    /// İçerik gelmeden çizilebilecek an; beklenen bir şey yoksa `None`.
+    fn waiting_until(&self) -> Option<Instant> {
+        let waiting = self.session.as_ref().is_some_and(|s| !s.has_content());
+        let deadline = self.started + FIRST_CONTENT_WAIT;
+        (waiting && Instant::now() < deadline).then_some(deadline)
+    }
+
     fn can_draw(&self) -> bool {
-        !self.occluded && self.input.size().width > 0 && self.input.size().height > 0
+        self.waiting_until().is_none()
+            && !self.occluded
+            && self.input.size().width > 0
+            && self.input.size().height > 0
     }
 
     fn request_redraw_if_needed(&self) {
@@ -368,7 +384,8 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         self.request_redraw_if_needed();
-        if let Some(deadline) = self.session.as_ref().and_then(Engine::next_deadline) {
+        let deadline = self.session.as_ref().and_then(Engine::next_deadline);
+        if let Some(deadline) = deadline.into_iter().chain(self.waiting_until()).min() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
@@ -417,6 +434,26 @@ fn main() -> ExitCode {
         }
     };
 
+    // SAFETY: süreçte henüz başka thread yok.
+    unsafe { nvgui_session::limit_drivers() };
+    // En uzun iş Neovim'in başlangıcıdır: ilk o açılır, pencere hazırlığı onunla paralel yürür.
+    // Olay döngüsü henüz yok; o arada gelen iletiler döngü başlayınca bildirilir.
+    let late_proxy = Arc::new(OnceLock::<EventLoopProxy<UserEvent>>::new());
+    let wake_proxy = Arc::clone(&late_proxy);
+    let startup = match NvimStartup::connect(
+        &args.endpoint,
+        Arc::new(move || {
+            if let Some(proxy) = wake_proxy.get() {
+                let _ = proxy.send_event(UserEvent::Wake);
+            }
+        }),
+    ) {
+        Ok(startup) => startup,
+        Err(err) => {
+            eprintln!("nvgui: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     nvgui_session::preload_fonts();
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(el) => el,
@@ -425,15 +462,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Sürücü yüklenirken başka kütüphane açılamaz; olay döngüsü kendininkileri önce açsın.
+    nvgui_session::preload_gpu();
     let proxy = event_loop.create_proxy();
-    // Neovim pencereyle aynı anda açılır; en uzun iş onun başlangıcıdır.
-    let startup = match NvimStartup::connect(&args.endpoint, waker(&proxy)) {
-        Ok(startup) => startup,
-        Err(err) => {
-            eprintln!("nvgui: {err:#}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let _ = late_proxy.set(proxy.clone());
+    let _ = proxy.send_event(UserEvent::Wake);
     let km_proxy = proxy.clone();
     let repeat_proxy = proxy.clone();
     let initial_km = keymap::start_keyboard_watcher(

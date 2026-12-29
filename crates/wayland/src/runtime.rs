@@ -217,6 +217,7 @@ pub(crate) fn panic_message(payload: Box<dyn Any + Send>) -> String {
 pub fn start(config: Config) -> Result<WaylandHandle, WaylandError> {
     start_inner(
         config,
+        true,
         #[cfg(test)]
         None,
     )
@@ -227,11 +228,23 @@ pub(crate) fn start_with_panic_trigger(
     config: Config,
     panic_on_tick: Arc<AtomicBool>,
 ) -> Result<WaylandHandle, WaylandError> {
-    start_inner(config, Some(panic_on_tick))
+    start_inner(config, true, Some(panic_on_tick))
+}
+
+/// `start` gibi, ama hazır olmasını beklemez; o arada gönderilen komutlar sıraya girer.
+/// Açılamazsa hata günlüğe yazılır ve `is_alive` `false` döner.
+pub fn start_in_background(config: Config) -> Result<WaylandHandle, WaylandError> {
+    start_inner(
+        config,
+        false,
+        #[cfg(test)]
+        None,
+    )
 }
 
 fn start_inner(
     config: Config,
+    wait: bool,
     #[cfg(test)] panic_on_tick: Option<Arc<AtomicBool>>,
 ) -> Result<WaylandHandle, WaylandError> {
     let runtime_dir = ensure_runtime_dir(&config.runtime_dir)?;
@@ -239,6 +252,11 @@ fn start_inner(
     let events = Arc::new(EventQueue::new(config.waker));
     let (cmd_tx, cmd_rx) = channel::channel::<WaylandCmd>();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), WaylandError>>(1);
+    let (wait_rx, log_rx) = if wait {
+        (Some(init_rx), None)
+    } else {
+        (None, Some(init_rx))
+    };
     let alive = Arc::new(AtomicBool::new(true));
     let pending_callbacks = Arc::new(AtomicBool::new(false));
     let initialized = Arc::new(AtomicBool::new(false));
@@ -280,10 +298,13 @@ fn start_inner(
                 let msg = panic_message(payload);
                 tracing::error!(panic = %msg, "compositor thread'i beklenmedik şekilde panikledi");
             }
+            if let Some(Ok(Err(err))) = log_rx.map(|rx| rx.try_recv()) {
+                tracing::error!(error = %err, "gömülü wayland compositor başlatılamadı");
+            }
         })
         .map_err(|e| WaylandError::SpawnThread(e.to_string()))?;
 
-    match init_rx.recv() {
+    match wait_rx.map_or(Ok(Ok(())), |rx| rx.recv()) {
         Ok(Ok(())) => Ok(WaylandHandle {
             cmd_tx,
             events,

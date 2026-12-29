@@ -71,6 +71,15 @@ en çok yaklaşık 1,3 sn sonra sürer; süre önceki anahtar kareye uzaklığa 
 Ölçüm anındaki yük ortalaması: [1.5, 2.3, 4.5] (16 çekirdek).
 <!-- olcum-sonu -->
 
+## Açılış
+
+Komuttan ekranda yazıya, AMD Rembrandt, 314 font dosyası, eklentili Neovim ayarı, 25 açılışın ortancası: 0.1.0-59'da 204 ms, 0.1.0-128'de 98 ms, sonra 69 ms.
+
+- Vulkan yükleyicisi kurulu bütün sürücüleri (Fedora'da 13) açar. `crates/core/src/drivers.rs` yalnızca takılı kartınkini seçer; iki kart varsa ekranı süreni. Emin olunamazsa ya da sürücü kartı açamazsa hepsine bakılır.
+- Font listesi `~/.cache/nvgui/fonts` dosyasındadır; font klasörü ya da fontconfig ayarı değişince yeniden taranır. Düz metin varsayılan ailenin yüzleriyle çizilir, tam liste arkada hazırlanır.
+- Neovim ilk iş olarak, GPU pencereden önce açılır. İlk içerik 120 ms içinde gelirse boş kare hiç çizilmez.
+
+
 ## Bulunan darboğaz: her karede bellek ayırma
 
 Sürekli kaydırmada `perf record -e cpu-clock:u` (release, kendi süresi) ile nvgui'nin CPU zamanı:

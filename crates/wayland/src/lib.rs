@@ -25,7 +25,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use runtime::{Config, WaylandError, WaylandHandle, start};
+pub use runtime::{Config, WaylandError, WaylandHandle, start, start_in_background};
 
 impl std::fmt::Debug for SpawnSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

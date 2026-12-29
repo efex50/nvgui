@@ -102,7 +102,7 @@ pub(crate) fn open(
 )> {
     match endpoint {
         Endpoint::Embed { program, args } => {
-            let mut child = Command::new(program)
+            let mut child = nvgui_core::drivers::clean(&mut Command::new(program))
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

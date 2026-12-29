@@ -90,12 +90,20 @@ pub(crate) struct GpuContext {
     pub(crate) max_texture_dimension_2d: u32,
     pub(crate) dmabuf: Option<DmabufSupport>,
     pub(crate) lost: Arc<AtomicBool>,
+    adapter: wgpu::Adapter,
 }
 
 impl GpuContext {
     pub(crate) fn headless(format: wgpu::TextureFormat) -> Result<Self, GpuError> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        Self::headless_on(&instance, format)
+    }
+
+    pub(crate) fn headless_on(
+        instance: &wgpu::Instance,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, GpuError> {
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::None,
             force_fallback_adapter: false,
@@ -114,7 +122,15 @@ impl GpuContext {
     ) -> Result<(Self, WindowSurface), GpuError> {
         // Tüm arka uçları açmak EGL sürücülerini de yükler; Vulkan varsa buna gerek yok.
         let (adapter, surface) = if std::env::var_os("WGPU_BACKEND").is_none() {
-            match open_adapter(target.clone(), Some(wgpu::Backends::VULKAN)) {
+            let vulkan = || open_adapter(target.clone(), Some(wgpu::Backends::VULKAN));
+            match vulkan().or_else(|err| {
+                if nvgui_core::drivers::lift_limit() {
+                    tracing::info!(error = %err, "kartın sürücüsü açılamadı, hepsi deneniyor");
+                    vulkan()
+                } else {
+                    Err(err)
+                }
+            }) {
                 Ok(found) => found,
                 Err(err) => {
                     tracing::info!(error = %err, "Vulkan açılamadı, diğer arka uçlar deneniyor");
@@ -125,7 +141,30 @@ impl GpuContext {
             open_adapter(target, None)?
         };
 
-        let caps = surface.get_capabilities(&adapter);
+        let ctx = Self::from_adapter(adapter, wgpu::TextureFormat::Bgra8Unorm)?;
+        Self::finish_window(surface, size, ctx)
+    }
+
+    /// Pencereden önce açılmış aygıtı pencereye bağlar; kart bu pencereye çizemiyorsa `None`.
+    pub(crate) fn attach_window(
+        self,
+        instance: &wgpu::Instance,
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        size: Size,
+    ) -> Option<(Self, WindowSurface)> {
+        let surface = instance.create_surface(target).ok()?;
+        if !self.adapter.is_surface_supported(&surface) || self.is_lost() {
+            return None;
+        }
+        Self::finish_window(surface, size, self).ok()
+    }
+
+    fn finish_window(
+        surface: wgpu::Surface<'static>,
+        size: Size,
+        mut ctx: Self,
+    ) -> Result<(Self, WindowSurface), GpuError> {
+        let caps = surface.get_capabilities(&ctx.adapter);
         if caps.formats.is_empty() {
             return Err(GpuError::NoAdapter(
                 "yüzey bu adaptörle uyumlu format sunmuyor".to_owned(),
@@ -167,7 +206,7 @@ impl GpuContext {
                 .unwrap_or(wgpu::PresentMode::Fifo)
         };
 
-        let ctx = Self::from_adapter(adapter, view_format)?;
+        ctx.format = view_format;
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -242,6 +281,7 @@ impl GpuContext {
             max_texture_dimension_2d,
             dmabuf,
             lost,
+            adapter,
         })
     }
 

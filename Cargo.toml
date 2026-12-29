@@ -33,6 +33,11 @@ wgpu = "31.0.1"
 # wgpu-hal ile aynı sürüm olmalı.
 ash = { version = "0.38", default-features = false }
 cosmic-text = "0.19"
+# cosmic-text zaten çeker; font listesini saklamak için doğrudan da kullanılır.
+fontconfig-parser = "0.5"
+sys-locale = "0.3"
+libloading = "0.8"
+memmap2 = "0.9"
 winit = { version = "0.30.13", default-features = false, features = ["wayland", "wayland-dlopen", "rwh_06"] }
 calloop = "0.14"
 smithay = { version = "0.7.1", default-features = false, features = ["wayland_frontend", "desktop"] }

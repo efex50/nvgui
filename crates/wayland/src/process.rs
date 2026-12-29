@@ -41,7 +41,8 @@ impl ChildProcess {
         };
 
         let mut cmd = Command::new(program);
-        cmd.args(args)
+        nvgui_core::drivers::clean(&mut cmd)
+            .args(args)
             .stdin(Stdio::null())
             // Kendi süreç grubunda başlasın; SIGTERM/SIGKILL yalnızca bu gruba gider.
             .process_group(0)
