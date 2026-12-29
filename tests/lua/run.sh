@@ -34,6 +34,12 @@ timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/t
 echo "==> tests/lua/test_pdf.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_pdf.lua"
 
+echo "==> tests/lua/test_pdf_notes.lua"
+timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_pdf_notes.lua"
+
+echo "==> tests/lua/test_citations.lua"
+timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_citations.lua"
+
 echo "==> tests/lua/test_mpv.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_mpv.lua"
 

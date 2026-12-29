@@ -12,7 +12,7 @@ local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close", "zoom", "fullscreen" }
+local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -45,7 +45,7 @@ end
 
 function M.execute(fargs)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|pdf|music|video|list|close|zoom|fullscreen> ...")
+    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|svg|synctex|pdf|music|video|list|close|zoom|fullscreen> ...")
     return
   end
 
@@ -83,6 +83,10 @@ function M.execute(fargs)
       return
     end
     return typst.open()
+  elseif sub == "svg" then
+    return require("nvgui.svg").open()
+  elseif sub == "synctex" then
+    return pdf.forward()
   elseif sub == "image" then
     if not ensure_attached() then
       return
@@ -92,6 +96,10 @@ function M.execute(fargs)
       local raw = #fargs == 2 and fargs[2] or table.concat(fargs, " ", 2)
       -- `%` geçerli dosyadır; `~` image.open içinde açılır.
       path = raw ~= "%" and raw or nil
+    end
+    if path == "next" or path == "prev" then return image.move(path == "next" and 1 or -1) end
+    if fargs[2] == "%" and vim.api.nvim_buf_get_name(0):lower():match("%.svg$") then
+      return require("nvgui.svg").open()
     end
     return image.open(path)
   elseif sub == "pdf" then
@@ -235,7 +243,7 @@ function M.setup(get_config)
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, pdf, music, video, list, close, zoom, fullscreen)",
+    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, svg, synctex, pdf, music, video, list, close, zoom, fullscreen)",
   })
 end
 

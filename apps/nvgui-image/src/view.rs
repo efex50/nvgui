@@ -167,6 +167,12 @@ impl ViewState {
     }
 
     /// Resim temizlendiğinde (hata veya boş durum) düz zemine döner.
+    pub fn update_image(&mut self, width: u32, height: u32) -> ViewMetrics {
+        self.image_size = Some((width.max(1), height.max(1)));
+        self.clamp_scroll();
+        self.metrics()
+    }
+
     pub fn clear_image(&mut self) -> ViewMetrics {
         self.image_size = None;
         self.zoom = 1.0;

@@ -34,6 +34,11 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
             argv: get_argv(payload, "argv")?,
             cwd: get_string(payload, "cwd")?,
         },
+        "canvas_pointer" => LuaEvent::CanvasPointer {
+            buf: BufId(get_i64(payload, "buf")?),
+            drag: map_get(payload, "drag")?.as_bool()?,
+            sample: get_string(payload, "sample").filter(|v| v.len() <= 32),
+        },
         "canvas_message" => LuaEvent::CanvasMessage {
             buf: BufId(get_i64(payload, "buf")?),
             data: get_bytes(payload, "data")?,
@@ -186,6 +191,29 @@ mod tests {
                 .map(|(k, v)| (Value::from(k), v))
                 .collect(),
         )
+    }
+
+    #[test]
+    fn parses_canvas_pointer_with_optional_sample() {
+        let parse = |fields| parse_lua_notification(&[Value::from("canvas_pointer"), map(fields)]);
+        let ev = parse(vec![("buf", 3.into()), ("drag", true.into())]);
+        assert!(matches!(
+            ev,
+            Some(LuaEvent::CanvasPointer {
+                drag: true,
+                sample: None,
+                ..
+            })
+        ));
+        let ev = parse(vec![
+            ("buf", 3.into()),
+            ("drag", false.into()),
+            ("sample", "erase".into()),
+        ]);
+        assert!(
+            matches!(ev, Some(LuaEvent::CanvasPointer { sample: Some(s), .. }) if s == "erase")
+        );
+        assert!(parse(vec![("buf", 3.into())]).is_none());
     }
 
     #[test]

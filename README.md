@@ -30,7 +30,17 @@ Kalıcı oturum: `nvgui --session is` pencereyi kapatsan da yaşar, aynı komut 
 
 Resimler: `:Nvgui image [dosya]` ya da resim dosyasını açmak yeterli (PNG, JPEG, WebP, GIF, BMP; SVG metin olarak açılır, komutla görüntülenir). `0` sığdırır, `1` %100, `+`/`-` ve `hjkl`/oklar gezdirir. Ayar: `image = { auto_open = true, telescope = true }`. Başka eklentiler `require('nvgui.image').attach(win, yol)` kullanır.
 
+Resim görüntüleyicisinde `]`/`[` ya da `n`/`p` dizindeki sonraki/önceki resme geçer (`5]` sayı öneki; `1` ile başlayan önek `1` = %100 tuşu yüzünden kullanılamaz), `:Nvgui image next|prev` aynısını yapar. Sıra doğaldır (`a2` < `a10`), uçta başa döner (`image = { wrap = false }` kapatır), winbar `3/17 ad` gösterir.
+
+SVG canlı önizleme: `.svg` buffer'ında `:Nvgui svg` (ya da `:Nvgui image %`) kaydedilmemiş metni yan pencerede gösterir. Geçersiz XML'de son geçerli görüntü kalır, winbar satır numaralı hatayı yazar. Göreli `<image href>` yalnız buffer'ın dizini altından yüklenir.
+
 PDF: `:Nvgui pdf [dosya]` ya da PDF dosyasını açmak yeterli (PDFium pakette gelir). `[sayı]G`/`gg` sayfaya git, `J`/`K` sayfa, `+`/`-`/`0` yakınlık, `/` `n` `N` arama, `o` içindekiler, `f` bağlantılar, `t` sayfa metni, `yy` metni kopyala, `r` yeniden yükle, `g?` yardım. Dosya değişince kendiliğinden yenilenir, kalınan sayfa hatırlanır; Telescope önizlemesi de çalışır. Ayar: `pdf = { auto_open = true, telescope = true, remember = true, reload = true }`. Kaynaktan derlerken `scripts/fetch-pdfium` gerekir.
+
+PDF notları: `v` seçim kipi (sürükleyip metin seç; `H` vurgula, `y` kopyala, `1`–`4` renk), `D` çizim kipi (`<`/`>` kalınlık), `<Esc>` çıkar. `m{harf}` ve `` `{harf} `` yer imi, `M` notlar listesi (`<CR>` gider, `dd` siler), `X` fare altındaki notu siler, `u` geri alır. Notlar PDF'e yazılmaz; `stdpath("state")/nvgui/pdf-notes/` altında tutulur, taşınan dosyada da bulunur.
+
+Alıntı: seçim varken `c` açık Markdown, Typst ya da LaTeX dosyasının imleç konumuna sayfalı alıntı ekler. Yakındaki `.bib` (ve `bibliography` bildirimi) içinde dosya yolu, DOI ya da tam başlık eşleşirse alıntı anahtarı, eşleşmezse yalnız dosya bağlantısı yazılır; `gc` anahtarı elle seçtirir. LaTeX bağlantısı `hyperref` ister.
+
+SyncTeX (`pdflatex -synctex=1`; ayrı `synctex` aracı gerekmez): PDF'te `Ctrl+tık` ya da `gs` kaynağa gider; `.tex` dosyasında `:Nvgui synctex` (`require('nvgui.pdf').forward()`) PDF'te o yeri gösterir. Ana dosya `% !TEX root`, aynı adlı PDF ya da dizindeki tek `.synctex.gz` ile bulunur.
 
 Müzik ve video (`mpv` gerekir): `:Nvgui music <dosya|dizin|m3u>` düzenlenebilir bir çalma listesi açar; `dd`/`p` listeyi değiştirir, `:w liste.m3u` kaydeder, `q` ile pencere kapanınca müzik sürer. `:Nvgui music pause|next|prev|stop|volume N|seek N` her yerden çalışır; statusline için `require('nvgui.music').status()`. `:Nvgui video <dosya|url>`: `<Space>` duraklat, `h`/`l` 5 sn, `H`/`L` 60 sn, `j`/`k` ses, `[`/`]` hız, `a` ses izi, `v`/`J` altyazı, `c` bölüm, `f` tam ekran, `q` kapat. Ayar: `mpv = { cmd = "mpv", args = {}, pause_hidden = true, autoplay_next = false }`. Video bitince son kare kalır, `<Space>` baştan oynatır; `autoplay_next = true` klasördeki sonraki videoya geçer.
 

@@ -373,7 +373,8 @@ fn system_fontdb() -> Arc<fontdb::Database> {
     }))
 }
 
-fn safe_svg_options() -> usvg::Options<'static> {
+fn safe_svg_options(path: &Path) -> usvg::Options<'static> {
+    let base = path.parent().and_then(|p| p.canonicalize().ok());
     let default_data = ImageHrefResolver::default_data_resolver();
     usvg::Options {
         resources_dir: None,
@@ -386,7 +387,30 @@ fn safe_svg_options() -> usvg::Options<'static> {
                 default_data(mime, data, opts)
             }),
             // Dış dosya ve ağ kaynaklarını tamamen kapat.
-            resolve_string: Box::new(|_, _| None),
+            resolve_string: Box::new(move |href, opts| {
+                let base = base.as_ref()?;
+                if href.contains(':') || Path::new(href).is_absolute() {
+                    return None;
+                }
+                let path = base.join(href).canonicalize().ok()?;
+                if !path.starts_with(base) {
+                    return None;
+                }
+                let (mut f, stamp) = open_regular_file(&path).ok()?;
+                if stamp.len > MAX_DATA_URI_BYTES as u64 {
+                    return None;
+                }
+                let bytes = read_capped(&mut f, MAX_DATA_URI_BYTES as u64).ok()?;
+                let mime = match detect_format(&bytes)? {
+                    ImageFormatKind::Png => "image/png",
+                    ImageFormatKind::Jpeg => "image/jpeg",
+                    ImageFormatKind::Gif => "image/gif",
+                    ImageFormatKind::Webp => "image/webp",
+                    ImageFormatKind::Svg => "image/svg+xml",
+                    _ => return None,
+                };
+                (opts.image_href_resolver.resolve_data)(mime, Arc::new(bytes), opts)
+            }),
         },
         ..usvg::Options::default()
     }
@@ -872,6 +896,20 @@ fn load_inner(path: &Path, start: Instant) -> Result<LoadedImage, String> {
     }
 }
 
+pub fn load_svg_source(path: &Path, bytes: &[u8]) -> Result<LoadedImage, String> {
+    if !path.is_absolute() || bytes.len() as u64 > MAX_FILE_BYTES || bytes.starts_with(&[31, 139]) {
+        return Err("SVG kaynağı geçersiz".into());
+    }
+    let stamp = FileStamp {
+        len: bytes.len() as u64,
+        modified: None,
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        load_from_bytes(path, ImageFormatKind::Svg, bytes, stamp, Instant::now())
+    }))
+    .map_err(|_| "SVG ayrıştırılamadı".to_owned())?
+}
+
 fn load_from_bytes(
     path: &Path,
     format: ImageFormatKind,
@@ -948,9 +986,15 @@ fn load_from_bytes(
             })
         }
         ImageFormatKind::Svg => {
-            let opts = safe_svg_options();
-            let tree = usvg::Tree::from_data(bytes, &opts)
-                .map_err(|e| format!("SVG ayrıştırılamadı: {e}"))?;
+            let opts = safe_svg_options(path);
+            let tree = usvg::Tree::from_data(bytes, &opts).map_err(|e| match e {
+                usvg::Error::ParsingFailed(ref xml) => format!(
+                    "SVG satır {}: XML geçersiz (sütun {})",
+                    xml.pos().row,
+                    xml.pos().col
+                ),
+                _ => format!("SVG satır 1: {e}"),
+            })?;
             let sz = tree.size();
             let width = sz.width();
             let height = sz.height();
