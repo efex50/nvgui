@@ -48,7 +48,10 @@ jobs:
         run: scripts/fetch-pdfium
       - name: cargo test
         timeout-minutes: 25
-        run: scripts/dev cargo test --workspace --locked
+        # Oturum testleri örnek üreticiyi çalıştırır; `cargo test` ikililerini üretmeyebilir.
+        run: |
+          scripts/dev cargo build --locked -p nvgui-canvas-triangle -p nvgui-mpris
+          scripts/dev cargo test --workspace --locked --no-fail-fast
       - name: Lua testleri
         timeout-minutes: 8
         run: scripts/dev bash tests/lua/run.sh
@@ -94,9 +97,10 @@ jobs:
         env:
           E2E_OUT: ${{ github.workspace }}/target/e2e
           SCENARIOS: ${{ matrix.scenarios }}
+        # Atlanan senaryo burada hata sayılır.
         run: |
           mkdir -p "$E2E_OUT"
-          scripts/dev tests/e2e/all.sh $SCENARIOS
+          scripts/dev env E2E_STRICT=1 tests/e2e/all.sh $SCENARIOS
       - name: Başarısızlık günlükleri ve ekran görüntüleri
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

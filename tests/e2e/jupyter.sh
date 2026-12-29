@@ -1,7 +1,9 @@
 # Jupyter: gerçek çekirdek, grafik bölmesi, tuşlarla pan/zoom, interrupt.
 JPY="${NVGUI_JUPYTER_PYTHON:-$NVGUI_LUA_DIR/target/tmp/jvenv/bin/python}"
+[ -x "$JPY" ] || JPY="$(command -v python3)"
 if ! "$JPY" -c "import ipykernel, jupyter_client, matplotlib" >/dev/null 2>&1; then
   echo "ATLANDI: $JPY içinde ipykernel/jupyter_client/matplotlib yok (NVGUI_JUPYTER_PYTHON ile verin)"
+  exit 77
 else
   SOCK="$XDG_RUNTIME_DIR/nvim-jp.sock"
   PY="$OUT/analiz.py"

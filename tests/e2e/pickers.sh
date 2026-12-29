@@ -3,7 +3,7 @@
 D="${NVGUI_PICKERS_DIR:-}"
 if [ -z "$D" ] || [ ! -d "$D/snacks.nvim" ] || [ ! -d "$D/fzf-lua" ] || [ ! -d "$D/oil.nvim" ]; then
   echo "ATLANDI: NVGUI_PICKERS_DIR içinde snacks.nvim, fzf-lua ve oil.nvim yok"
-  return 0 2>/dev/null || exit 0
+  exit 77
 fi
 command -v fzf >/dev/null || { echo "fzf yok (containers/Containerfile.dev)" >&2; exit 1; }
 export NVGUI_PDFIUM_LIB="${NVGUI_PDFIUM_LIB:-/work/target/pdfium/lib/libpdfium.so}"
