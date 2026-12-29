@@ -115,7 +115,6 @@ mod tests {
     use crate::shm::{self, ShmRegion};
     use crate::wire;
     use nvgui_core::id::{SurfaceId, SurfaceRef};
-    use rustix::fd::AsFd;
     use std::ffi::CString;
     use std::fs;
     use std::os::unix::net::{UnixListener, UnixStream};

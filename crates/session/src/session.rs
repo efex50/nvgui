@@ -643,7 +643,7 @@ impl Session {
             let Value::Map(fields) = row else {
                 continue;
             };
-            if map_get(fields, "buf").and_then(as_i64) == Some(buf.0 as i64) {
+            if map_get(fields, "buf").and_then(as_i64) == Some(buf.0) {
                 return map_get(fields, "fps").and_then(as_i64).map(|v| v as u64);
             }
         }
