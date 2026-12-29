@@ -41,9 +41,10 @@ pixels() {
 }
 see() { wait_for 8 pixels "$1" "$2" || { echo "BAŞARISIZ: $1 önizlemesi ($2) görünmedi" >&2; exit 1; }; }
 # Aynı anda en çok bir önizleme üreticisi.
+producers() { n="$(pgrep -x 'nvgui-image|nvgui-pdf' | wc -l)"; [ "$n" -le 1 ]; }
 single() {
-  n="$(pgrep -x 'nvgui-image|nvgui-pdf' | wc -l)"
-  [ "$n" -le 1 ] || { echo "BAŞARISIZ: $n üretici: $1" >&2; exit 1; }
+  # Kapanan üretici sinyalden biraz sonra ölür.
+  wait_for 4 producers || { echo "BAŞARISIZ: $n üretici: $1" >&2; exit 1; }
 }
 clean() {
   wait_for 5 sh -c "! pgrep -x 'nvgui-image|nvgui-pdf|ffmpeg|ffprobe' >/dev/null" \

@@ -74,8 +74,8 @@ atleast kaydirici red 0 640 40000
 atmost kaydirici blue 0 640 100
 # Fareyle kaydırıcıyı sola çek: yeni sürümün mavi yarısı görünür.
 vkbd drag 640 400 200 400
-view kaydirildi
-atleast kaydirildi blue 200 640 20000
+drawn() { shot kaydirildi; [ "$(count kaydirildi blue 200 640)" -ge 20000 ]; }
+wait_for 5 drawn || atleast kaydirildi blue 200 640 20000
 vkbd type "llll"
 view kaydirildi_l
 vkbd key tab
