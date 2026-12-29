@@ -23,7 +23,7 @@ Neovim'i çalışma alanı yöneticisi olarak kullanan GUI. Wayland uygulamalar�
 | `ssh` | uzak oturum; tek uzak uygulama için iki uçta `waypipe` |
 | `pulseaudio-utils` | uzak ses (iki uçta) |
 
-Eksikleri ve etkilenen özelliği `:checkhealth nvgui` yazar. Typst önizlemesi ek program istemez.
+RPM ilk satırı zorunlu tutar; mpv ve ffmpeg'i varsayılan olarak kurar ama kaldırılabilirler. Python, waypipe ve pulseaudio-utils kendiliğinden kurulmaz: eksikse o özellik, kurulacak paketi söyleyen bir hata verir. Eksikleri ve etkilenen özelliği `:checkhealth nvgui` yazar. Typst önizlemesi ek program istemez.
 
 ## Deneme
 
@@ -157,7 +157,7 @@ nvgui beklenmedik biçimde kapanırsa kısa bir tanı raporu `stdpath("state")/n
 
 ## Fedora paketi
 
-`scripts/rpm` Fedora 44 ve 45 için `target/rpm` altında RPM üretir: `sudo dnf install ./target/rpm/nvgui-*.fc44.x86_64.rpm`. Neovim, mpv, ffmpeg ve waypipe Fedora'nın depolarından gelir.
+`scripts/rpm` Fedora 44 ve 45 için `target/rpm` altında RPM üretir: `sudo dnf install ./target/rpm/nvgui-*.fc44.x86_64.rpm`. Bağımlılıklar Fedora'nın depolarından gelir.
 
 ## Lisans
 

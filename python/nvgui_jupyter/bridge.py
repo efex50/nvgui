@@ -48,7 +48,9 @@ try:
     from jupyter_client.kernelspec import KernelSpec
 except ImportError as error:
     command = f"{shlex.quote(sys.executable)} -m pip install jupyter_client ipykernel"
-    emit("fatal", message=f"Python bağımlılığı eksik ({error.name}). Kurulum: {command}")
+    if sys.prefix == sys.base_prefix:
+        command = f"Fedora: sudo dnf install --setopt=install_weak_deps=False python3-ipykernel python3-jupyter-client · sanal ortam: {command}"
+    emit("fatal", message=f"Jupyter desteklenmiyor: Python bağımlılığı eksik ({error.name}). Kurulum: {command}")
     sys.exit(2)
 
 

@@ -21,19 +21,22 @@ Requires:       libwayland-client.so.0()(64bit)
 Requires:       libxkbcommon.so.0()(64bit)
 Requires:       xkeyboard-config
 # Dosya adıyla istenir: ffmpeg-free de RPM Fusion'ın ffmpeg'i de olur.
-Requires:       /usr/bin/ffmpeg
-Requires:       /usr/bin/ffprobe
-Requires:       mpv
-Requires:       waypipe
-Recommends:     pulseaudio-utils
+Recommends:     /usr/bin/ffmpeg
+Recommends:     /usr/bin/ffprobe
+Recommends:     mpv
 Requires:       openssh-clients
 Requires:       tar
 Requires:       hicolor-icon-theme
 Recommends:     mesa-vulkan-drivers
+# Az kullanılanlar kendiliğinden kurulmaz; eksikse özellik kurulacak paketi söyleyen hata verir.
+# Tek uzak uygulama ve sürümü farklı sunucu:
+Suggests:       waypipe
+# Uzak ses:
+Suggests:       pulseaudio-utils
 # Canvas SDK (>= 3.10), Jupyter hücreleri ve .ipynb (share/nvgui/python); sanal ortam da kullanılabilir.
-Recommends:     python3
-Recommends:     python3-ipykernel
-Recommends:     python3-jupyter-client
+Suggests:       python3
+Suggests:       python3-ipykernel
+Suggests:       python3-jupyter-client
 
 %description
 Neovim için GPU ile çizen grafik arayüz. Wayland uygulamalarını, resim, PDF, Typst,

@@ -58,7 +58,7 @@ local function check_python()
   if vim.fn.executable(exe) == 1 then
     return exe
   end
-  notify("Python bulunamadı: " .. exe .. " · setup({ jupyter = { python = \"/yol/venv/bin/python\" } })")
+  notify("Jupyter desteklenmiyor: Python bulunamadı: " .. exe .. " (Fedora: sudo dnf install --setopt=install_weak_deps=False python3-ipykernel python3-jupyter-client) · setup({ jupyter = { python = \"/yol/venv/bin/python\" } })")
   return nil
 end
 

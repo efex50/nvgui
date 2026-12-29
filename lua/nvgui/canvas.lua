@@ -411,7 +411,7 @@ local function script_argv(opts)
   end
   local python = opts.python or "python3"
   if type(python) ~= "string" or vim.fn.executable(python) ~= 1 then
-    error("nvgui: Python bulunamadı: " .. tostring(python), 3)
+    error("nvgui: Python bulunamadı: " .. tostring(python) .. " (Fedora: sudo dnf install python3)", 3)
   end
   local pythonpath = sdk_dir()
   if vim.env.PYTHONPATH and vim.env.PYTHONPATH ~= "" then
