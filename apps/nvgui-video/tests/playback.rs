@@ -798,3 +798,446 @@ fn late_frames_are_counted() {
             .any(|m| m["seq"] == t.seq && m["value"]["pause"] == false)
     });
 }
+
+#[test]
+fn audio_media_error_does_not_disable_sink() {
+    let Some(mut t) = Test::new() else { return };
+    t.sink();
+    let short = t.file(
+        "kisa_ses.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=160x120:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=0.4",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "pcm_s16le",
+        ],
+    );
+    let good = t.file(
+        "saglam.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=160x120:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=2",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "pcm_s16le",
+        ],
+    );
+    t.open(&short, true, 1.);
+    t.msg("info");
+    t.frame();
+    t.cmd(json!({"seek":{"pos":1.2,"relative":false}}));
+    t.wait(|t| {
+        t.messages
+            .iter()
+            .any(|m| m["kind"] == "clock" && m["seq"] == t.seq)
+    });
+    t.cmd(json!({"pause":false}));
+    assert_eq!(t.msg("ended"), true);
+    assert!(!t.messages.iter().any(|m| m["kind"] == "warning"));
+    let pcm = t.dir.path().join("pcm");
+    let _ = fs::remove_file(&pcm);
+    t.open(&good, false, 1.);
+    t.wait(|_| fs::metadata(&pcm).is_ok_and(|m| m.len() > 20000));
+    assert!(!t.messages.iter().any(|m| m["kind"] == "warning"));
+}
+
+#[test]
+fn audio_sink_failure_falls_back_to_aplay() {
+    let Some(mut t) = Test::new() else { return };
+    let pw = t.dir.path().join("pw-cat");
+    fs::write(&pw, "#!/usr/bin/python3\nimport sys\nsys.exit(1)\n").unwrap();
+    fs::set_permissions(pw, fs::Permissions::from_mode(0o700)).unwrap();
+    let aplay = t.dir.path().join("aplay");
+    fs::write(
+        &aplay,
+        "#!/usr/bin/python3\nimport os\nwith open('aplay.pcm','wb',buffering=0) as f:\n while data:=os.read(0,960): f.write(data)\n",
+    )
+    .unwrap();
+    fs::set_permissions(aplay, fs::Permissions::from_mode(0o700)).unwrap();
+    let good = t.file(
+        "saglam.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=160x120:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=duration=2",
+            "-c:v",
+            "ffv1",
+            "-c:a",
+            "pcm_s16le",
+        ],
+    );
+    t.open(&good, false, 1.);
+    let pcm = t.dir.path().join("aplay.pcm");
+    t.wait(|_| fs::metadata(&pcm).is_ok_and(|m| m.len() > 20000));
+    assert!(!t.messages.iter().any(|m| m["kind"] == "warning"));
+}
+
+#[test]
+fn hw_short_read_falls_back_to_software() {
+    let Some(mut t) = Test::with_hw("auto") else {
+        return;
+    };
+    let p = t.file(
+        "renk.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=160x120:d=1",
+            "-c:v",
+            "ffv1",
+        ],
+    );
+    let dir = t.dir.path();
+    fs::rename(dir.join("ffmpeg"), dir.join("real-ffmpeg")).unwrap();
+    fs::write(
+        dir.join("ffmpeg"),
+        "#!/usr/bin/python3\nimport os,sys\nif '-hwaccel' in sys.argv:\n open('denendi','w').close()\n sys.stderr.write('nvgui=0\\n')\n sys.stderr.flush()\n sys.stdout.buffer.write(b'x'*10)\n sys.stdout.buffer.flush()\n sys.exit(1)\nos.execv('./real-ffmpeg',sys.argv)\n",
+    )
+    .unwrap();
+    fs::set_permissions(dir.join("ffmpeg"), fs::Permissions::from_mode(0o700)).unwrap();
+    t.open(&p, true, 1.);
+    assert!(pixel(&t.frame(), 40, 40)[2] > 220);
+    assert!(t.dir.path().join("denendi").exists());
+    assert!(!t.messages.iter().any(|m| m["kind"] == "error"));
+}
+
+#[test]
+fn resize_short_read_keeps_old_decoder() {
+    let Some(mut t) = Test::new() else { return };
+    let p = t.file(
+        "boyut.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=160x120:r=25:d=1.5",
+            "-c:v",
+            "ffv1",
+        ],
+    );
+    let dir = t.dir.path();
+    fs::rename(dir.join("ffmpeg"), dir.join("real-ffmpeg")).unwrap();
+    fs::write(
+        dir.join("ffmpeg"),
+        "#!/usr/bin/python3\nimport os,sys\nif any('scale=220:150' in a for a in sys.argv):\n open('boyut_hatasi','w').close()\n sys.stderr.write('nvgui=0\\n')\n sys.stderr.flush()\n sys.stdout.buffer.write(b'x'*10)\n sys.stdout.buffer.flush()\n sys.exit(1)\nos.execv('./real-ffmpeg',sys.argv)\n",
+    )
+    .unwrap();
+    fs::set_permissions(dir.join("ffmpeg"), fs::Permissions::from_mode(0o700)).unwrap();
+    t.open(&p, false, 1.);
+    t.msg("info");
+    t.frame();
+    t.resize(220, 150);
+    assert_eq!(t.msg("ended"), true);
+    assert!(t.dir.path().join("boyut_hatasi").exists());
+    assert!(!t.messages.iter().any(|m| m["kind"] == "error"));
+}
+
+#[test]
+fn step_back_then_resume_or_step_forward() {
+    let Some(mut t) = Test::new() else { return };
+    let p = t.file(
+        "adim.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:r=25:d=2",
+            "-c:v",
+            "ffv1",
+        ],
+    );
+    t.open(&p, true, 1.);
+    t.frame();
+    t.msg("info");
+    t.cmd(json!({"seek":{"pos":0.8,"relative":false}}));
+    t.wait(|t| {
+        t.messages
+            .iter()
+            .any(|m| m["kind"] == "clock" && m["seq"] == t.seq)
+    });
+    t.messages.clear();
+    t.cmd(json!({"step":-1}));
+    t.cmd(json!({"pause":false}));
+    t.wait(|t| {
+        t.messages
+            .iter()
+            .any(|m| m["kind"] == "clock" && m["value"]["pause"] == false)
+    });
+    let pos = t
+        .messages
+        .iter()
+        .find(|m| m["kind"] == "clock" && m["value"]["pause"] == false)
+        .unwrap()["value"]["pos"]
+        .as_f64()
+        .unwrap();
+    assert!(pos >= 0.78, "pos={pos}");
+    t.cmd(json!({"pause":true}));
+    t.wait(|t| {
+        t.messages
+            .iter()
+            .any(|m| m["kind"] == "clock" && m["seq"] == t.seq)
+    });
+    t.cmd(json!({"seek":{"pos":1.0,"relative":false}}));
+    t.wait(|t| {
+        t.messages
+            .iter()
+            .any(|m| m["kind"] == "clock" && m["seq"] == t.seq)
+    });
+    t.messages.clear();
+    t.cmd(json!({"step":-1}));
+    t.cmd(json!({"step":1}));
+    t.wait(|t| {
+        t.messages
+            .iter()
+            .any(|m| m["kind"] == "clock" && m["seq"] == t.seq)
+    });
+    let pos = t
+        .messages
+        .iter()
+        .find(|m| m["kind"] == "clock" && m["seq"] == t.seq)
+        .unwrap()["value"]["pos"]
+        .as_f64()
+        .unwrap();
+    assert!(pos > 1.01, "pos={pos}");
+}
+
+#[test]
+fn audio_only_hw_auto_no_software_warning() {
+    let Some(mut t) = Test::with_hw("auto") else {
+        return;
+    };
+    t.sink();
+    let p = t.file(
+        "ses.m4a",
+        &["-f", "lavfi", "-i", "sine=duration=0.5", "-c:a", "aac"],
+    );
+    let dir = t.dir.path();
+    fs::rename(dir.join("ffprobe"), dir.join("real-ffprobe")).unwrap();
+    fs::write(
+        dir.join("ffprobe"),
+        "#!/usr/bin/python3\nimport os,sys,time\ntime.sleep(0.2)\nos.execv('./real-ffprobe',sys.argv)\n",
+    )
+    .unwrap();
+    fs::set_permissions(dir.join("ffprobe"), fs::Permissions::from_mode(0o700)).unwrap();
+    t.open(&p, true, 1.);
+    t.msg("info");
+    t.frame();
+    assert!(
+        !t.messages
+            .iter()
+            .any(|m| m["kind"] == "warning" && m["value"] == "Yazılımsal çözücüye geçildi")
+    );
+}
+
+#[test]
+fn hw_auto_waits_past_500ms() {
+    let Some(mut t) = Test::with_hw("auto") else {
+        return;
+    };
+    let p = t.file(
+        "renk.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=160x120:d=1",
+            "-c:v",
+            "ffv1",
+        ],
+    );
+    let dir = t.dir.path();
+    fs::rename(dir.join("ffmpeg"), dir.join("real-ffmpeg")).unwrap();
+    fs::write(
+        dir.join("ffmpeg"),
+        "#!/usr/bin/python3\nimport os,sys,time\nif '-hwaccel' in sys.argv:\n with open('sayac','a') as f: f.write('1\\n')\n time.sleep(0.65)\nelse:\n open('yazilim','w').close()\nos.execv('./real-ffmpeg',sys.argv)\n",
+    )
+    .unwrap();
+    fs::set_permissions(dir.join("ffmpeg"), fs::Permissions::from_mode(0o700)).unwrap();
+    t.open(&p, true, 1.);
+    assert!(pixel(&t.frame(), 40, 40)[2] > 220);
+    t.msg("info");
+    assert!(!t.dir.path().join("yazilim").exists());
+    assert_eq!(
+        fs::read_to_string(t.dir.path().join("sayac"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(!t.messages.iter().any(|m| m["kind"] == "warning"));
+}
+
+#[test]
+fn subtitle_failure_before_hw_fallback() {
+    let Some(mut t) = Test::with_hw("auto") else {
+        return;
+    };
+    fs::write(
+        t.dir.path().join("alt.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nMerhaba dünya!\n",
+    )
+    .unwrap();
+    let p = t.file(
+        "altyazi.mkv",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=320x240:r=10:d=1",
+            "-i",
+            "alt.srt",
+            "-c:v",
+            "ffv1",
+            "-c:s",
+            "srt",
+        ],
+    );
+    let dir = t.dir.path();
+    fs::rename(dir.join("ffmpeg"), dir.join("real-ffmpeg")).unwrap();
+    fs::write(
+        dir.join("ffmpeg"),
+        "#!/usr/bin/python3\nimport os,sys\nif any('subtitles=' in a for a in sys.argv):\n open('altyazi_denendi','w').close()\n sys.exit(1)\nos.execv('./real-ffmpeg',sys.argv)\n",
+    )
+    .unwrap();
+    fs::set_permissions(dir.join("ffmpeg"), fs::Permissions::from_mode(0o700)).unwrap();
+    t.open(&p, true, 1.);
+    t.msg("info");
+    t.frame();
+    t.frames.clear();
+    t.cmd(json!({"subtitle":1}));
+    assert_eq!(t.msg("warning"), "Altyazı açılamadı");
+    t.frame();
+    assert!(
+        !t.messages
+            .iter()
+            .any(|m| m["kind"] == "warning" && m["value"] == "Yazılımsal çözücüye geçildi")
+    );
+    assert!(t.dir.path().join("altyazi_denendi").exists());
+    // Dosya sonuna yakın temiz sarma (0 kare, çıkış 0) yazılımsal yedeğe düşmemeli.
+    t.cmd(json!({"seek":{"pos":0.96,"relative":false}}));
+    t.cmd(json!({"pause":false}));
+    assert_eq!(t.msg("ended"), true);
+    assert!(
+        !t.messages
+            .iter()
+            .any(|m| m["kind"] == "warning" && m["value"] == "Yazılımsal çözücüye geçildi")
+    );
+}
+
+#[test]
+fn local_playlist_isolation() {
+    use std::{
+        net::TcpListener,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    let Some(mut t) = Test::new() else { return };
+    let p = t.file(
+        "film.ts",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=160x120:d=2",
+            "-c:v",
+            "mpeg2video",
+        ],
+    );
+    let local = t.dir.path().join("yerel.m3u8");
+    fs::write(
+        &local,
+        format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\n{}\n#EXT-X-ENDLIST\n",
+            p.display()
+        ),
+    )
+    .unwrap();
+    t.open(&local, true, 1.);
+    assert!(pixel(&t.frame(), 40, 40)[2] > 220);
+    t.msg("info");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connected = Arc::new(AtomicBool::new(false));
+    let seen = connected.clone();
+    let net = t.dir.path().join("ag.m3u8");
+    fs::write(
+        &net,
+        format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhttp://{addr}/film.ts\n#EXT-X-ENDLIST\n"
+        ),
+    )
+    .unwrap();
+    thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            let deadline = Instant::now() + MS * 5000;
+            while Instant::now() < deadline
+                && matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+            {
+                if listener.accept().is_ok() {
+                    seen.store(true, Ordering::Relaxed);
+                    break;
+                }
+                thread::sleep(MS * 2);
+            }
+        });
+        t.open(&net, true, 1.);
+        assert!(t.msg("error").is_string() && t.frames.is_empty());
+        drop(tx);
+    });
+    assert!(!connected.load(Ordering::Relaxed));
+}
+
+#[test]
+fn subtitle_filename_with_tabs() {
+    let Some(mut t) = Test::new() else { return };
+    fs::write(
+        t.dir.path().join("alt.srt"),
+        "1\n00:00:00,000 --> 00:00:02,000\nMerhaba dünya!\n",
+    )
+    .unwrap();
+    let path = t.file(
+        "alt\t.mkv\t",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=320x240:d=2",
+            "-i",
+            "alt.srt",
+            "-c:v",
+            "ffv1",
+            "-c:s",
+            "srt",
+            "-f",
+            "matroska",
+        ],
+    );
+    t.open(&path, true, 1.);
+    assert_eq!(t.msg("info")["tracks"][0]["type"], "sub");
+    let white = |f: CpuFrame| f.pixels.chunks_exact(4).filter(|p| p[2] > 90).count();
+    assert_eq!(white(t.frame()), 0);
+    t.cmd(json!({"subtitle":1}));
+    assert!(white(t.frame()) > 10);
+}

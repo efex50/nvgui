@@ -9,7 +9,11 @@ use std::{
     io::{BufRead, BufReader, Read},
     os::{fd::OwnedFd, unix::net::UnixStream},
     process::Stdio,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{self, Receiver},
+    },
     time::Instant,
 };
 
@@ -144,6 +148,7 @@ pub struct Decoder {
     pub rx: Receiver<Result<Picture>>,
     pub jobs: Jobs,
     pub started: Instant,
+    no_video: Arc<AtomicBool>,
 }
 #[derive(Clone, Copy, Default)]
 pub struct Options {
@@ -164,7 +169,7 @@ fn escape(path: &str) -> String {
         }
         s
     }
-    layer(&layer(path, "\\': "), "\\'[],; ")
+    layer(&layer(path, "\\': \t"), "\\'[],; \t")
 }
 
 fn filters(path: &str, pos: f64, size: Size, opt: Options) -> String {
@@ -198,6 +203,9 @@ fn frame_queue() -> (mpsc::SyncSender<FrameResult>, Receiver<FrameResult>) {
     mpsc::sync_channel(2)
 }
 impl Decoder {
+    pub fn no_video(&self) -> bool {
+        self.no_video.load(Relaxed)
+    }
     pub fn start(path: &str, pos: f64, size: Size, opt: Options) -> Result<Self> {
         let started = Instant::now();
         let mut jobs = Jobs::default();
@@ -253,6 +261,8 @@ impl Decoder {
         drop(cmd);
         let err = c.stderr.take().context("zaman kanalı yok")?;
         let (stamps, pts) = mpsc::sync_channel(8);
+        let no_video = Arc::new(AtomicBool::new(false));
+        let missing = no_video.clone();
         jobs.run(move || {
             let mut log = BufReader::new(err);
             let mut buf = Vec::new();
@@ -266,16 +276,22 @@ impl Decoder {
                     }
                     Ok(_) => {}
                 }
-                if let Some(t) = std::str::from_utf8(&buf)
-                    .ok()
-                    .and_then(|s| s.strip_prefix("nvgui="))
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(t) = text
+                    .strip_prefix("nvgui=")
                     .and_then(|s| s.trim().parse::<i64>().ok())
                 {
                     if stamps.send(t).is_err() {
                         break;
                     }
                 } else {
-                    eprint!("{}", String::from_utf8_lossy(&buf));
+                    if !text.starts_with("nvgui=")
+                        && (text.contains("matches no streams")
+                            || text.contains("does not contain any stream"))
+                    {
+                        missing.store(true, Relaxed);
+                    }
+                    eprint!("{text}");
                 }
             }
         })?;
@@ -304,7 +320,12 @@ impl Decoder {
                 }
             }
         })?;
-        Ok(Self { rx, jobs, started })
+        Ok(Self {
+            rx,
+            jobs,
+            started,
+            no_video,
+        })
     }
 }
 
@@ -339,6 +360,7 @@ mod tests {
     fn escape_layers() {
         assert_eq!(escape("a:b[c],;"), r"a\\:b\[c\]\,\;");
         assert_eq!(escape(r"'\\"), r"\\\'\\\\\\\\");
+        assert_eq!(escape("a\tb\t"), "a\\\\\\\tb\\\\\\\t");
     }
     #[test]
     fn bounded_frames() {

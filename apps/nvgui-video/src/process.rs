@@ -54,6 +54,8 @@ pub fn source(cmd: &mut Command, path: &str) {
             "-rw_timeout",
             "8000000",
         ]);
+    } else {
+        cmd.args(["-protocol_whitelist", "file,pipe,crypto,subfile"]);
     }
     cmd.args(["-i", path]);
 }
@@ -80,6 +82,12 @@ impl Jobs {
             }
         }
         Ok(false)
+    }
+    pub fn failed_at(&mut self, index: usize) -> Result<bool> {
+        let Some(c) = self.children.get_mut(index) else {
+            return Ok(false);
+        };
+        Ok(c.try_wait()?.is_some_and(|s| !s.success()))
     }
     pub fn pids(&self) -> impl Iterator<Item = u32> + '_ {
         self.children.iter().map(Child::id)

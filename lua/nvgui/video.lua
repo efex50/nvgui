@@ -224,6 +224,14 @@ local function should_pause_hidden(session)
   return mpv.get_config().pause_hidden ~= false
 end
 
+local function is_hidden(session)
+  local buf = session.surface and session.surface.buf
+  return should_pause_hidden(session)
+    and buf ~= nil
+    and vim.api.nvim_buf_is_valid(buf)
+    and #get_buf_wins_in_current_tab(buf) == 0
+end
+
 local function update_visibility(session, exclude_win)
   if session.closed or session.in_fs_transition or session.restarting then
     return
@@ -668,6 +676,15 @@ function M.open(items, opts)
       local flag = (i == 1) and "replace" or "append"
       active_session.player:command({ "loadfile", targets[i], flag })
     end
+    if active_session.backend == "ffmpeg" and is_hidden(active_session) then
+      if not active_session.user_paused then
+        active_session.auto_paused = true
+      end
+      if not active_session.paused then
+        active_session.paused = true
+        active_session.player:set("pause", true)
+      end
+    end
     return active_session
   end
 
@@ -861,7 +878,15 @@ function M._start(targets, opts, backend, config)
       local following = next_in_directory(p._resume.path)
       if following then
         p:command({ "loadfile", following, "replace" })
-        p:set("pause", false)
+        if backend == "ffmpeg" and is_hidden(session) then
+          if not session.user_paused then
+            session.auto_paused = true
+          end
+          session.paused = true
+          p:set("pause", true)
+        else
+          p:set("pause", false)
+        end
       end
     end
   end)
@@ -899,6 +924,10 @@ function M._start(targets, opts, backend, config)
 
   if p.surface or opts.surface then
     session.surface = p.surface or opts.surface
+    if backend == "ffmpeg" then
+      local entry = require("nvgui.lifecycle").get(session.surface.buf)
+      if entry then entry.managed = "video oynatıcı" end
+    end
     install_keymaps(session, session.surface.buf)
     install_autocmds(session)
   end
