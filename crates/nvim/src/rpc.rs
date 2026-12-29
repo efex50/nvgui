@@ -593,7 +593,15 @@ mod tests {
         let id = client
             .request("nvim_get_mode", vec![])
             .expect("get_mode request");
-        format!("{:?}", wait_reply(client, id))
+        let mode = wait_reply(client, id);
+        let lua = "return vim.fn.execute('messages') .. '|' .. vim.v.errmsg";
+        let id = client
+            .request(
+                "nvim_exec_lua",
+                vec![Value::from(lua), Value::Array(vec![])],
+            )
+            .expect("messages request");
+        format!("{mode:?} iletiler={:?}", wait_reply(client, id))
     }
 
     #[test]
