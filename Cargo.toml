@@ -20,6 +20,7 @@ nvgui-session = { path = "crates/session" }
 
 anyhow = "1"
 thiserror = "2"
+zstd = { version = "0.13", default-features = false }
 softbuffer = { version = "0.4", default-features = false, features = ["wayland", "wayland-dlopen"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"

@@ -610,27 +610,47 @@ fn run_live(args: &Args) -> Result<(), String> {
     }
 }
 
-fn write_png(path:&Path)->Result<(),String>{
-    use image::{ImageEncoder,ExtendedColorType,codecs::png::PngEncoder};
-    let image=load_image_from_path(path)?;
-    let raster=match &image.payload{
-        LoadedPayload::Streaming(anim)=>&anim.current.image,
-        LoadedPayload::Cached(asset)=>match asset.as_ref(){
-            DecodedAsset::Static(img)=>img,
-            DecodedAsset::Animated(anim)=>&anim.frames.first().ok_or("boş animasyon")?.image,
-            DecodedAsset::Svg(doc)=>{
-                use resvg::tiny_skia::{Pixmap,Transform};
-                let mut pixels=Pixmap::new(doc.int_width,doc.int_height).ok_or("SVG boyutu geçersiz")?;
-                resvg::render(&doc.tree,Transform::identity(),&mut pixels.as_mut());
-                return std::io::Write::write_all(&mut std::io::stdout(),&pixels.encode_png().map_err(|e|e.to_string())?).map_err(|e|e.to_string())
+fn write_png(path: &Path) -> Result<(), String> {
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    let image = load_image_from_path(path)?;
+    let raster = match &image.payload {
+        LoadedPayload::Streaming(anim) => &anim.current.image,
+        LoadedPayload::Cached(asset) => match asset.as_ref() {
+            DecodedAsset::Static(img) => img,
+            DecodedAsset::Animated(anim) => &anim.frames.first().ok_or("boş animasyon")?.image,
+            DecodedAsset::Svg(doc) => {
+                use resvg::tiny_skia::{Pixmap, Transform};
+                let mut pixels =
+                    Pixmap::new(doc.int_width, doc.int_height).ok_or("SVG boyutu geçersiz")?;
+                resvg::render(&doc.tree, Transform::identity(), &mut pixels.as_mut());
+                return std::io::Write::write_all(
+                    &mut std::io::stdout(),
+                    &pixels.encode_png().map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string());
             }
-        }
+        },
     };
-    PngEncoder::new(std::io::stdout()).write_image(&raster.pixels,raster.width,raster.height,ExtendedColorType::Rgba8).map_err(|e|e.to_string())
+    PngEncoder::new(std::io::stdout())
+        .write_image(
+            &raster.pixels,
+            raster.width,
+            raster.height,
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| e.to_string())
 }
 fn main() -> ExitCode {
-    if env::args().nth(1).as_deref()==Some("--png") && let Some(path)=env::args_os().nth(2){
-        return match write_png(Path::new(&path)){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("PNG oluşturulamadı: {e}");ExitCode::FAILURE}}
+    if env::args().nth(1).as_deref() == Some("--png")
+        && let Some(path) = env::args_os().nth(2)
+    {
+        return match write_png(Path::new(&path)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("PNG oluşturulamadı: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let args = match parse_args(env::args().skip(1)) {
         Ok(a) => a,

@@ -146,7 +146,7 @@ struct WaylandMeta {
 }
 
 pub struct Session {
-    transfer:transfer::Transfer,
+    transfer: transfer::Transfer,
     nvim: Option<NvimClient>,
     early_events: VecDeque<NvimEvent>,
     created_at: Instant,
@@ -391,7 +391,7 @@ impl Session {
         let is_remote_server = matches!(config.endpoint, Endpoint::Socket(_));
 
         let mut session = Self {
-            transfer:transfer::Transfer::new(config.waker),
+            transfer: transfer::Transfer::new(config.waker),
             nvim: Some(startup.nvim),
             early_events: startup.events,
             created_at: startup.started_at,
@@ -691,8 +691,8 @@ impl Session {
 
     fn handle_nvim_event(&mut self, event: NvimEvent) {
         match event {
-            NvimEvent::Clipboard(reply)=>self.nvim_read(reply),
-            NvimEvent::Transfer(data)=>self.transfer_command(data),
+            NvimEvent::Clipboard(reply) => self.nvim_read(reply),
+            NvimEvent::Transfer(data) => self.transfer_command(data),
             NvimEvent::Reply(id, res) => self.handle_rpc_reply(id, res),
             NvimEvent::Lua(_) if self.ui_only => {
                 tracing::warn!("uzak Neovim'den gelen eklenti isteği yok sayıldı");
@@ -1426,10 +1426,18 @@ impl Session {
 
     fn handle_wayland_event(&mut self, event: WaylandEvent) {
         match event {
-            WaylandEvent::Data(d)=>self.embedded_data(d),
-            WaylandEvent::DropRead(fd)=>self.drop_read(fd),
-            WaylandEvent::AppId(sr,id)=>if let Some(meta)=self.wayland_meta.get(&sr){self.lua_data("app_id",vec![meta.buf.0.into(),id.into()])},
-            WaylandEvent::Fullscreen(sr,on)=>if let Some(meta)=self.wayland_meta.get(&sr){self.lua_data("zoom",vec![meta.buf.0.into(),on.into()])},
+            WaylandEvent::Data(d) => self.embedded_data(d),
+            WaylandEvent::DropRead(fd) => self.drop_read(fd),
+            WaylandEvent::AppId(sr, id) => {
+                if let Some(meta) = self.wayland_meta.get(&sr) {
+                    self.lua_data("app_id", vec![meta.buf.0.into(), id.into()])
+                }
+            }
+            WaylandEvent::Fullscreen(sr, on) => {
+                if let Some(meta) = self.wayland_meta.get(&sr) {
+                    self.lua_data("zoom", vec![meta.buf.0.into(), on.into()])
+                }
+            }
             WaylandEvent::Mapped(sref) => {
                 if !self.table.is_current(sref) {
                     return;

@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use rustix::fs::{FlockOperation, flock};
 
 use crate::cli::{SessionArgs, SessionMode, validate_session_name};
-use crate::headless;
+use crate::{headless, relay};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -86,6 +86,18 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
     if args.mode == SessionMode::Headless {
         return headless::run(args, &paths);
     }
+    if let SessionMode::Relay(version) = &args.mode {
+        if *version != relay::version() {
+            return Ok(ExitCode::from(relay::EXIT_VERSION));
+        }
+        if !paths.is_running()
+            && let Err(err) = start_server(&args, &paths)
+        {
+            eprintln!("nvgui: {err:#}");
+            return Ok(ExitCode::from(relay::EXIT_START_FAILED));
+        }
+        return relay::run(&paths.present);
+    }
     if paths.is_running() {
         if !args.files.is_empty() {
             eprintln!("nvgui: oturum zaten açık, dosya argümanları yok sayıldı");
@@ -107,10 +119,9 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
             if args.fullscreen {
                 cmd.arg("--fullscreen");
             }
-            if std::env::var_os("SSH_CONNECTION").is_none() && std::env::var_os("NVGUI_REMOTE").is_none() && !std::env::var("WAYLAND_DISPLAY").is_ok_and(|s|s.contains("waypipe")){
-                cmd.arg("--local");
+            if args.clipboard {
+                cmd.arg("--clipboard");
             }
-            if args.clipboard{cmd.arg("--clipboard");}
             cmd.arg(&paths.present).exec()
         }
     };
@@ -118,7 +129,7 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
 }
 
 /// Aynı klasördeki programı, yoksa `PATH`'tekini kullanır.
-fn sibling(name: &str) -> Command {
+pub fn sibling(name: &str) -> Command {
     let beside = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
@@ -169,7 +180,7 @@ fn start_server(args: &SessionArgs, paths: &SessionPaths) -> Result<()> {
                 paths.log.display()
             );
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(2));
     }
     Ok(())
 }

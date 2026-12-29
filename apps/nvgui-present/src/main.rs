@@ -15,6 +15,7 @@ use nvgui_core::input::PlatformEvent;
 use nvgui_host::{HostEvent, HostInput, apply_cursor, apply_fullscreen, keymap};
 use nvgui_ipc::present::{OutputLease, PresentClient, ToPresenter, ToServer};
 use nvgui_ipc::shm::ShmRegion;
+use nvgui_ipc::transfer::Tunnel;
 use softbuffer::Rect;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -38,7 +39,10 @@ enum Link {
 }
 
 enum UserEvent {
+    /// Masaüstünün veri aygıtından.
     Data(Data),
+    /// Aktarım iş parçacıklarında gönderilecek ileti var.
+    Transfer,
     Server(ToPresenter, Vec<ShmRegion>),
     /// Bağlantı koptu; `Closed` gelmediyse hata metni.
     Lost(String),
@@ -51,15 +55,17 @@ struct Pending {
     damage: Vec<PixelRect>,
 }
 
-fn permitted(data:&Data,share:bool)->bool{
-    share || matches!(data,Data::RemoteDrop)
+/// Uzak sunucuda çalışan pencere (waypipe) masaüstü panosunu yalnızca izinle paylaşır.
+/// Köprüyle açılan pencere bu bilgisayardadır; izin denetimi köprüdedir.
+fn shares_clipboard(flag: bool, ssh: bool, display: &str) -> bool {
+    flag || (!ssh && !display.contains("waypipe"))
 }
 
 struct App {
-    device:Option<nvgui_host::data_device::Device>,
-    remote:bool,
-    share:bool,
-    proxy:winit::event_loop::EventLoopProxy<UserEvent>,
+    device: Option<nvgui_host::data_device::Device>,
+    share: bool,
+    tunnel: Tunnel,
+    proxy: winit::event_loop::EventLoopProxy<UserEvent>,
     client: PresentClient,
     context: softbuffer::Context<OwnedDisplayHandle>,
     window: Option<Arc<Window>>,
@@ -85,14 +91,23 @@ impl App {
         }
     }
 
+    fn flush_transfer(&self) {
+        while let Some(wire) = self.tunnel.pop() {
+            self.send(&ToServer::Data(wire));
+        }
+    }
+
     fn attach(&mut self, event_loop: &ActiveEventLoop) {
         self.link = Link::Attached;
         if let Err(err) = self.client.attach(self.input.size(), self.input.scale()) {
             return self.fail(event_loop, err.into());
         }
-        if let Some(window)=&self.window{
-            let proxy=self.proxy.clone();
-            self.device=nvgui_host::data_device::Device::start(window.clone(),self.remote,self.share,move|data|{let _=proxy.send_event(UserEvent::Data(data));});
+        if let Some(window) = &self.window {
+            let proxy = self.proxy.clone();
+            self.device =
+                nvgui_host::data_device::Device::start(window.clone(), self.share, move |data| {
+                    let _ = proxy.send_event(UserEvent::Data(data));
+                });
         }
         if let Some(text) = self.keymap.take() {
             self.send(&ToServer::Keymap(text));
@@ -115,8 +130,13 @@ impl App {
         regions: Vec<ShmRegion>,
     ) {
         match msg {
-            ToPresenter::Data(d)=>{
-                if self.share && let Some(dev)=&self.device{dev.send(d)}
+            ToPresenter::Data(wire) => {
+                if let Some(data) = self.tunnel.receive(wire)
+                    && let Some(device) = &self.device
+                {
+                    device.send(data);
+                }
+                self.flush_transfer();
             }
             ToPresenter::Attached { connection, .. } => {
                 tracing::info!(connection, "oturuma bağlanıldı");
@@ -278,7 +298,11 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Data(d)=>if permitted(&d,self.share){self.send(&ToServer::Data(d))},
+            UserEvent::Data(data) => {
+                self.tunnel.send(data);
+                self.flush_transfer();
+            }
+            UserEvent::Transfer => self.flush_transfer(),
             UserEvent::Server(msg, regions) => self.handle_server(event_loop, msg, regions),
             UserEvent::Lost(reason) => {
                 self.fail(event_loop, anyhow!("oturum bağlantısı koptu: {reason}"));
@@ -331,7 +355,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-fn run(socket: &Path, fullscreen: bool,remote:bool,share:bool) -> Result<()> {
+fn run(socket: &Path, fullscreen: bool, share: bool) -> Result<()> {
     let client = PresentClient::connect(socket).context("oturuma bağlanılamadı")?;
     let reader = client.try_clone()?;
     let event_loop = EventLoop::<UserEvent>::with_user_event()
@@ -368,7 +392,17 @@ fn run(socket: &Path, fullscreen: bool,remote:bool,share:bool) -> Result<()> {
     let context = softbuffer::Context::new(event_loop.owned_display_handle())
         .map_err(|e| anyhow!("ekran bağlantısı kurulamadı: {e}"))?;
     let mut app = App {
-        device:None,remote,share,proxy:event_loop.create_proxy(),
+        device: None,
+        share,
+        tunnel: Tunnel::new(false, {
+            let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+            Arc::new(move || {
+                if let Ok(proxy) = proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::Transfer);
+                }
+            })
+        }),
+        proxy: event_loop.create_proxy(),
         client,
         context,
         window: None,
@@ -407,9 +441,13 @@ fn refused_help(reason: &str, socket: &Path) -> Option<String> {
 fn main() -> ExitCode {
     nvgui_host::init_tracing();
     let mut args = std::env::args_os().skip(1).peekable();
-    let (mut fullscreen,mut remote,mut clipboard)=(false,true,false);
-    while let Some(arg)=args.peek().and_then(|s|s.to_str()){
-        match arg{"--fullscreen"=>fullscreen=true,"--local"=>remote=false,"--clipboard"=>clipboard=true,_=>break}
+    let (mut fullscreen, mut clipboard) = (false, false);
+    while let Some(arg) = args.peek().and_then(|s| s.to_str()) {
+        match arg {
+            "--fullscreen" => fullscreen = true,
+            "--clipboard" => clipboard = true,
+            _ => break,
+        }
         args.next();
     }
     let (Some(socket), None) = (args.next().map(PathBuf::from), args.next()) else {
@@ -418,7 +456,12 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     };
-    match run(&socket, fullscreen,remote,!remote||clipboard) {
+    let share = shares_clipboard(
+        clipboard,
+        std::env::var_os("SSH_CONNECTION").is_some(),
+        &std::env::var("WAYLAND_DISPLAY").unwrap_or_default(),
+    );
+    match run(&socket, fullscreen, share) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("nvgui-present: {err:#}");
@@ -435,12 +478,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_denies_mimes_and_pipe(){
-        let (_,fd)=std::io::pipe().unwrap();
-        for d in [Data::Offer(1,vec!["image/png".into()]),Data::Read(1,"image/png".into(),std::os::fd::OwnedFd::from(fd).into())]{
-            assert!(!permitted(&d,false));
-            assert!(permitted(&d,true));
-        }
+    fn remote_window_shares_clipboard_only_with_permission() {
+        assert!(shares_clipboard(false, false, "wayland-0"));
+        assert!(!shares_clipboard(false, true, "wayland-0"));
+        assert!(!shares_clipboard(false, false, "wayland-waypipe-1"));
+        assert!(shares_clipboard(true, true, "wayland-waypipe-1"));
     }
 
     #[test]

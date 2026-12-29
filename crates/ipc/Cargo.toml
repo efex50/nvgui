@@ -14,4 +14,6 @@ workspace = true
 nvgui-core.workspace = true
 thiserror.workspace = true
 rmpv.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["pipe", "event"] }
+zstd.workspace = true
+tracing.workspace = true

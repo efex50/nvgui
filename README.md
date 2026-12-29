@@ -40,7 +40,7 @@ Pencere: `<F11>` ya da `:Nvgui fullscreen [on|off]` tam ekran, `<S-F11>` ya da `
 
 Uzak oturum: `nvgui --connect efeserver` (ssh takma adı ya da `[kullanıcı@]sunucu[:port]`). İkinci sözcük oturum adıdır, verilmezse `0`: `nvgui --connect efeserver api --dir projeler/api`. Oturum varsa ona bağlanır, yoksa açar. Bağlantı koparsa kendiliğinden yeniden bağlanır; pencereyi kapatmak oturumu bitirmez, `:qa` bitirir. `--list-sessions` sunucudakileri listeler.
 
-- **Tam:** iki tarafta `waypipe`, sunucuda nvgui ve bir Vulkan sürücüsü (yazılımsal da olur) gerekir. Uygulamalar, resim ve PDF sunucuda çalışır. Zip paketinden `nvgui --connect efeserver --install` bu sürümü sunucuda `~/opt/nvgui` altına kurar ya da günceller. Ses taşınmaz.
+- **Tam:** sunucuda nvgui ve bir Vulkan sürücüsü (yazılımsal da olur) gerekir. İki uçtaki nvgui sürümü farklıysa ayrıca iki tarafta `waypipe` gerekir ve açılış yavaşlar. ssh bağlantısı pencere kapandıktan sonra 10 dakika açık tutulur, böylece sonraki açılış hızlıdır. Uygulamalar, resim ve PDF sunucuda çalışır. Zip paketinden `nvgui --connect efeserver --install` bu sürümü sunucuda `~/opt/nvgui` altına kurar ya da günceller. Ses taşınmaz.
 - **Düz:** bunlardan biri eksikse nedenini yazar ve [nvssh](https://github.com/efex50/nvssh) gibi çalışır: sunucuda `nvim` yeter, pencereyi yerel nvgui çizer, gömülü uygulama yoktur. Aynı adlı canlı bir nvssh oturumu varsa ona bağlanır. `--ui-only` bu yolu zorlar.
 
 Ayarlar (`init.lua`):

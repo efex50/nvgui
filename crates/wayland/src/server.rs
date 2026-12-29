@@ -133,11 +133,11 @@ pub(crate) fn run_loop(
             let mut arm_timer = false;
             for cmd in cmd_queue.drain(..) {
                 match cmd {
-                    WaylandCmd::Data(data)=>state.selection(data),
-                    WaylandCmd::Paste(owner,shift)=>state.paste(owner,shift),
-                    WaylandCmd::Drag(id,key,p)=>state.drag(id,key,p),
-                    WaylandCmd::EndDrag(drop)=>state.end_drag(drop),
-                    WaylandCmd::Fullscreen(owner,on)=>state.set_fullscreen(owner,on),
+                    WaylandCmd::Data(data) => state.selection(data),
+                    WaylandCmd::Paste(owner, shift) => state.paste(owner, shift),
+                    WaylandCmd::Drag(id, key, p) => state.drag(id, key, p),
+                    WaylandCmd::EndDrag(drop) => state.end_drag(drop),
+                    WaylandCmd::Fullscreen(owner, on) => state.set_fullscreen(owner, on),
                     WaylandCmd::Spawn(sref, spec) => {
                         if let Some(listener) = state.spawn_surface(sref, spec) {
                             let mut dh_clone = dh.clone();

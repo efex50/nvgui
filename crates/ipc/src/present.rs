@@ -1,12 +1,13 @@
 //! nvgui-present <-> kalıcı oturum. Yalnızca bitmiş sahne ve girdi taşınır.
 
-use nvgui_core::clipboard::{Data,Pipe,supported};
 use crate::shm::{self, MAX_SLOTS, ShmError, ShmRegion};
+use crate::transfer::{CHUNK, Wire};
 use crate::wire::{
     self, WireError, decode_damage, decode_key, decode_layout, decode_size, encode_value_ref,
     expect_bool, expect_f32, expect_f64, expect_str, expect_u32, expect_u64, read_root, v_damage,
     v_key, v_layout, v_size, v_str, v_u32, v_u64,
 };
+use nvgui_core::clipboard::supported;
 use nvgui_core::{
     frame::PixelLayout,
     geometry::{PixelRect, Point, Size},
@@ -43,7 +44,7 @@ pub struct OutputLease {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToServer {
-    Data(Data),
+    Data(Wire),
     Attach {
         version: u32,
         size: Size,
@@ -62,7 +63,7 @@ pub enum ToServer {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToPresenter {
-    Data(Data),
+    Data(Wire),
     Attached {
         version: u32,
         connection: u64,
@@ -95,54 +96,85 @@ fn arr(items: Vec<ValueRef<'_>>) -> ValueRef<'_> {
     ValueRef::Array(items)
 }
 
-fn encode_data(data:&Data)->ValueRef<'_>{
-    match data {
-        Data::Offer(seq,mimes)=>arr(vec![v_str("offer"),v_u64(*seq),arr(mimes.iter().map(|m|v_str(m)).collect())]),
-        Data::Read(seq,mime,_)=>arr(vec![v_str("read"),v_u64(*seq),v_str(mime)]),
-        Data::Drag(seq,p)=>arr(vec![v_str("drag"),v_u64(*seq),ValueRef::F32(p.x),ValueRef::F32(p.y)]),
-        Data::Accept(seq,yes)=>arr(vec![v_str("accept"),v_u64(*seq),ValueRef::Boolean(*yes)]),
-        Data::Leave=>arr(vec![v_str("drag_leave")]),
-        Data::Drop(_)=>arr(vec![v_str("drop")]),
-        Data::RemoteDrop=>arr(vec![v_str("remote_drop")]),
+fn encode_data(wire: &Wire) -> ValueRef<'_> {
+    use ValueRef::{Binary, Boolean, F32};
+    match wire {
+        Wire::Offer(seq, mimes) => arr(vec![
+            v_str("data_offer"),
+            v_u64(*seq),
+            arr(mimes.iter().map(|m| v_str(m)).collect()),
+        ]),
+        Wire::Read { req, seq, mime } => arr(vec![
+            v_str("data_read"),
+            v_u64(*req),
+            v_u64(*seq),
+            v_str(mime),
+        ]),
+        Wire::Drop { req } => arr(vec![v_str("data_drop"), v_u64(*req)]),
+        Wire::Chunk { req, bytes, last } => arr(vec![
+            v_str("data_chunk"),
+            v_u64(*req),
+            Binary(bytes),
+            Boolean(*last),
+        ]),
+        Wire::Ack(req) => arr(vec![v_str("data_ack"), v_u64(*req)]),
+        Wire::Abort(req) => arr(vec![v_str("data_abort"), v_u64(*req)]),
+        Wire::Drag(id, p) => arr(vec![v_str("data_drag"), v_u64(*id), F32(p.x), F32(p.y)]),
+        Wire::Accept(id, yes) => arr(vec![v_str("data_accept"), v_u64(*id), Boolean(*yes)]),
+        Wire::Leave => arr(vec![v_str("data_leave")]),
+        Wire::RemoteDrop => arr(vec![v_str("data_remote_drop")]),
     }
 }
 
-fn decode_data(root:&ValueRef<'_>)->Result<Option<Data>,WireError>{
-    let Some((tag,args))=root.as_array().and_then(|a|a.split_first()) else {return Ok(None)};
-    Ok(Some(match (expect_str(tag)?,args){
-        ("offer",[id,ValueRef::Array(m)]) if m.len()<=7=>{
-            let mut list=Vec::new();
-            for val in m {
-                let mime=expect_str(val)?;
-                if !supported(mime){return Err(WireError::Decode("geçersiz pano türü".into()))}
-                list.push(mime.to_owned());
-            }
-            Data::Offer(expect_u64(id)?,list)
+/// `None`: ileti pano iletisi değil.
+fn decode_data(root: &ValueRef<'_>) -> Result<Option<Wire>, WireError> {
+    let Some((tag, args)) = root.as_array().and_then(|a| a.split_first()) else {
+        return Ok(None);
+    };
+    let mime = |v: &ValueRef<'_>| -> Result<String, WireError> {
+        let mime = expect_str(v)?;
+        if !supported(mime) {
+            return Err(WireError::Decode("geçersiz pano türü".into()));
         }
-        ("read",[id,m]) if supported(expect_str(m)?)=>Data::Read(expect_u64(id)?,expect_str(m)?.to_owned(),Pipe::default()),
-        ("drag",[id,x,y])=>Data::Drag(expect_u64(id)?,Point{x:expect_f32(x)?,y:expect_f32(y)?}),
-        ("accept",[id,b])=>Data::Accept(expect_u64(id)?,expect_bool(b)?),
-        ("drag_leave",[])=>Data::Leave,
-        ("drop",[])=>Data::Drop(Pipe::default()),
-        ("remote_drop",[])=>Data::RemoteDrop,
-        _=>return Ok(None),
+        Ok(mime.to_owned())
+    };
+    Ok(Some(match (expect_str(tag)?, args) {
+        ("data_offer", [seq, ValueRef::Array(list)]) if list.len() <= 16 => Wire::Offer(
+            expect_u64(seq)?,
+            list.iter().map(mime).collect::<Result<_, _>>()?,
+        ),
+        ("data_read", [req, seq, m]) => Wire::Read {
+            req: expect_u64(req)?,
+            seq: expect_u64(seq)?,
+            mime: mime(m)?,
+        },
+        ("data_drop", [req]) => Wire::Drop {
+            req: expect_u64(req)?,
+        },
+        ("data_chunk", [req, ValueRef::Binary(bytes), last]) if bytes.len() <= CHUNK => {
+            Wire::Chunk {
+                req: expect_u64(req)?,
+                bytes: bytes.to_vec(),
+                last: expect_bool(last)?,
+            }
+        }
+        ("data_ack", [req]) => Wire::Ack(expect_u64(req)?),
+        ("data_abort", [req]) => Wire::Abort(expect_u64(req)?),
+        ("data_drag", [id, x, y]) => Wire::Drag(
+            expect_u64(id)?,
+            Point {
+                x: expect_f32(x)?,
+                y: expect_f32(y)?,
+            },
+        ),
+        ("data_accept", [id, yes]) => Wire::Accept(expect_u64(id)?, expect_bool(yes)?),
+        ("data_leave", []) => Wire::Leave,
+        ("data_remote_drop", []) => Wire::RemoteDrop,
+        (other, _) if other.starts_with("data_") => {
+            return Err(WireError::Decode(format!("bozuk pano iletisi: {other}")));
+        }
+        _ => return Ok(None),
     }))
-}
-
-fn attach_pipe(data:&mut Data,mut fds:Vec<OwnedFd>)->Result<(),WireError>{
-    let expected=usize::from(data.pipe().is_some());
-    if fds.len()!=expected{return Err(WireError::FdCountMismatch{expected,actual:fds.len()})}
-    if let (Data::Drop(p)|Data::Read(_,_,p), Some(fd))=(data,fds.pop()){
-        *p=fd.into();
-    }
-    Ok(())
-}
-
-fn send_data(stream:&UnixStream, data:&Data, bytes:&[u8])->Result<(),WireError>{
-    if let Some(pipe)=data.pipe(){
-        let fd=pipe.0.as_ref().ok_or(WireError::FdCountMismatch{expected:1,actual:0})?;
-        wire::send_frame(stream,bytes,&[fd.as_fd()])
-    } else {wire::send_frame(stream,bytes,&[])}
 }
 
 fn v_lease(l: OutputLease) -> ValueRef<'static> {
@@ -262,7 +294,9 @@ fn split<'a>(
 
 pub fn decode_to_server(bytes: &[u8]) -> Result<ToServer, WireError> {
     let root = read_root(bytes)?;
-    if let Some(data)=decode_data(&root)? {return Ok(ToServer::Data(data));}
+    if let Some(data) = decode_data(&root)? {
+        return Ok(ToServer::Data(data));
+    }
     let (tag, f) = split(&root, |tag| {
         Some(match tag {
             "attach" => 3,
@@ -313,7 +347,9 @@ pub fn decode_to_server(bytes: &[u8]) -> Result<ToServer, WireError> {
 
 pub fn decode_to_presenter(bytes: &[u8]) -> Result<ToPresenter, WireError> {
     let root = read_root(bytes)?;
-    if let Some(data)=decode_data(&root)? {return Ok(ToPresenter::Data(data));}
+    if let Some(data) = decode_data(&root)? {
+        return Ok(ToPresenter::Data(data));
+    }
     let (tag, f) = split(&root, |tag| {
         Some(match tag {
             "attached" | "buffers" | "frame" => 2,
@@ -371,7 +407,6 @@ pub struct PresenterConn {
 
 impl PresenterConn {
     pub fn send(&self, msg: &ToPresenter, fds: &[BorrowedFd<'_>]) -> Result<(), WireError> {
-        if let ToPresenter::Data(data)=msg{return send_data(&self.stream,data,&encode_to_presenter(msg)?)}
         wire::send_frame(&self.stream, &encode_to_presenter(msg)?, fds)
     }
 }
@@ -465,10 +500,7 @@ fn accept_loop(listener: &UnixListener, stopping: &AtomicBool, sink: &EventSink)
 }
 
 fn read_msg(stream: &UnixStream) -> Result<ToServer, WireError> {
-    let frame=wire::recv_frame(stream)?;
-    let mut msg=decode_to_server(&frame.payload)?;
-    if let ToServer::Data(d)=&mut msg{attach_pipe(d,frame.fds)?;}else{wire::expect_no_fds(frame)?;}
-    Ok(msg)
+    decode_to_server(&wire::expect_no_fds(wire::recv_frame(stream)?)?)
 }
 
 /// Presenter tarafı: bağlantı ve gelen tamponların doğrulanması.
@@ -498,7 +530,6 @@ impl PresentClient {
     }
 
     pub fn send(&self, msg: &ToServer) -> Result<(), WireError> {
-        if let ToServer::Data(data)=msg{return send_data(&self.stream,data,&encode_to_server(msg)?)}
         wire::send_frame(&self.stream, &encode_to_server(msg)?, &[])
     }
 
@@ -506,8 +537,7 @@ impl PresentClient {
     pub fn recv(&self) -> Result<(ToPresenter, Vec<ShmRegion>), PresentError> {
         let mut frame = wire::recv_frame(&self.stream)?;
         let fds: Vec<OwnedFd> = std::mem::take(&mut frame.fds);
-        let mut msg = decode_to_presenter(&frame.payload)?;
-        if let ToPresenter::Data(d)=&mut msg {attach_pipe(d,fds)?;return Ok((msg,vec![]))}
+        let msg = decode_to_presenter(&frame.payload)?;
         let ToPresenter::Buffers { layout, slots } = &msg else {
             if fds.is_empty() {
                 return Ok((msg, Vec::new()));

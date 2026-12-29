@@ -16,6 +16,7 @@ use nvgui_ipc::present::{
     OutputLease, PRESENT_VERSION, PresentEvent, PresentServer, PresenterConn, ToPresenter, ToServer,
 };
 use nvgui_ipc::shm::ShmRegion;
+use nvgui_ipc::transfer::Tunnel;
 use nvgui_session::{
     Endpoint, Engine, Offscreen, Session, SessionConfig, SessionEvent, TextureFormat,
 };
@@ -51,6 +52,8 @@ struct Output {
     last: Vec<u8>,
     next_seq: u64,
     awaiting_done: bool,
+    /// Pano içeriği; bağlantıyla birlikte düşer.
+    tunnel: Tunnel,
 }
 
 pub fn run(args: SessionArgs, paths: &SessionPaths) -> Result<ExitCode> {
@@ -77,6 +80,7 @@ pub fn run(args: SessionArgs, paths: &SessionPaths) -> Result<ExitCode> {
     // Çökmüş bir önceki oturumun soketi kalmış olabilir; kilit bizde.
     let _ = std::fs::remove_file(&paths.nvim);
 
+    let data_wake: Arc<dyn Fn() + Send + Sync> = waker.clone();
     let mut cfg = SessionConfig::new(
         Endpoint::Embed {
             program: args.nvim_prog,
@@ -135,7 +139,14 @@ pub fn run(args: SessionArgs, paths: &SessionPaths) -> Result<ExitCode> {
                     }
                 }
                 Event::Present(PresentEvent::Message(id, msg)) => {
-                    dirty |= handle_message(&mut session, &mut output, &mut pending, id, msg);
+                    dirty |= handle_message(
+                        &mut session,
+                        &mut output,
+                        &mut pending,
+                        &data_wake,
+                        id,
+                        msg,
+                    );
                 }
             }
         }
@@ -174,6 +185,7 @@ fn handle_message(
     session: &mut Session,
     output: &mut Option<Output>,
     pending: &mut Option<(u64, PresenterConn)>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
     id: u64,
     msg: ToServer,
 ) -> bool {
@@ -211,6 +223,7 @@ fn handle_message(
             return false;
         }
         tracing::info!(connection = id, ?size, scale, "pencere bağlandı");
+        session.reset_presenter();
         session.set_output_visible(true);
         session.dispatch(SessionEvent::Platform(PlatformEvent::Resize {
             size,
@@ -225,6 +238,7 @@ fn handle_message(
             last: Vec::new(),
             next_seq: 1,
             awaiting_done: false,
+            tunnel: Tunnel::new(true, wake.clone()),
         });
         return true;
     }
@@ -233,7 +247,10 @@ fn handle_message(
         return false;
     };
     match msg {
-        ToServer::Data(data)=>session.desktop_data(data),
+        ToServer::Data(wire) => out
+            .tunnel
+            .receive(wire)
+            .is_some_and(|data| session.desktop_data(data)),
         ToServer::Input(PlatformEvent::CloseRequested) | ToServer::Detach => {
             detach(session, output);
             false
@@ -271,7 +288,12 @@ fn handle_message(
 impl Output {
     /// Pencere ayarlarını ve gerekiyorsa yeni kareyi gönderir.
     fn sync(&mut self, session: &mut Session, dirty: &mut bool) -> Result<()> {
-        while let Some(d)=session.take_data(){self.conn.send(&ToPresenter::Data(d),&[])?;}
+        while let Some(data) = session.take_data() {
+            self.tunnel.send(data);
+        }
+        while let Some(wire) = self.tunnel.pop() {
+            self.conn.send(&ToPresenter::Data(wire), &[])?;
+        }
         if let Some(title) = session.take_title_update() {
             self.conn.send(&ToPresenter::Title(title), &[])?;
         }
