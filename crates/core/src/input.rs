@@ -5,6 +5,9 @@ use crate::{
     id::{GridId, ImageKey},
 };
 
+/// Bir tekerlek adımının `wl_pointer.axis` piksel karşılığı.
+pub const WHEEL_LINE_PX: f32 = 15.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Modifiers {
     pub shift: bool,

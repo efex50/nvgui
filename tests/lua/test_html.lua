@@ -70,4 +70,39 @@ n = #calls()
 vim.cmd("silent write!")
 vim.wait(100)
 assert(#calls() == n, "kapanan önizleme çizdirdi")
+
+-- Canlı önizleme: WebKitGTK yoksa paket adıyla hata, varsa yanda uygulama.
+local spawned = {}
+require("nvgui.wayland").spawn = function(opts)
+  spawned[#spawned + 1] = opts
+  opts.buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_win_set_buf(0, opts.buf)
+  return opts
+end
+local yok = dir .. "/yok"
+write(dir .. "/py", ([[#!/bin/sh
+[ -e '%s' ] && { echo "desteklenmiyor: sudo dnf install webkitgtk6.0" >&2; exit 3; }
+exit 0]]):format(yok))
+vim.uv.fs_chmod(dir .. "/py", 448)
+write(yok, "")
+assert(not pcall(require("nvgui").setup, { html = { python = "" } }))
+require("nvgui").setup({ html = { python = dir .. "/py" } })
+vim.cmd("silent only | edit " .. vim.fn.fnameescape(page))
+win = vim.api.nvim_get_current_win()
+notes = {}
+vim.cmd("Nvgui html --live")
+until_ok("eksik paket söylenmedi", function() return notes[1] and notes[1]:find("webkitgtk6.0", 1, true) end)
+assert(#spawned == 0 and #vim.api.nvim_list_wins() == 1)
+vim.uv.fs_unlink(yok)
+vim.cmd("Nvgui html --live " .. vim.fn.fnameescape(page))
+until_ok("canlı önizleme açılmadı", function() return #spawned == 1 end)
+assert(spawned[1].argv[1] == dir .. "/py" and spawned[1].argv[3] == page, vim.inspect(spawned[1].argv))
+assert(vim.uv.fs_stat(spawned[1].argv[2]), "betik yok")
+assert(vim.api.nvim_get_current_win() == win and #vim.api.nvim_list_wins() == 2, "odak metinde kalmalı")
+vim.cmd("Nvgui html --live")
+assert(#spawned == 1, "ikinci kez açıldı")
+vim.api.nvim_buf_delete(spawned[1].buf, { force = true })
+vim.cmd("Nvgui html --live")
+assert(#spawned == 2, "kapanan önizleme yeniden açılmalı")
+assert(vim.deep_equal(vim.fn.getcompletion("Nvgui html --", "cmdline"), { "--live" }))
 print("test_html: tamam")

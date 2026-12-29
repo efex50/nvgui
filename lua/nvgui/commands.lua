@@ -108,7 +108,9 @@ function M.execute(fargs, args)
   elseif sub == "svg" then
     return require("nvgui.svg").open()
   elseif sub == "html" then
-    return require("nvgui.html").open(#fargs >= 2 and table.concat(fargs, " ", 2) or nil)
+    local live = fargs[2] == "--live"
+    local first = live and 3 or 2
+    return require("nvgui.html")[live and "live" or "open"](#fargs >= first and table.concat(fargs, " ", first) or nil)
   elseif sub == "synctex" then
     return pdf.forward()
   elseif sub == "markdown" then
@@ -243,6 +245,9 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
     return vim.tbl_filter(function(s)
       return vim.startswith(s, arg_lead)
     end, choices)
+  end
+  if sub == "html" and arg_index == 3 and vim.startswith(arg_lead, "-") then
+    return { "--live" }
   end
   if sub == "diff" or sub == "html" or sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
     return safe_getcompletion(arg_lead, "file")

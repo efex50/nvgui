@@ -13,8 +13,7 @@ const BTN_MIDDLE: u32 = 0x112;
 const BTN_SIDE: u32 = 0x113;
 const BTN_EXTRA: u32 = 0x114;
 
-/// winit `LineDelta` birimini Wayland `wl_pointer.axis` piksel ölçeğine çevirir.
-const WHEEL_LINE_PX: f32 = 15.0;
+use nvgui_core::input::WHEEL_LINE_PX;
 
 #[derive(Debug, Default)]
 pub struct InputTranslator {

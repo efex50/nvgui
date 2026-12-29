@@ -37,6 +37,9 @@ Suggests:       pulseaudio-utils
 Suggests:       python3
 Suggests:       python3-ipykernel
 Suggests:       python3-jupyter-client
+# `:Nvgui html --live`:
+Suggests:       webkitgtk6.0
+Suggests:       python3-gobject
 
 %description
 Neovim için GPU ile çizen grafik arayüz. Wayland uygulamalarını, resim, PDF, Typst,

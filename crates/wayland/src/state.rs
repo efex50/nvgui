@@ -721,13 +721,28 @@ impl State {
                             time,
                         },
                     );
+                    // GTK 4 konumla aynı pakette gelen kaydırmayı atıyor.
+                    pointer.frame(self);
                 }
-                let mut frame = AxisFrame::new(time).source(AxisSource::Continuous);
+                let steps = wheel_steps(dx, dy);
+                let mut frame = AxisFrame::new(time).source(if steps.is_some() {
+                    AxisSource::Wheel
+                } else {
+                    AxisSource::Continuous
+                });
                 if dx != 0.0 {
                     frame = frame.value(Axis::Horizontal, f64::from(dx));
                 }
                 if dy != 0.0 {
                     frame = frame.value(Axis::Vertical, f64::from(dy));
+                }
+                if let Some((x, y)) = steps {
+                    if x != 0 {
+                        frame = frame.v120(Axis::Horizontal, x * 120);
+                    }
+                    if y != 0 {
+                        frame = frame.v120(Axis::Vertical, y * 120);
+                    }
                 }
                 pointer.axis(self, frame);
                 pointer.frame(self);
@@ -2051,8 +2066,32 @@ delegate_dispatch!(State: [WlDataSource: DataSourceUserData] => DataDeviceState)
 delegate_viewporter!(State);
 delegate_cursor_shape!(State);
 
+/// Fare tekerleği tam adımlarla gelir (`nvgui_core::input::WHEEL_LINE_PX`). Uygulama
+/// tekerlek olduğunu bilince adım başına kendi kaydırma miktarını kullanır.
+fn wheel_steps(dx: f32, dy: f32) -> Option<(i32, i32)> {
+    let step = |v: f32| {
+        let n = v / nvgui_core::input::WHEEL_LINE_PX;
+        (n.fract() == 0.0 && n.abs() < 1000.0).then_some(n as i32)
+    };
+    match (step(dx)?, step(dy)?) {
+        (0, 0) => None,
+        steps => Some(steps),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn whole_steps_are_a_wheel_and_the_rest_is_a_touchpad() {
+        use super::wheel_steps;
+        assert_eq!(wheel_steps(0.0, 15.0), Some((0, 1)));
+        assert_eq!(wheel_steps(-30.0, 0.0), Some((-2, 0)));
+        assert_eq!(wheel_steps(0.0, 7.5), None);
+        assert_eq!(wheel_steps(1.25, 15.0), None);
+        assert_eq!(wheel_steps(0.0, 0.0), None);
+        assert_eq!(wheel_steps(0.0, f32::NAN), None);
+    }
+
     use std::{
         os::unix::net::UnixStream,
         sync::{

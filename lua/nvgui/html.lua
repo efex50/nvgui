@@ -1,4 +1,5 @@
 -- HTML önizlemesi (deneysel): blood-browser sayfayı tek parça PDF'e çizer, PDF görüntüleyicisi gösterir.
+-- `--live`: sayfa gömülü bir WebKitGTK penceresinde açılır (python/nvgui_html/live.py), etkileşimlidir.
 local sync = require("nvgui.sync")
 
 local M = {}
@@ -8,6 +9,9 @@ local config = { cmd = "blood-browser", width = 1000 }
 local TIMEOUT_MS = 15000
 --- kaynak yolu -> { handle, dir, running, again }
 local previews = {}
+--- kaynak yolu -> canlı önizleme buffer'ı
+local live = {}
+local live_ready = false
 
 function M.setup(opts)
   if type(opts) ~= "table" then
@@ -21,7 +25,11 @@ function M.setup(opts)
   if type(w) ~= "number" or w ~= math.floor(w) or w < 200 or w > 8000 then
     error("nvgui: html.width 200 ile 8000 arasında tam sayı olmalı", 3)
   end
+  if next_config.python ~= nil and (type(next_config.python) ~= "string" or next_config.python == "") then
+    error("nvgui: html.python boş olmayan bir dizge olmalı", 3)
+  end
   config = next_config
+  live_ready = false
 end
 
 local function notify(msg, level)
@@ -110,6 +118,72 @@ local function render(source)
   end)
 end
 
+local function resolve(path)
+  local name = path and vim.fn.expand(path) or vim.api.nvim_buf_get_name(0)
+  local source = name ~= "" and vim.uv.fs_realpath(name)
+  if not source or vim.fn.isdirectory(source) == 1 then
+    return notify("önce dosyayı kaydedin ya da bir HTML dosyası verin")
+  end
+  return source
+end
+
+--- PyGObject sistem Python'una kurulur; etkin sanal ortam onu görmez.
+local function python()
+  return config.python or (vim.fn.executable("/usr/bin/python3") == 1 and "/usr/bin/python3" or "python3")
+end
+
+--- Etkileşimli önizleme. WebKitGTK isteğe bağlıdır; yoksa kurulacak paketi söyler.
+function M.live(path)
+  if not sync.is_attached() then
+    return notify("GUI bağlı değil")
+  end
+  local source = resolve(path)
+  if not source then
+    return
+  end
+  if live[source] and vim.api.nvim_buf_is_valid(live[source]) then
+    return notify("canlı önizleme zaten açık; dosya kaydedilince yenilenir", vim.log.levels.INFO)
+  end
+  if vim.fn.executable(python()) ~= 1 then
+    return notify("canlı önizleme desteklenmiyor: Python yok (Fedora: sudo dnf install webkitgtk6.0 python3-gobject)")
+  end
+  local file = debug.getinfo(1, "S").source:sub(2)
+  local script = vim.fn.fnamemodify(file, ":p:h:h:h") .. "/python/nvgui_html/live.py"
+  local win = vim.api.nvim_get_current_win()
+  local function open()
+    if not vim.api.nvim_win_is_valid(win) or not sync.is_attached() then
+      return
+    end
+    local current = vim.api.nvim_get_current_win()
+    vim.api.nvim_set_current_win(win)
+    vim.cmd("rightbelow vsplit")
+    local ok, obj = pcall(require("nvgui.wayland").spawn, {
+      argv = { python(), script, source },
+      name = vim.fs.basename(source),
+      cwd = vim.fs.dirname(source),
+      placement = "current",
+    })
+    if ok then
+      live[source] = obj.buf
+    else
+      vim.api.nvim_win_close(0, true)
+      notify(tostring(obj))
+    end
+    vim.api.nvim_set_current_win(current)
+  end
+  if live_ready then
+    return open()
+  end
+  vim.system({ python(), script, "--check" }, { text = true, timeout = TIMEOUT_MS }, vim.schedule_wrap(function(res)
+    if res.code ~= 0 then
+      local why = require("nvgui.image").clean_text(res.stderr, 300)
+      return notify(why ~= "" and why or "canlı önizleme açılamadı, çıkış kodu " .. res.code)
+    end
+    live_ready = true
+    open()
+  end))
+end
+
 --- `path` (yoksa geçerli dosya) için yanda önizleme açar; açıksa yeniler.
 function M.open(path)
   if not sync.is_attached() then
@@ -118,10 +192,9 @@ function M.open(path)
   if vim.fn.executable(config.cmd) ~= 1 then
     return notify(config.cmd .. " bulunamadı (https://github.com/anomalyco/blood); yolu html.cmd ile verilebilir")
   end
-  local name = path and vim.fn.expand(path) or vim.api.nvim_buf_get_name(0)
-  local source = name ~= "" and vim.uv.fs_realpath(name)
-  if not source or vim.fn.isdirectory(source) == 1 then
-    return notify("önce dosyayı kaydedin ya da bir HTML dosyası verin")
+  local source = resolve(path)
+  if not source then
+    return
   end
   if previews[source] then
     return render(source)

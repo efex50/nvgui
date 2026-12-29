@@ -1229,6 +1229,15 @@ fn pointer_coords_button_and_scroll_delivered() {
         )),
         "Vertical scroll gelmedi: {evs:?}"
     );
+    // GTK 4, konumla aynı pakette gelen kaydırmayı atar.
+    assert!(
+        evs.split(|e| *e == RecordedPointer::Frame).all(|frame| {
+            let has = |f: fn(&RecordedPointer) -> bool| frame.iter().any(f);
+            !(has(|e| matches!(e, RecordedPointer::Motion { .. }))
+                && has(|e| matches!(e, RecordedPointer::Axis { .. })))
+        }),
+        "konum ve kaydırma aynı pakette: {evs:?}"
+    );
 }
 
 #[test]
