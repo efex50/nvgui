@@ -445,6 +445,11 @@ local function close_text_window(session)
   session.text_buf = nil
 end
 
+--- Genişliğe sığdırır; `canvas:fit()` ilk sayfaya dönerdi, bu görünen yeri korur.
+local function fit_width(session)
+  session.canvas:zoom(1.0, session.win)
+end
+
 local function goto_page(session, page, frac)
   local pages = session.meta and session.meta.pages or nil
   if not pages or pages <= 0 then
@@ -1091,7 +1096,7 @@ local function on_message(session, data)
     if factor > 0 then
       session.canvas:zoom(session.canvas:view(session.win).zoom * factor, session.win)
     else
-      session.canvas:fit(session.win)
+      fit_width(session)
     end
   elseif session.notes then
     require("nvgui.pdf_notes").message(session, msg)
@@ -1190,10 +1195,10 @@ local function install_pdf_keymaps(session, opts)
   end, "önceki sayfa")
 
   map("0", function()
-    session.canvas:fit(session.win)
+    fit_width(session)
   end, "sığdır")
   map("=", function()
-    session.canvas:fit(session.win)
+    fit_width(session)
   end, "sığdır")
 
   map("/", function()
