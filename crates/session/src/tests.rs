@@ -158,6 +158,8 @@ fn wait_ready_ui(session: &mut Session) {
     pump_until(session, TIMEOUT, |s| {
         s.is_ui_attached() && !s.published_grids().grids.is_empty()
     });
+    // Arkada bekleyen mpv süreç ve çizim sayan testlere karışmasın.
+    session.exec_lua_for_test(r#"require("nvgui").setup({ mpv = { prewarm = false } })"#);
 }
 
 fn render_rgba(session: &mut Session) -> Vec<u8> {
@@ -1476,11 +1478,13 @@ fn late_wayland_events_after_exited_and_failed_are_ignored() {
 fn late_canvas_frame_after_disconnected_and_failed_are_ignored() {
     let (mut session, _tmp) = new_test_session("rs1-canvas");
     wait_ready_ui(&mut session);
+    // Kapanan üreticinin kendi stderr satırı günlük karşılaştırmasına karışmasın.
+    const QUIET: &str = r#"'exec "$0" >/dev/null 2>&1'"#;
     let bin = lua_quote(&triangle_bin().to_string_lossy());
 
     // 1) Disconnected sonrası geç kalan CanvasEvent::Frame yok sayılır.
     session.exec_lua_for_test(&format!(
-        r#"require("nvgui").canvas({{ argv = {{ {bin} }} }})"#
+        r#"require("nvgui").canvas({{ argv = {{ "sh", "-c", {QUIET}, {bin} }} }})"#
     ));
     pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
     let sref = only_surface(&session).expect("ilk canvas");
@@ -1513,7 +1517,7 @@ fn late_canvas_frame_after_disconnected_and_failed_are_ignored() {
 
     // 2) Failed sonrası geç kalan CanvasEvent::Frame yok sayılır.
     session.exec_lua_for_test(&format!(
-        r#"require("nvgui").canvas({{ argv = {{ {bin} }} }})"#
+        r#"require("nvgui").canvas({{ argv = {{ "sh", "-c", {QUIET}, {bin} }} }})"#
     ));
     pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
     let sref = only_surface(&session).expect("ikinci canvas");
@@ -1739,6 +1743,67 @@ fn random_ui_ops_render_without_panic() {
             "adım {step}: takıldı"
         );
     }
+}
+
+#[test]
+fn moved_surface_leaves_still_frame_and_waits_for_uncover() {
+    let (mut session, _tmp) = new_test_session("tasima");
+    wait_ready_ui(&mut session);
+    session.exec_lua_for_test(
+        r#"local w = require("nvgui.wayland")
+        w.spawn({ argv = { "sleep", "30" } })
+        w.spawn({ argv = { "sleep", "30" }, deferred = true })"#,
+    );
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let live = only_surface(&session).expect("uygulama");
+    let from = only_buf(&session);
+    let to = BufId(from.0 + 1);
+    let root = |owner| ImageKey {
+        owner,
+        part: PartId(0),
+    };
+    let layout = |owner| {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2.0,
+            height: 2.0,
+        };
+        WaylandEvent::Layout(owner, vec![(PartId(0), rect)])
+    };
+    session.wayland_event_for_test(layout(live));
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(live, 1, true)));
+
+    session.lua_event_for_test(LuaEvent::MoveSurface { from, to });
+    let still = session.table().surface_for_buf(from).expect("donuk");
+    assert_ne!(still, live);
+    assert_eq!(session.table().surface_for_buf(to), Some(live));
+    assert!(session.image_size_for_test(&root(still)).is_some());
+    assert!(session.parts_for_test(still.id).is_some());
+    assert!(session.image_size_for_test(&root(live)).is_none());
+
+    // İlk kare örtünün arkasında kalır; yerleşim yeniden bildirilmese de örtü kalkar.
+    session.lua_event_for_test(LuaEvent::UncoverSurface { buf: to });
+    assert!(session.image_size_for_test(&root(live)).is_none());
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(live, 2, true)));
+    assert!(session.image_size_for_test(&root(live)).is_some());
+    assert!(session.parts_for_test(live.id).is_some());
+
+    // Geri dönüş: donuk kare, yeni kare hazır olana dek durur.
+    session.lua_event_for_test(LuaEvent::MoveSurface { from: to, to: from });
+    assert!(session.image_size_for_test(&root(live)).is_some());
+    session.wayland_event_for_test(WaylandEvent::Frame(test_cpu_frame(live, 3, true)));
+    session.lua_event_for_test(LuaEvent::UncoverSurface { buf: from });
+    assert_eq!(session.table().surface_for_buf(from), Some(live));
+    assert!(session.image_size_for_test(&root(live)).is_some());
+
+    // Donuk buffer ve taşınan uygulama kapanınca görüntü kalmaz.
+    let still = session.table().surface_for_buf(to).expect("donuk");
+    session.lua_event_for_test(LuaEvent::BufWiped(to));
+    session.lua_event_for_test(LuaEvent::BufWiped(from));
+    assert!(session.image_size_for_test(&root(still)).is_none());
+    assert!(session.image_size_for_test(&root(live)).is_none());
+    assert_eq!(session.active_wayland_count(), 0);
 }
 
 fn connect_v2_canvas(

@@ -1,6 +1,7 @@
 -- nvgui.remote: hedef/satır ayrıştırma, ssh config, sahte ssh + waypipe üzerinden gerçek `sh` ile
 -- kaçış gidiş dönüşü, parola/host anahtarı akışı, hata iletileri ve temizlik.
 local nvgui = require("nvgui")
+nvgui.setup({ mpv = { prewarm = false } })
 local commands = require("nvgui.commands")
 local lifecycle = require("nvgui.lifecycle")
 local remote = require("nvgui.remote")

@@ -254,7 +254,15 @@ mod tests {
         assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
         drop(lock);
-        assert!(!paths.is_running());
+        // Koşut testlerin fork'ladığı çocuklar kilidi exec'e dek kısa süre taşır.
+        let end = Instant::now() + Duration::from_secs(2);
+        while paths.is_running() {
+            assert!(
+                Instant::now() < end,
+                "kilit bırakıldı ama oturum çalışıyor görünüyor"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
 
         drop(listener);
         let _ = fs::remove_dir_all(&dir);

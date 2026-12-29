@@ -2624,6 +2624,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvgui-video"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "nvgui-core",
+ "nvgui-ipc",
+ "rustix 1.1.7",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "nvgui-wayland"
 version = "0.1.0"
 dependencies = [

@@ -81,6 +81,13 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
         "focus" => LuaEvent::Focus {
             buf: BufId(get_i64(payload, "buf")?),
         },
+        "move_surface" => LuaEvent::MoveSurface {
+            from: BufId(get_i64(payload, "from")?),
+            to: BufId(get_i64(payload, "to")?),
+        },
+        "uncover_surface" => LuaEvent::UncoverSurface {
+            buf: BufId(get_i64(payload, "buf")?),
+        },
         "fullscreen" => match map_get(payload, "state")?.as_str()? {
             "toggle" => LuaEvent::Fullscreen(None),
             state => LuaEvent::Fullscreen(Some(state == "on")),
@@ -439,6 +446,16 @@ mod tests {
         assert_eq!(
             parse_lua_notification(&[Value::from("focus"), map(vec![("buf", Value::from(9i64))]),]),
             Some(LuaEvent::Focus { buf: BufId(9) })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("move_surface"),
+                map(vec![("from", Value::from(9)), ("to", Value::from(12))]),
+            ]),
+            Some(LuaEvent::MoveSurface {
+                from: BufId(9),
+                to: BufId(12)
+            })
         );
     }
 

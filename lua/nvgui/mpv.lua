@@ -35,6 +35,7 @@ local config = {
   cmd = "mpv",
   args = {},
   pause_hidden = true,
+  prewarm = true,
   volume = nil,
   autoplay_next = false,
 }
@@ -906,6 +907,9 @@ function M.setup(opts)
   end
   if opts.pause_hidden ~= nil then
     config.pause_hidden = opts.pause_hidden == true
+  end
+  if opts.prewarm ~= nil then
+    config.prewarm = opts.prewarm == true
   end
   if opts.autoplay_next ~= nil then
     config.autoplay_next = opts.autoplay_next == true

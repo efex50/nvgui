@@ -145,7 +145,8 @@ function M.execute(fargs, args)
     if not ensure_attached() then
       return
     end
-    return video.open(slice_from(fargs, 2))
+    local backend = fargs[2] and fargs[2]:match("^%-%-backend=(.*)$")
+    return video.open(slice_from(fargs, backend and 3 or 2), { backend = backend })
   elseif sub == "list" then
     local items = lifecycle.list()
     if #items == 0 then
@@ -225,6 +226,13 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
   end
 
   local sub = tokens[2]
+  if sub == "video" and arg_index == 3 then
+    local items = safe_getcompletion(arg_lead, "file")
+    for _, option in ipairs({ "--backend=mpv", "--backend=ffmpeg" }) do
+      if vim.startswith(option, arg_lead) then items[#items + 1] = option end
+    end
+    return items
+  end
   if sub == "markdown" or sub == "jupyter" then
     local choices = sub == "markdown" and { "export" } or require("nvgui.jupyter").COMMANDS
     if sub == "markdown" and arg_index > 3 then

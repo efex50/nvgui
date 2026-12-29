@@ -28,6 +28,8 @@ see() { # <ad> <renk> <en az> [en çok]
   echo "BAŞARISIZ: $1 $2 = $n (beklenen $3..${4:-})" >&2; exit 1
 }
 saved() { nvim_lua "$SOCK" "local d = vim.fn.stdpath('state') .. '/nvgui/pdf-notes/' local f = vim.fn.glob(d .. '*.json', false, true)[1] if not f then return '' end return (vim.iter(vim.json.decode(table.concat(vim.fn.readfile(f))).items):map(function(i) return i.kind end):join(','))"; }
+# Kayıt çizimden sonra, eşzamansız yazılır.
+saved_is() { [ "$(saved | tr -d '"')" = "$1" ]; }
 line_box() { # <satır no>: X0 Y0 X1 Y1 Y
   shot olcum
   set -- $(px ink "$OUT/olcum.ppm" | sed -n "${1}p")
@@ -52,14 +54,14 @@ until_lua 5 "return vim.fn.getreg('\"'):find('ALINTI SATIRI BURADA', 1, true) ~=
 # 2) H vurgular (renk 1); özgün PDF değişmez.
 vkbd type H
 see not_vurgu yellow 5000
-assert_eq "$(saved | tr -d '"')" "highlight" "vurgu kaydedilmeli"
+wait_for 5 saved_is "highlight"
 
 # 3) Çizim (renk 2, kalın), ardından yakınlaşınca vurgu metinle büyür.
 vkbd type 'D2>>>>'
 vkbd drag 200 600 700 600
 see not_cizim green 1000
 vkbd key esc
-assert_eq "$(saved | tr -d '"')" "highlight,draw" "çizim kaydedilmeli"
+wait_for 5 saved_is "highlight,draw"
 BIG="$(px count "$OUT/not_cizim.ppm" yellow)"
 vkbd type '++'
 sleep 0.8

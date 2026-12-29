@@ -53,6 +53,7 @@ local config = {
     reload = true,
   },
   preview = media.setup({}),
+  video = { backend = "mpv", hwaccel = "none" },
   music = { mpris = false },
   clipboard = { remote = false },
   wayland = { paste_keys = {} },
@@ -61,6 +62,7 @@ local config = {
     cmd = "mpv",
     args = {},
     pause_hidden = true,
+    prewarm = true,
     volume = nil,
     autoplay_next = false,
   },
@@ -226,6 +228,9 @@ function M.setup(opts)
     end
     config.music.mpris = opts.music.mpris == true
   end
+  if opts.video ~= nil then
+    config.video = require("nvgui.video").configure(config.video, opts.video)
+  end
   if opts.mpv ~= nil then
     if type(opts.mpv) ~= "table" then
       error("nvgui: mpv ayarları tablo olmalı", 2)
@@ -251,6 +256,9 @@ function M.setup(opts)
     end
     if opts.mpv.pause_hidden ~= nil then
       config.mpv.pause_hidden = opts.mpv.pause_hidden == true
+    end
+    if opts.mpv.prewarm ~= nil then
+      config.mpv.prewarm = opts.mpv.prewarm == true
     end
     if opts.mpv.autoplay_next ~= nil then
       config.mpv.autoplay_next = opts.mpv.autoplay_next == true
@@ -331,6 +339,9 @@ function M._attach(chan, caps)
   require("nvgui.transfer").on_attach()
   vim.schedule(image._on_attach)
   vim.schedule(pdf._on_attach)
+  vim.schedule(function()
+    require("nvgui.video")._on_attach()
+  end)
   vim.schedule(function()
     require("nvgui.markdown")._on_attach()
   end)

@@ -113,6 +113,7 @@ function M.spawn(opts)
     name = opts.name,
     cwd = opts.cwd,
     env = opts.env, profile = opts.profile, extra = opts.extra,
+    hidden = opts.hidden,
   })
 
   local obj = setmetatable({
@@ -133,6 +134,10 @@ function M.spawn(opts)
       lifecycle.close(entry.buf)
       error("nvgui: GUI bağlı değil" .. (err and (": " .. tostring(err)) or ""), 2)
     end
+  end
+
+  if opts.hidden then
+    return obj
   end
 
   local placed, win = pcall(lifecycle.place, entry.buf, placement)

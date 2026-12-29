@@ -36,6 +36,7 @@ float.sh
 clipboard_remote.sh
 image.sh
 media.sh
+ffvideo.sh
 window.sh
 preview.sh
 telescope.sh
@@ -72,6 +73,7 @@ for s in $SCENARIOS; do
     extra_env=""
   fi
   limit=90
+  if [ "$name" = "ffvideo" ]; then limit=60; fi
   if [ "$name" = "preview" ] || [ "$name" = "ime" ]; then limit=60; fi
   # ControlPersist=60 temizliği beklenir.
   if [ "$name" = "remote_app" ]; then limit=180; fi

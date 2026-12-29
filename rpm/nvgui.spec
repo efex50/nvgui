@@ -41,6 +41,7 @@ video ve müziği Neovim bölmelerinde gösterir; ssh üzerinden uzak oturum aç
 Python Canvas SDK'sı %{_libdir}/nvgui/share/nvgui/python altındadır.
 
 %install
+test -x %{nvgui_dist}/bin/nvgui-video
 install -d %{buildroot}%{_libdir}/nvgui %{buildroot}%{_bindir}
 cp -r %{nvgui_dist}/bin %{nvgui_dist}/lib %{nvgui_dist}/share %{buildroot}%{_libdir}/nvgui/
 for bin in nvgui-mpris nvgui-color nvgui-diff; do test -x %{buildroot}%{_libdir}/nvgui/bin/$bin; done

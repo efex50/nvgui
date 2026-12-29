@@ -170,6 +170,13 @@ function M.validate_placement(placement)
   return p
 end
 
+local function set_buf_name(buf, name)
+  if not pcall(vim.api.nvim_buf_set_name, buf, string.format("nvgui://%d/%s", buf, name)) then
+    pcall(vim.api.nvim_buf_set_name, buf, string.format("nvgui://%d/surface", buf))
+  end
+end
+
+--- `hidden`: listelerde görünmeyen, arkada bekleyen surface.
 function M.create_proxy(opts)
   if type(opts) ~= "table" then
     error("nvgui: create_proxy tablo bekler", 2)
@@ -193,14 +200,13 @@ function M.create_proxy(opts)
   vim.bo[buf].buftype = "nofile"
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].swapfile = false
-  vim.bo[buf].buflisted = true
+  vim.bo[buf].buflisted = not opts.hidden
   vim.bo[buf].filetype = "nvgui"
   vim.bo[buf].modeline = false
   vim.bo[buf].undofile = false
 
-  local buf_name = string.format("nvgui://%d/%s", buf, name)
-  if not pcall(vim.api.nvim_buf_set_name, buf, buf_name) then
-    pcall(vim.api.nvim_buf_set_name, buf, string.format("nvgui://%d/surface", buf))
+  if not opts.hidden then
+    set_buf_name(buf, name)
   end
 
   local entry = {
@@ -211,6 +217,7 @@ function M.create_proxy(opts)
     cwd = cwd,
     env = env, profile = opts.profile, extra = opts.extra, generation = 1,
     state = "Initializing",
+    hidden = opts.hidden or nil,
     info = {},
     resolution = nil,
     listeners = {},
@@ -410,11 +417,30 @@ function M.sweep()
   end
 end
 
+--- Süreç `to` buffer'ına geçti; `from` donuk kareyle kalır.
+function M.move(from, to)
+  local a, b = surfaces[from], surfaces[to]
+  local argv = {}
+  -- Yeniden bağlanan GUI süreci eski dosyayla açmasın.
+  for _, arg in ipairs(a.argv) do
+    if arg == "--" then break end
+    argv[#argv + 1] = arg
+  end
+  b.argv, b.cwd, b.env, b.info, b.state = argv, a.cwd, a.env, a.info, a.state
+  b.generation, b.resolution, b.still = a.generation, a.resolution, nil
+  a.info, a.state, a.generation, a.still = {}, "Suspended", 1, true
+  update_buffer_view(a)
+  update_buffer_view(b)
+  refresh()
+end
+
 function M._on_buf_wiped(buf)
   local id = sync.to_int(buf)
   if id and surfaces[id] then
-    table.insert(closed, 1, {buf = id, name = surfaces[id].name, kind = surfaces[id].kind})
-    closed[21] = nil
+    if not surfaces[id].hidden then
+      table.insert(closed, 1, {buf = id, name = surfaces[id].name, kind = surfaces[id].kind})
+      closed[21] = nil
+    end
     surfaces[id] = nil
     refresh()
   end
@@ -444,7 +470,7 @@ function M.get_surfaces()
   for i = 1, #ids do
     local entry = surfaces[ids[i]]
     -- Uzak uygulama henüz bağlanıyorsa GUI onu başlatmamalı.
-    if not entry.pending then
+    if not entry.pending and not entry.hidden and not entry.still then
       -- Yeni oturumun nesil sayacı baştan başlar; eskisi yeni durumları reddettirmesin.
       entry.generation = 1
       out[#out + 1] = {
@@ -471,16 +497,18 @@ function M.list()
   table.sort(ids)
   for i = 1, #ids do
     local entry = surfaces[ids[i]]
-    out[i] = {
-      buf = entry.buf,
-      kind = entry.kind,
-      name = entry.name,
-      state = entry.state,
-      argv = copy_list(entry.argv),
-      cwd = entry.cwd,
-      resolution = entry.resolution,
-      pid = entry.info.pid,
-    }
+    if not entry.hidden then
+      out[#out + 1] = {
+        buf = entry.buf,
+        kind = entry.kind,
+        name = entry.name,
+        state = entry.state,
+        argv = copy_list(entry.argv),
+        cwd = entry.cwd,
+        resolution = entry.resolution,
+        pid = entry.info.pid,
+      }
+    end
   end
   return out
 end

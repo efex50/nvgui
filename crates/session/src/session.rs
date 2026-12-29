@@ -151,6 +151,12 @@ struct CanvasMeta {
     last_sent_visible: Option<bool>,
 }
 
+/// Taşınan uygulama hazır olana dek buffer'ın eski görüntüsü durur, yeni kareler gölgede birikir.
+struct Cover {
+    shadow: SurfaceRef,
+    done: bool,
+}
+
 struct WaylandMeta {
     buf: BufId,
     visible: bool,
@@ -220,6 +226,9 @@ pub struct Session {
     image_sizes: HashMap<ImageKey, Size>,
     canvas_meta: HashMap<SurfaceRef, CanvasMeta>,
     wayland_meta: HashMap<SurfaceRef, WaylandMeta>,
+    covers: HashMap<SurfaceRef, Cover>,
+    /// Süreci başka buffer'a taşınmış, son karesi duran surface'ler.
+    stills: HashSet<SurfaceRef>,
     #[cfg(test)]
     stop_wayland_cmds_for_test: Vec<WaylandCmd>,
     #[cfg(test)]
@@ -494,6 +503,8 @@ impl Session {
             image_sizes: HashMap::new(),
             canvas_meta: HashMap::new(),
             wayland_meta: HashMap::new(),
+            covers: HashMap::new(),
+            stills: HashSet::new(),
             #[cfg(test)]
             stop_wayland_cmds_for_test: Vec::new(),
             #[cfg(test)]
@@ -663,6 +674,11 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(crate) fn lua_event_for_test(&mut self, event: LuaEvent) {
+        self.handle_lua_event(event);
+    }
+
+    #[cfg(test)]
     pub(crate) fn wayland_event_for_test(&mut self, event: WaylandEvent) {
         self.handle_wayland_event(event);
     }
@@ -714,11 +730,6 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn apply_attach_snapshot_for_test(&mut self, snapshot: &Value) {
         self.apply_attach_snapshot(snapshot);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lua_event_for_test(&mut self, event: LuaEvent) {
-        self.handle_lua_event(event);
     }
 
     #[cfg(test)]
@@ -1169,6 +1180,15 @@ impl Session {
                 self.handle_lua_viewport(win, ViewportState::new(scroll, zoom), keep_center);
             }
             LuaEvent::Focus { buf } => self.handle_lua_focus(buf),
+            LuaEvent::MoveSurface { from, to } => self.move_surface(from, to),
+            LuaEvent::UncoverSurface { buf } => {
+                if let Some(sref) = self.table.surface_for_buf(buf)
+                    && let Some(cover) = self.covers.get_mut(&sref)
+                {
+                    cover.done = true;
+                    self.lift_cover(sref);
+                }
+            }
             LuaEvent::Config(config) => self.apply_input_config(&config),
         }
     }
@@ -1437,10 +1457,16 @@ impl Session {
         env: Environment,
         isolated: bool,
     ) {
-        if self.table.surface_for_buf(buf).is_some() {
+        let still = self.table.surface_for_buf(buf);
+        // Donuk karenin sahibi süreç yoktur; yeni süreç hazır olana dek kare durur.
+        if still.is_some_and(|s| !self.stills.contains(&s)) {
             return;
         }
         let sref = self.table.allocate(SurfaceKind::Wayland, buf);
+        if let Some(still) = still {
+            self.stills.remove(&still);
+            self.cover_with(sref, Some(still));
+        }
         self.start_wayland(sref, buf, argv, cwd, env, isolated);
     }
 
@@ -1578,13 +1604,111 @@ impl Session {
         }
     }
 
+    /// Uygulamayı başka buffer'a taşır; eskisi son karesiyle donuk kalır.
+    fn move_surface(&mut self, from: BufId, to: BufId) {
+        let Some(sref) = self.table.surface_for_buf(from) else {
+            return;
+        };
+        let target_alive = self.table.surface_for_buf(to).is_some_and(|s| {
+            self.wayland_meta.contains_key(&s) || self.canvas_meta.contains_key(&s)
+        });
+        if !self.wayland_meta.contains_key(&sref) || target_alive {
+            tracing::warn!(?from, ?to, "surface taşınamadı");
+            return;
+        }
+        let Some((still, replaced)) = self.table.move_surface(sref, to) else {
+            return;
+        };
+        let routes = self.router.remove_surface(sref.id);
+        self.apply_routes(routes);
+        // Kapağı kalkmadan taşınan uygulamanın gölge kareleri kimseye ait değildir.
+        if let Some(old) = self.covers.remove(&sref) {
+            self.drop_images(old.shadow);
+        }
+        self.rekey_images(sref, still);
+        self.stills.insert(still);
+        if let Some(replaced) = replaced {
+            self.stills.remove(&replaced);
+        }
+        self.cover_with(sref, replaced);
+        // Boyut değişmezse uygulama yerleşimini yeniden bildirmez.
+        if let Some(parts) = self.parts.get(&still.id).cloned()
+            && let Some(cover) = self.covers.get(&sref)
+        {
+            self.parts.insert(cover.shadow.id, parts);
+        }
+        self.reports.move_to(from, to);
+        if let Some(meta) = self.wayland_meta.get_mut(&sref) {
+            meta.buf = to;
+        }
+        self.sync_surfaces();
+        self.mark_scene_dirty_or_rebuild();
+    }
+
+    /// `sref` hazır olana dek yerinde `image`in görüntüsü durur.
+    fn cover_with(&mut self, sref: SurfaceRef, image: Option<SurfaceRef>) {
+        if let Some(image) = image {
+            self.rekey_images(image, sref);
+        }
+        let shadow = self.table.reserve();
+        self.covers.insert(
+            sref,
+            Cover {
+                shadow,
+                done: false,
+            },
+        );
+    }
+
+    /// Yeni sahibin ilk karesi geldiyse eski donuk kareyi onunla değiştirir.
+    fn lift_cover(&mut self, sref: SurfaceRef) {
+        let Some(shadow) = self.covers.get(&sref).filter(|c| c.done).map(|c| c.shadow) else {
+            return;
+        };
+        let root = ImageKey {
+            owner: shadow,
+            part: PartId(0),
+        };
+        if !self.image_sizes.contains_key(&root) || !self.parts.contains_key(&shadow.id) {
+            return;
+        }
+        self.covers.remove(&sref);
+        self.rekey_images(shadow, sref);
+        self.mark_scene_dirty_or_rebuild();
+    }
+
+    fn rekey_images(&mut self, from: SurfaceRef, to: SurfaceRef) {
+        self.drop_images(to);
+        self.renderer.rekey(from, to);
+        let moved: Vec<_> = self
+            .image_sizes
+            .extract_if(|key, _| key.owner == from)
+            .collect();
+        self.image_sizes.extend(
+            moved
+                .into_iter()
+                .map(|(key, size)| (ImageKey { owner: to, ..key }, size)),
+        );
+        if let Some(parts) = self.parts.remove(&from.id) {
+            self.parts.insert(to.id, parts);
+        }
+    }
+
+    fn drop_images(&mut self, sref: SurfaceRef) {
+        self.renderer.release(sref);
+        self.image_sizes.retain(|k, _| k.owner != sref);
+        self.parts.remove(&sref.id);
+    }
+
     fn release_surface_resources(&mut self, sref: SurfaceRef) {
         if self.private_target() == Some(sref) {
             self.clear_private();
         }
-        self.renderer.release(sref);
-        self.image_sizes.retain(|k, _| k.owner != sref);
-        self.parts.remove(&sref.id);
+        self.stills.remove(&sref);
+        self.drop_images(sref);
+        if let Some(cover) = self.covers.remove(&sref) {
+            self.drop_images(cover.shadow);
+        }
         let routes = self.router.remove_surface(sref.id);
         self.apply_routes(routes);
     }
@@ -1863,10 +1987,12 @@ impl Session {
                 if !self.table.is_current(sref) || !self.wayland_meta.contains_key(&sref) {
                     return;
                 }
-                self.parts.insert(sref.id, part_rects);
+                let shown = self.covers.get(&sref).map_or(sref, |c| c.shadow);
+                self.parts.insert(shown.id, part_rects);
+                self.lift_cover(sref);
                 self.mark_scene_dirty_or_rebuild();
             }
-            frame @ (WaylandEvent::Frame(_) | WaylandEvent::Dmabuf(_)) => {
+            mut frame @ (WaylandEvent::Frame(_) | WaylandEvent::Dmabuf(_)) => {
                 let (key, layout) = match &frame {
                     WaylandEvent::Frame(f) => (f.key, f.layout),
                     WaylandEvent::Dmabuf(f) => (f.key, f.image.layout),
@@ -1879,6 +2005,15 @@ impl Session {
                 let Some(buf) = self.table.buf_for_surface(sref.id) else {
                     return;
                 };
+                let mut image_key = key;
+                if let Some(cover) = self.covers.get(&sref) {
+                    image_key.owner = cover.shadow;
+                    match &mut frame {
+                        WaylandEvent::Frame(f) => f.key = image_key,
+                        WaylandEvent::Dmabuf(f) => f.key = image_key,
+                        _ => return,
+                    }
+                }
                 let uploaded = match &frame {
                     WaylandEvent::Frame(f) => self.renderer.upload(f),
                     WaylandEvent::Dmabuf(f) => self.renderer.upload_dmabuf(f),
@@ -1917,7 +2052,8 @@ impl Session {
                 {
                     stats.surface(sref);
                 }
-                self.image_sizes.insert(key, size);
+                self.image_sizes.insert(image_key, size);
+                self.lift_cover(sref);
                 let visible = if let Some(meta) = self.wayland_meta.get_mut(&sref) {
                     meta.has_frame = true;
                     if key.part == PartId(0) {
