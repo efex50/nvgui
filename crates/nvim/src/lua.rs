@@ -55,6 +55,10 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
             drag: map_get(payload, "drag")?.as_bool()?,
             sample: get_string(payload, "sample").filter(|v| v.len() <= 32),
         },
+        "canvas_drag" => LuaEvent::CanvasDrag {
+            buf: BufId(get_i64(payload, "buf")?),
+            enabled: map_get(payload, "enabled")?.as_bool()?,
+        },
         "canvas_message" => LuaEvent::CanvasMessage {
             buf: BufId(get_i64(payload, "buf")?),
             data: get_bytes(payload, "data")?,
@@ -392,6 +396,19 @@ mod tests {
             Some(LuaEvent::CanvasMessage {
                 buf: BufId(8),
                 data: vec![0, 1, 255],
+            })
+        );
+        assert_eq!(
+            parse_lua_notification(&[
+                Value::from("canvas_drag"),
+                map(vec![
+                    ("buf", Value::from(8i64)),
+                    ("enabled", Value::from(true)),
+                ]),
+            ]),
+            Some(LuaEvent::CanvasDrag {
+                buf: BufId(8),
+                enabled: true,
             })
         );
         assert_eq!(

@@ -240,6 +240,10 @@ pub enum LuaEvent {
         sample: Option<String>,
     },
     /// Lua eklentisi -> canvas üreticisi; içerik eklentiye aittir.
+    CanvasDrag {
+        buf: BufId,
+        enabled: bool,
+    },
     CanvasMessage {
         buf: BufId,
         data: Vec<u8>,

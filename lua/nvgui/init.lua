@@ -53,6 +53,7 @@ local config = {
     reload = true,
   },
   preview = media.setup({}),
+  music = { mpris = false },
   mpv = {
     cmd = "mpv",
     args = {},
@@ -204,6 +205,18 @@ function M.setup(opts)
       error("nvgui: preview ayarları tablo olmalı", 2)
     end
     config.preview = media.setup(opts.preview)
+    for _, name in ipairs({ "snacks", "fzf_lua", "oil" }) do
+      if opts.preview[name] ~= nil then
+        config.preview[name] = opts.preview[name] == true
+        require("nvgui.integrations." .. name).setup(config.preview[name])
+      end
+    end
+  end
+  if opts.music ~= nil then
+    if type(opts.music) ~= "table" then
+      error("nvgui: music ayarları tablo olmalı", 2)
+    end
+    config.music.mpris = opts.music.mpris == true
   end
   if opts.mpv ~= nil then
     if type(opts.mpv) ~= "table" then

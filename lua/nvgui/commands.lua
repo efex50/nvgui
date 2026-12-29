@@ -11,7 +11,7 @@ local video = require("nvgui.video")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "remote", "canvas", "triangle", "typst", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace" }
+local SUBCOMMANDS = { "color", "diff", "open", "run", "remote", "canvas", "triangle", "typst", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -50,7 +50,11 @@ function M.execute(fargs, args)
 
   local sub = fargs[1]
 
-  if sub == "open" then
+  if sub == "color" then
+    return require("nvgui.color").pick()
+  elseif sub == "diff" then
+    return require("nvgui.diff").open(slice_from(fargs, 2))
+  elseif sub == "open" then
     return open.open(table.concat(fargs, " ", 2))
   elseif sub == "run" then
     if not ensure_attached() then
@@ -210,7 +214,7 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
   end
 
   local sub = tokens[2]
-  if sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
+  if sub == "diff" or sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
     return safe_getcompletion(arg_lead, "file")
   elseif sub == "remote" then
     if arg_index ~= 3 then

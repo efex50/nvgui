@@ -124,6 +124,8 @@ enum PendingMapping {
 struct CanvasMeta {
     pointer_drag: Option<bool>,
     pointer_local: Option<Point>,
+    drag: bool,
+    pointer: Option<Point>,
     buf: BufId,
     proc: Option<CanvasProcess>,
     connected: bool,
@@ -957,6 +959,14 @@ impl Session {
                     }
                 }
             }
+            LuaEvent::CanvasDrag { buf, enabled } => {
+                if let Some(surface) = self.table.surface_for_buf(buf)
+                    && let Some(meta) = self.canvas_meta.get_mut(&surface)
+                {
+                    meta.drag = enabled;
+                    meta.pointer = None;
+                }
+            }
             LuaEvent::CanvasMessage { buf, data } => self.handle_lua_canvas_message(buf, data),
             LuaEvent::Viewport {
                 win,
@@ -1187,6 +1197,8 @@ impl Session {
             CanvasMeta {
                 pointer_drag: None,
                 pointer_local: None,
+                drag: false,
+                pointer: None,
                 buf,
                 proc: Some(proc),
                 connected: false,
@@ -2338,7 +2350,17 @@ impl Session {
                     target,
                     local,
                     button,
-                } => self.handle_canvas_click(target, local, button),
+                } => {
+                    // Sürüklemeli canvas'ta sol basış zaten iletildi.
+                    let sent = button == BTN_LEFT
+                        && self
+                            .canvas_meta
+                            .get(&target.owner)
+                            .is_some_and(|m| m.pointer.is_some());
+                    if !sent {
+                        self.handle_canvas_click(target, local, button);
+                    }
+                }
                 Route::KeyboardFocus(focus) => {
                     // Compositor canvas'ları tanımaz; onların tuşları soketten gider.
                     let focus = focus.filter(|k| self.wayland_meta.contains_key(&k.owner));
@@ -2474,6 +2496,20 @@ impl Session {
         {
             meta.pointer_local = Some(pos.1);
             self.send_canvas_pointer(target.owner, "start", Some(pos));
+        } else if let Some(meta) = self.canvas_meta.get_mut(&target.owner)
+            && meta.drag
+        {
+            meta.pointer = hit_test(
+                &self.scene,
+                &self.published_grids,
+                self.renderer.cell_size(),
+                self.last_pointer_pos,
+            )
+            .filter(|h| h.target == InputTarget::Image(target))
+            .map(|h| h.local);
+            if let Some(local) = meta.pointer {
+                self.handle_canvas_click(target, local, BTN_LEFT);
+            }
         }
         let win = self.focus_window_under_pointer();
         self.canvas_drag_win = win
@@ -2507,6 +2543,18 @@ impl Session {
             local.y += delta.y;
             let p = *local;
             self.send_canvas_pointer(target.owner, "move", Some((target, p)));
+            return;
+        }
+        // Başlangıçtaki yüzeye kilitli kalır. Sıfır, yeni bir basış olmadan hareketi belirtir.
+        if let Some(point) = self
+            .canvas_meta
+            .get_mut(&target.owner)
+            .and_then(|m| m.pointer.as_mut())
+        {
+            point.x += delta.x;
+            point.y += delta.y;
+            let local = *point;
+            self.handle_canvas_click(target, local, 0);
             return;
         }
         let Some(win) = self.canvas_drag_win else {

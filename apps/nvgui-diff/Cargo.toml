@@ -1,0 +1,19 @@
+[package]
+name = "nvgui-diff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nvgui-core.workspace = true
+nvgui-ipc.workspace = true
+serde_json = "1"
+anyhow.workspace = true
+nvgui-image = { path = "../nvgui-image" }
+nvgui-pdf = { path = "../nvgui-pdf" }
+resvg = "0.47"

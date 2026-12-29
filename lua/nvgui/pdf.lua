@@ -1614,6 +1614,11 @@ function M.forward()
   return require("nvgui.synctex").forward(sessions, M.attach)
 end
 
+--- `win` içinde gösterilen dosya.
+function M.path(win)
+  return sessions[win] and sessions[win].path
+end
+
 function M.open(path, opts)
   local target = path
   if target == nil or target == "" then
