@@ -744,7 +744,6 @@ fn run_live(args: &Args) -> Result<(), String> {
                 } else {
                     0.0
                 };
-                let saved_anchor = state.last_anchor;
                 let first_vp = !state.has_viewport;
                 let zoom_changed = (new_zoom - state.zoom).abs() > 1e-4;
                 let scroll_changed =
@@ -753,13 +752,9 @@ fn run_live(args: &Args) -> Result<(), String> {
                 state.zoom = new_zoom;
                 state.scroll_x = new_sx;
                 state.scroll_y = new_sy;
+                // Kaydırmayı GUI ortalar; buradan istemek sonraki zoom'a bayat konum taşır.
                 if zoom_changed {
                     state.update_layout();
-                    if state.pending_goto.is_none()
-                        && let Some(anchor) = saved_anchor
-                    {
-                        state.request_scroll_to_anchor(anchor);
-                    }
                 }
                 if first_vp && state.pending_goto.is_some() {
                     state.try_apply_pending_goto();
