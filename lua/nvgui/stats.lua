@@ -30,17 +30,25 @@ function M.update(data)
     stop()
     return
   end
+  -- Arkada bekleyen mpv kullanıcının açtığı bir şey değil; sayılmaz.
+  local lifecycle, rows = require("nvgui.lifecycle"), {}
+  for _, row in ipairs(data.surfaces) do
+    local e = lifecycle.get(row.buf)
+    if e and e.hidden then
+      data.hidden = data.hidden - 1
+    elseif e then
+      rows[#rows + 1] = { row = row, e = e }
+    end
+  end
   local lines = {
     ("%d FPS   ort %.2f   p95 %.2f   en kötü %.2f ms"):format(data.fps, data.avg, data.p95, data.worst),
     ("RSS %s   Etkin %d   Gizli %d"):format(rss(data.rss), data.active, data.hidden),
     "Son 1 sn · panel çizimi dahil · CPU süresi",
   }
-  table.sort(data.surfaces, function(a,b) return a.buf < b.buf end)
-  for _, row in ipairs(data.surfaces) do
-    local e = require("nvgui.lifecycle").get(row.buf)
-    if e then
-      table.insert(lines, ("%s  %s  %s%s  %d FPS  %s"):format(e.name, e.kind, e.state, row.visible and "" or " (gizli)", row.fps, rss(row.rss)))
-    end
+  table.sort(rows, function(a, b) return a.row.buf < b.row.buf end)
+  for _, r in ipairs(rows) do
+    local e, row = r.e, r.row
+    table.insert(lines, ("%s  %s  %s%s  %d FPS  %s"):format(e.name, e.kind, e.state, row.visible and "" or " (gizli)", row.fps, rss(row.rss)))
   end
   vim.bo[panel.buf].modifiable = true
   api.nvim_buf_set_lines(panel.buf, 0, -1, false, lines)

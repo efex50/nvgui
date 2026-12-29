@@ -57,4 +57,6 @@ pub trait Renderer {
     /// Fiziksel piksel hücre boyutu; ölçek veya font değişince değişir.
     fn cell_size(&self) -> Size;
     fn release(&mut self, surface: SurfaceRef);
+    /// `from` görüntülerini kopyalamadan `to`ya verir.
+    fn rekey(&mut self, from: SurfaceRef, to: SurfaceRef);
 }

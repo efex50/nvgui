@@ -106,6 +106,38 @@ impl SurfaceTable {
         surface
     }
 
+    /// Tabloda yeri olmayan, yalnızca görüntü anahtarı olarak kullanılan kimlik.
+    pub fn reserve(&mut self) -> SurfaceRef {
+        let id = SurfaceId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        SurfaceRef { id, generation: 1 }
+    }
+
+    /// Surface'i `to` buffer'ına taşır. Eski buffer'a görüntüsü kalsın diye yeni bir surface
+    /// verilir; `(kalan, to'nun önceki surface'i)` döner.
+    pub fn move_surface(
+        &mut self,
+        surface: SurfaceRef,
+        to: BufId,
+    ) -> Option<(SurfaceRef, Option<SurfaceRef>)> {
+        let from = self.surfaces.get(&surface.id)?.owner;
+        if !self.is_current(surface) || from == to {
+            return None;
+        }
+        let replaced = self
+            .buf_to_surface
+            .remove(&to)
+            .and_then(|id| self.surfaces.remove(&id))
+            .map(|entry| entry.surface);
+        let mut entry = self.surfaces.remove(&surface.id)?;
+        let still = self.allocate(entry.kind, from);
+        self.surfaces.get_mut(&still.id)?.state = SurfaceState::Ready;
+        entry.owner = to;
+        self.surfaces.insert(surface.id, entry);
+        self.buf_to_surface.insert(to, surface.id);
+        Some((still, replaced))
+    }
+
     /// `Failed` veya `Disconnected` durumundaki surface'in neslini artırıp `Initializing` yapar.
     pub fn restart(&mut self, id: SurfaceId) -> Result<SurfaceRef, TableError> {
         let entry = self

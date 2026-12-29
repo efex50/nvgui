@@ -41,6 +41,20 @@ impl TextureCache {
         self.entries.retain(|key, _| key.owner != surface);
     }
 
+    /// `from` görüntülerini `to`ya verir; `to`nun eskileri bırakılır.
+    pub(crate) fn rekey(&mut self, from: SurfaceRef, to: SurfaceRef) {
+        self.release(to);
+        let moved: Vec<_> = self
+            .entries
+            .extract_if(|key, _| key.owner == from)
+            .collect();
+        self.entries.extend(
+            moved
+                .into_iter()
+                .map(|(key, texture)| (ImageKey { owner: to, ..key }, texture)),
+        );
+    }
+
     pub(crate) fn upload(
         &mut self,
         device: &wgpu::Device,

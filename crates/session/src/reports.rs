@@ -70,6 +70,13 @@ impl Reports {
         }
     }
 
+    /// Süreç başka buffer'a taşındı; günlüğü de onunla gider.
+    pub fn move_to(&mut self, from: BufId, to: BufId) {
+        if let Some(record) = self.live.remove(&from) {
+            self.live.insert(to, record);
+        }
+    }
+
     pub fn close(&mut self, buf: BufId) {
         if let Some(record) = self.live.remove(&buf) {
             self.closed.push_front((buf, record));

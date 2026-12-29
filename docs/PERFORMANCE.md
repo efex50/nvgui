@@ -26,6 +26,21 @@ aşağıdaki tablolar bunlardan üretilir.
 
 Ölçüm anındaki yük ortalaması: [2.9, 2.7, 4.7] (16 çekirdek).
 
+### Video açma ve geçiş
+
+Komuttan ilk kareye geçen süre (split içinde, 1080p60 / 2160p30, ms):
+
+| yol | 1080p | 2160p |
+|---|---|---|
+| her video için yeni mpv | 338 | 419 |
+| penceresiz bekleyen mpv | 193 | 325 |
+| penceresi de hazır bekleyen mpv (kullanılan) | 81 | 178 |
+
+Duraklatılmış videoya dönüşte donuk kare zaten ekrandadır. Oynatma 1080p'de 0,12–0,53 sn, 2160p'de
+en çok yaklaşık 1,3 sn sonra sürer; süre önceki anahtar kareye uzaklığa bağlıdır. Bekleyen mpv
+17–25 MB özel bellek kullanır ve CPU harcamaz. Video gösterip duraklayan mpv 1080p'de yaklaşık 165 MB,
+2160p'de 450 MB tutar.
+
 ### Sürekli kaydırma (üç pencere, 16 ms'de bir `<C-e>`)
 
 | kare aralığı ms (p50/p95/p99/en büyük) | kare başına nvgui CPU ms | CPU % | RSS MiB |

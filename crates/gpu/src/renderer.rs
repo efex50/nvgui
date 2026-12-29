@@ -626,6 +626,10 @@ impl Renderer for WgpuRenderer {
     fn release(&mut self, surface: SurfaceRef) {
         self.textures.release(surface);
     }
+
+    fn rekey(&mut self, from: SurfaceRef, to: SurfaceRef) {
+        self.textures.rekey(from, to);
+    }
 }
 
 fn push_rect_range(cmds: &mut Vec<DrawCmd>, scissor: Scissor, range: Range<u32>) {

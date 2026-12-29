@@ -2,14 +2,14 @@
 
 use std::{
     io,
-    os::unix::process::CommandExt,
+    os::{fd::OwnedFd, unix::process::CommandExt},
     path::Path,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process_group, pidfd_open};
 
 use crate::SpawnSpec;
 
@@ -28,6 +28,10 @@ pub(crate) struct ChildProcess {
     child: Child,
     pid: Pid,
     closing: Option<ClosingPhase>,
+    /// Süreç bitince okunur olur; olay döngüsü alana dek burada durur.
+    pub(crate) exit_fd: Option<OwnedFd>,
+    /// Çıkışı olay döngüsü bildiriyor; değilse yoklanır.
+    pub(crate) watched: bool,
 }
 
 impl ChildProcess {
@@ -74,6 +78,8 @@ impl ChildProcess {
             child,
             pid,
             closing: None,
+            exit_fd: pidfd_open(pid, PidfdFlags::empty()).ok(),
+            watched: false,
         })
     }
 

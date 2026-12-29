@@ -176,7 +176,7 @@ local function set_buf_name(buf, name)
   end
 end
 
---- `hidden`: listelerde görünmeyen, arkada bekleyen surface; `reveal` ile gösterilir.
+--- `hidden`: listelerde görünmeyen, arkada bekleyen surface.
 function M.create_proxy(opts)
   if type(opts) ~= "table" then
     error("nvgui: create_proxy tablo bekler", 2)
@@ -205,7 +205,6 @@ function M.create_proxy(opts)
   vim.bo[buf].modeline = false
   vim.bo[buf].undofile = false
 
-  -- Gizli buffer adını gösterilince alır; yeniden adlandırma artık buffer bırakır.
   if not opts.hidden then
     set_buf_name(buf, name)
   end
@@ -233,17 +232,6 @@ function M.create_proxy(opts)
     end,
   })
   return entry
-end
-
---- Gizli surface'i sıradan bir surface yapar.
-function M.reveal(buf, name)
-  local entry = surfaces[buf]
-  entry.hidden = nil
-  entry.name = sanitize_name(name)
-  set_buf_name(buf, entry.name)
-  vim.bo[buf].buflisted = true
-  update_buffer_view(entry)
-  refresh()
 end
 
 function M.place(buf, placement)
@@ -423,6 +411,23 @@ function M.sweep()
   end
 end
 
+--- Süreç `to` buffer'ına geçti; `from` donuk kareyle kalır.
+function M.move(from, to)
+  local a, b = surfaces[from], surfaces[to]
+  local argv = {}
+  -- Yeniden bağlanan GUI süreci eski dosyayla açmasın.
+  for _, arg in ipairs(a.argv) do
+    if arg == "--" then break end
+    argv[#argv + 1] = arg
+  end
+  b.argv, b.cwd, b.env, b.info, b.state = argv, a.cwd, a.env, a.info, a.state
+  b.generation, b.resolution, b.still = a.generation, a.resolution, nil
+  a.info, a.state, a.generation, a.still = {}, "Suspended", 1, true
+  update_buffer_view(a)
+  update_buffer_view(b)
+  refresh()
+end
+
 function M._on_buf_wiped(buf)
   local id = sync.to_int(buf)
   if id and surfaces[id] then
@@ -459,7 +464,7 @@ function M.get_surfaces()
   for i = 1, #ids do
     local entry = surfaces[ids[i]]
     -- Uzak uygulama henüz bağlanıyorsa GUI onu başlatmamalı.
-    if not entry.pending and not entry.hidden then
+    if not entry.pending and not entry.hidden and not entry.still then
       -- Yeni oturumun nesil sayacı baştan başlar; eskisi yeni durumları reddettirmesin.
       entry.generation = 1
       out[#out + 1] = {
