@@ -573,7 +573,7 @@ mod tests {
         let state = std::env::current_exe()
             .expect("test ikilisi")
             .with_file_name("nvim-state");
-        std::fs::create_dir_all(state.join("nvim")).expect("durum dizini");
+        std::fs::create_dir_all(state.join("nvim/logs")).expect("durum dizini");
         let client = NvimClient::connect(
             Endpoint::Embed {
                 program: "env".into(),

@@ -95,14 +95,26 @@ fn triangle_bin() -> PathBuf {
     );
 }
 
+/// Paralel nvim'ler aynı takas adını (`-n`) ya da durum dizinini kapışınca kaybeden hata basıp
+/// ENTER bekler. Dizin önceden açılır.
+fn nvim_args() -> Vec<String> {
+    let state = std::env::current_exe()
+        .expect("test ikilisi")
+        .with_file_name("nvim-state");
+    std::fs::create_dir_all(state.join("nvim/logs")).expect("durum dizini");
+    let state = format!("XDG_STATE_HOME={}", state.display());
+    [&state, "nvim", "--embed", "--clean", "-n"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
 fn new_test_session(prefix: &str) -> (Session, TempDirGuard) {
     let tmp = TempDirGuard::new(prefix);
     let runtime = tmp.path().join("run");
     let mut cfg = SessionConfig::new(
         Endpoint::Embed {
-            program: "nvim".to_owned(),
-            // -n: paralel nvim'ler aynı takas adını kapışınca E303 + "Press ENTER" çıkıyor.
-            args: ["--embed", "--clean", "-n"].map(str::to_owned).to_vec(),
+            program: "env".to_owned(),
+            args: nvim_args(),
         },
         OUTPUT,
         Arc::new(|| {}),
@@ -1851,8 +1863,8 @@ fn canvas_pump_stops_on_repeated_frame_and_event_cap() {
     let waker_flag = Arc::clone(&waker_hits);
     let mut cfg = SessionConfig::new(
         Endpoint::Embed {
-            program: "nvim".to_owned(),
-            args: ["--embed", "--clean", "-n"].map(str::to_owned).to_vec(),
+            program: "env".to_owned(),
+            args: nvim_args(),
         },
         OUTPUT,
         Arc::new(move || {
