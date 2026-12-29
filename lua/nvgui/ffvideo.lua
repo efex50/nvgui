@@ -143,6 +143,7 @@ function Player:load(index, restart)
   if not item then return false end
   save(self)
   self.loaded = false
+  self._restore = nil
   self.id = self.id + 1
   self.index = index
   self._resume.path = item.filename
@@ -152,12 +153,13 @@ function Player:load(index, restart)
       if row.path == item.filename then pos = row.pos break end
     end
   end
+  local paused = not restart and not p["eof-reached"] and p.pause == true
   self:update("playlist", p.playlist)
   self:update("playlist-pos", index - 1)
   self:update("path", item.filename)
   self:update("time-pos", pos)
   self:update("duration", 0)
-  self:update("pause", false)
+  self:update("pause", paused)
   self:update("eof-reached", false)
   self:update("track-list", {})
   self:update("chapter-list", {})
@@ -174,7 +176,7 @@ function Player:load(index, restart)
     end)
     return false
   end
-  return self:send({ open = { path = path, pos = pos, speed = p.speed, gain = p.mute and 0 or p.volume, pause = false } })
+  return self:send({ open = { path = path, pos = pos, speed = p.speed, gain = p.mute and 0 or p.volume, pause = paused } })
 end
 
 function Player:move(delta, automatic)
@@ -242,7 +244,34 @@ function Player:receive(raw)
       if t.type == "audio" then audio = 1 end
     end
     self:update("track-list", v.tracks)
-    self:select("aid", audio)
+    -- Yeniden başlatma öncesi seçili izler info dolduktan sonra geri yüklenir.
+    local restore = self._restore
+    self._restore = nil
+    if restore then
+      if type(restore.sub_vis) == "boolean" then
+        self:update("sub-visibility", restore.sub_vis)
+      end
+      local has_aid = restore.aid == false or (type(restore.aid) == "number"
+        and vim.iter(v.tracks):any(function(t) return t.type == "audio" and t.id == restore.aid end))
+      if has_aid then
+        self:select("aid", restore.aid)
+        if restore.aid ~= audio then
+          self:send({ audio = restore.aid or 0 })
+        end
+      else
+        self:select("aid", audio)
+      end
+      local has_sid = type(restore.sid) == "number"
+        and vim.iter(v.tracks):any(function(t) return t.type == "sub" and t.id == restore.sid end)
+      if has_sid then
+        self:select("sid", restore.sid)
+        if self.props["sub-visibility"] then
+          self:send({ subtitle = restore.sid })
+        end
+      end
+    else
+      self:select("aid", audio)
+    end
     self:emit("file-loaded", {})
   elseif m.kind == "warning" then
     warn(v)
@@ -379,10 +408,16 @@ function M.new(opts)
     argv = { "nvgui-video", "--hwaccel", opts.hwaccel or "none" } })
   require("nvgui.lifecycle").on(self.surface.buf, "restart", function()
     if self.state == "kapali" then return end
-    local paused = self.props.pause
+    local restore = {
+      aid = self.props.aid,
+      sid = self.props.sid,
+      sub_vis = self.props["sub-visibility"],
+    }
     self.state = "baslatiliyor"
-    self:load(self.index)
-    if paused then self:set("pause", true) end
+    self.queue = {}
+    if self.index and self:load(self.index) then
+      self._restore = restore
+    end
   end)
   self.surface:on("message", function(raw) self:receive(raw) end)
   self.surface:on("exit", function()

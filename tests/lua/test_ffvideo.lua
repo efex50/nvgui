@@ -130,6 +130,95 @@ local group=s.augroup
 vim.api.nvim_exec_autocmds("VimLeavePre",{group=group})
 assert(not video.current() and s.closed)
 assert(not pcall(vim.api.nvim_get_autocmds,{group=group}))
+-- Bulgu 4: elle duraklatma n/p ve sekme geçişlerinde korunur.
+vim.fn.writefile({ "film" }, "a.mkv")
+vim.fn.writefile({ "film" }, "b.mkv")
+s = assert(video.open({ "a.mkv", "b.mkv" }, { backend = "ffmpeg" }))
+ready()
+send("info", info)
+key("<Space>")
+assert(s.paused and s.user_paused and cmd().pause == true)
+key("n")
+assert(cmd().open.path == dir .. "/b.mkv" and cmd().open.pause == true)
+assert(s.paused and s.user_paused)
+vim.cmd("tabnew")
+assert(s.paused and s.user_paused and not s.auto_paused)
+vim.cmd("tabclose")
+assert(s.paused and s.user_paused)
+key("<Space>")
+assert(not s.paused and not s.user_paused and cmd().pause == false)
+vim.cmd("tabnew")
+assert(s.paused and s.auto_paused)
+-- Bulgu 4: gizli sekmede yeni dosya yükleme otomatik duraklamayı korur.
+local s_same = assert(video.open({ "b.mkv" }, { backend = "ffmpeg" }))
+assert(s_same == s)
+assert(cmd().open.path == dir .. "/b.mkv" and cmd().open.pause == true)
+assert(s.paused and s.auto_paused)
+vim.cmd("tabclose")
+assert(not s.paused and not s.auto_paused)
+-- Bulgu 4: gizli sekmede autoplay_next yeni dosyayı duraklatılmış açar.
+local mpv = require("nvgui.mpv")
+local prev_autoplay = mpv.get_config().autoplay_next
+gui.setup({ mpv = { autoplay_next = true } })
+vim.fn.writefile({ "film" }, "01.mkv")
+vim.fn.writefile({ "film" }, "02.mkv")
+s:close()
+s = assert(video.open({ "01.mkv" }, { backend = "ffmpeg" }))
+ready()
+send("info", info)
+vim.cmd("tabnew")
+assert(s.paused and s.auto_paused)
+local before_auto = #sent
+send("ended", true)
+local opened_next = false
+for i = before_auto + 1, #sent do
+  if sent[i].cmd and sent[i].cmd.open and sent[i].cmd.open.path == dir .. "/02.mkv" then
+    opened_next = true
+  end
+end
+assert(opened_next and s.paused and s.auto_paused and cmd().pause == true)
+vim.cmd("tabclose")
+assert(not s.paused and not s.auto_paused)
+gui.setup({ mpv = { autoplay_next = prev_autoplay } })
+-- Bulgu 8: ffmpeg oturumu managed işaretlidir; doğrudan ffvideo restart durumu ve izleri korur.
+local lifecycle = require("nvgui.lifecycle")
+assert(lifecycle.get(s.surface.buf).managed == "video oynatıcı")
+assert(gui.restart(s.surface.buf) == false)
+s:close()
+local p2 = require("nvgui.ffvideo").new({ name = "restart-test", placement = "split" })
+local function send_p2(kind, value, id, seq)
+  local last = sent[#sent] or {}
+  assert(gui._on_message(p2.surface.buf, vim.json.encode({
+    v = 1, id = id or last.id, seq = seq or last.seq, kind = kind, value = value,
+  })))
+end
+local before_empty = #sent
+assert(lifecycle.restart(p2.surface.buf))
+assert(p2.state == "baslatiliyor" and #sent == before_empty)
+send_p2("ready", 456, 0, 0)
+assert(p2.state == "calisiyor" and #sent == before_empty)
+assert(p2:command({ "loadfile", dir .. "/a.mkv", "replace" }))
+send_p2("info", info)
+assert(p2:set("aid", 2) and p2:set("sid", 1) and p2:set("pause", true))
+local before_restart = #sent
+assert(lifecycle.restart(p2.surface.buf))
+assert(p2.state == "baslatiliyor" and #sent == before_restart)
+send_p2("ready", 789, 0, 0)
+assert(p2.state == "calisiyor")
+local after_ready = {}
+for i = before_restart + 1, #sent do after_ready[#after_ready + 1] = sent[i] end
+assert(#after_ready == 1 and after_ready[1].cmd.open and after_ready[1].cmd.open.pause == true)
+local before_info = #sent
+send_p2("info", info)
+assert(p2.props.aid == 2 and p2.props.sid == 1 and p2.props["sub-visibility"] == true)
+local got_audio, got_sub = false, false
+for i = before_info + 1, #sent do
+  if sent[i].cmd.audio == 2 then got_audio = true end
+  if sent[i].cmd.subtitle == 1 then got_sub = true end
+end
+assert(got_audio and got_sub)
+p2:close()
+assert(#vim.api.nvim_list_tabpages() == 1)
 vim.api.nvim_set_current_dir(root)
 vim.fn.delete(dir,"rf")
 print("OK: ffvideo komutları, izler, liste, tekrar, geçmiş, kapanış")

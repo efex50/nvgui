@@ -1,5 +1,5 @@
 use crate::{
-    audio::{Audio, Clock},
+    audio::{Audio, AudioError, Clock},
     media::{Decoder, Info, Options, Picture, Probe},
     protocol::{self, Command, Request},
 };
@@ -99,15 +99,19 @@ struct Movie {
     running: bool,
     ended: bool,
     back: Option<f64>,
+    forward: Option<f64>,
     previous: Option<Picture>,
     last_pts: f64,
     drops: u64,
     report: Instant,
     opened: Instant,
+    hw_ok: bool,
+    hw_warn: bool,
 }
 #[derive(Default)]
 struct Sound {
     sink: usize,
+    disabled: bool,
     warned: bool,
 }
 
@@ -154,11 +158,14 @@ impl Movie {
             running: false,
             ended: false,
             back: None,
+            forward: None,
             previous: None,
             last_pts: pos,
             drops: 0,
             report: opened,
             opened,
+            hw_ok: false,
+            hw_warn: false,
         })
     }
     fn emit(&self, c: &mut CanvasClient, kind: &str, value: Value) -> Result<()> {
@@ -176,6 +183,7 @@ impl Movie {
         self.audio = None;
         self.running = false;
         self.back = None;
+        self.forward = None;
         self.previous = None;
         self.replacement = None;
         self.clock.reset(pos);
@@ -206,7 +214,14 @@ impl Movie {
                 self.clock.paused = p;
                 self.audio = None;
                 self.running = false;
-                self.clock.reset(now);
+                if !p && self.back.is_some() {
+                    self.schedule(self.last_pts, Duration::ZERO);
+                } else {
+                    if !p {
+                        self.forward = None;
+                    }
+                    self.clock.reset(now);
+                }
             }
             Command::Seek { pos, relative } => {
                 let limit = if self.info.duration > 0. {
@@ -223,13 +238,20 @@ impl Movie {
                 self.clock.paused = true;
                 self.audio = None;
                 self.running = false;
-                if self.restart.is_none() && self.info.video && !self.info.cover {
+                if self.info.video && !self.info.cover {
                     if dir < 0 {
-                        self.schedule((self.last_pts - 0.5).max(0.), Duration::ZERO);
-                        self.back = Some(self.last_pts);
-                    } else if self.decoder.is_some() {
-                        self.first = true;
-                        self.ended = false;
+                        if self.restart.is_none() || self.forward.is_some() {
+                            self.schedule((self.last_pts - 0.5).max(0.), Duration::ZERO);
+                            self.back = Some(self.last_pts);
+                        }
+                    } else if dir > 0 {
+                        if self.back.is_some() {
+                            self.schedule(self.last_pts, Duration::ZERO);
+                            self.forward = Some(self.last_pts);
+                        } else if self.restart.is_none() && self.decoder.is_some() {
+                            self.first = true;
+                            self.ended = false;
+                        }
                     }
                 }
             }
@@ -272,7 +294,7 @@ impl Movie {
     fn start_sound(&mut self, sound: &mut Sound, c: &mut CanvasClient) -> Result<()> {
         self.clock.reset(self.clock.pos);
         self.running = true;
-        if self.aid == 0 || self.info.audio == 0 || sound.warned {
+        if self.aid == 0 || self.info.audio == 0 || sound.disabled {
             return Ok(());
         }
         match Audio::start(
@@ -284,10 +306,16 @@ impl Movie {
             &mut sound.sink,
         ) {
             Ok(a) => self.audio = Some(a),
-            Err(e) => {
+            Err(AudioError::Output(e)) => {
                 eprintln!("Ses açılamadı: {e}");
-                sound.warned = true;
-                self.emit(c, "warning", json!("Ses çıkışı yok, sessiz oynatılıyor"))?;
+                sound.disabled = true;
+                if !sound.warned {
+                    sound.warned = true;
+                    self.emit(c, "warning", json!("Ses çıkışı yok, sessiz oynatılıyor"))?;
+                }
+            }
+            Err(AudioError::Media(e)) => {
+                eprintln!("Ses akışı açılamadı: {e}");
             }
         }
         Ok(())
@@ -325,13 +353,17 @@ impl Movie {
             } else {
                 for _ in 0..8 {
                     match dec.rx.try_recv() {
-                        Ok(frame) => {
-                            let frame = frame?;
+                        Ok(Ok(frame)) => {
                             if frame.pts + 0.00001 < self.last_pts {
                                 continue;
                             }
                             self.next = Some(frame);
                             self.decoder = self.replacement.take();
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            eprintln!("Yeni çözünürlük okunamadı: {e}");
+                            self.replacement = None;
                             break;
                         }
                         Err(TryRecvError::Empty) => break,
@@ -345,6 +377,57 @@ impl Movie {
             }
         }
         Ok(None)
+    }
+    fn handle_decoder_stop(
+        &mut self,
+        screen: &mut Screen,
+        c: &mut CanvasClient,
+        size: Size,
+        read_err: bool,
+    ) -> Result<bool> {
+        let Some(dec) = self.decoder.as_mut() else {
+            return Ok(false);
+        };
+        if self.probe.is_some() && (!self.options.hw || dec.no_video()) {
+            return Ok(true);
+        }
+        let failed = read_err || dec.jobs.failed()?;
+        self.decoder = None;
+        if self.first || failed {
+            if self.first && (self.clock.pos > 0. || self.forward.is_some()) && !failed {
+                self.first = false;
+                self.back = None;
+                self.forward = None;
+                if let Some(prev) = self.previous.take() {
+                    self.clock.reset(prev.pts);
+                    self.last_pts = prev.pts;
+                    screen.show(prev);
+                    self.position(c)?;
+                }
+                return Ok(false);
+            }
+            if self.options.sub.take().is_some() {
+                self.emit(c, "warning", json!("Altyazı açılamadı"))?;
+            } else if self.hw_ok && self.options.hdr {
+                self.options.hdr = false;
+                self.emit(c, "warning", json!("HDR ton eşleme kullanılamıyor"))?;
+            } else if self.options.hw {
+                self.options.hw = false;
+                if self.probe.is_some() {
+                    self.hw_warn = true;
+                } else {
+                    self.emit(c, "warning", json!("Yazılımsal çözücüye geçildi"))?;
+                }
+            } else if self.options.hdr {
+                self.options.hdr = false;
+                self.emit(c, "warning", json!("HDR ton eşleme kullanılamıyor"))?;
+            } else {
+                anyhow::bail!("görüntü çözülemedi");
+            }
+            self.decode(size, self.clock.pos)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
     fn tick(
         &mut self,
@@ -366,6 +449,7 @@ impl Movie {
                     if !self.info.video {
                         self.decoder = None;
                         self.first = false;
+                        self.hw_warn = false;
                         screen.show(Picture {
                             recycle: None,
                             pts: 0.,
@@ -399,12 +483,18 @@ impl Movie {
                         self.clock.reset(self.clock.pos);
                         None
                     }
-                    Err(e) => {
+                    Err(AudioError::Output(e)) => {
                         eprintln!("Ses çıkışı: {e}");
                         self.audio = None;
                         sound.sink += 1;
                         self.start_sound(sound, c)?;
                         Some(0.)
+                    }
+                    Err(AudioError::Media(e)) => {
+                        eprintln!("Ses akışı: {e}");
+                        self.audio = None;
+                        self.clock.reset(self.clock.pos);
+                        None
                     }
                 },
                 None => None,
@@ -413,60 +503,37 @@ impl Movie {
         }
         if self.first || (!self.clock.paused && !self.ended) {
             for _ in 0..8 {
-                let Some(dec) = &mut self.decoder else { break };
+                if self.decoder.is_none() {
+                    break;
+                }
                 if self.next.is_none() {
-                    match dec.rx.try_recv() {
-                        Ok(frame) => self.next = Some(frame?),
-                        Err(TryRecvError::Empty) => {
-                            if self.first && self.options.hw && dec.started.elapsed() > MS * 500 {
-                                self.options.hw = false;
-                                self.decode(size, self.clock.pos)?;
+                    let recv = self.decoder.as_ref().map(|dec| dec.rx.try_recv());
+                    match recv {
+                        Some(Ok(Ok(frame))) => self.next = Some(frame),
+                        Some(Ok(Err(e))) => {
+                            eprintln!("Kare okunamadı: {e}");
+                            if self.handle_decoder_stop(screen, c, size, true)? {
                                 return Ok(Some(MS * 3));
                             }
-                            ensure!(
-                                !self.first || dec.started.elapsed() < Duration::from_secs(15),
-                                "ilk kare zaman aşımı"
-                            );
+                            break;
+                        }
+                        Some(Err(TryRecvError::Empty)) => {
+                            let limit = Duration::from_secs(15);
+                            let timed_out = self
+                                .decoder
+                                .as_ref()
+                                .is_some_and(|d| d.started.elapsed() >= limit);
+                            ensure!(!self.first || !timed_out, "ilk kare zaman aşımı");
                             wait = Some(MS * 3);
                             break;
                         }
-                        Err(TryRecvError::Disconnected) => {
-                            if self.probe.is_some() && !self.options.hw {
-                                return Ok(Some(MS * 3));
-                            }
-                            let failed = dec.jobs.failed()?;
-                            self.decoder = None;
-                            if self.first || failed {
-                                if self.options.hw {
-                                    self.options.hw = false;
-                                    self.emit(c, "warning", json!("Yazılımsal çözücüye geçildi"))?;
-                                } else if self.options.hdr {
-                                    self.options.hdr = false;
-                                    self.emit(
-                                        c,
-                                        "warning",
-                                        json!("HDR ton eşleme kullanılamıyor"),
-                                    )?;
-                                } else if self.options.sub.take().is_some() {
-                                    self.emit(c, "warning", json!("Altyazı açılamadı"))?;
-                                } else if self.first && self.clock.pos > 0. && !failed {
-                                    self.first = false;
-                                    self.back = None;
-                                    if let Some(prev) = self.previous.take() {
-                                        self.clock.reset(prev.pts);
-                                        self.last_pts = prev.pts;
-                                        screen.show(prev);
-                                        self.position(c)?;
-                                    }
-                                    break;
-                                } else {
-                                    anyhow::bail!("görüntü çözülemedi");
-                                }
-                                self.decode(size, self.clock.pos)?;
+                        Some(Err(TryRecvError::Disconnected)) => {
+                            if self.handle_decoder_stop(screen, c, size, false)? {
                                 return Ok(Some(MS * 3));
                             }
                             break;
                         }
+                        None => break,
                     }
                 }
                 let Some(mut picture) = self.next.take() else {
@@ -491,21 +558,37 @@ impl Movie {
                         picture = prev;
                     }
                 }
+                if let Some(target) = self.forward {
+                    if picture.pts <= target + 0.00001 {
+                        wait = Some(MS);
+                        continue;
+                    }
+                    self.forward = None;
+                }
                 let delay = self.clock.delay(picture.pts);
                 if !self.first && delay > 0.001 {
                     self.next = Some(picture);
                     wait = Some(Duration::from_secs_f64(delay.min(0.05)));
                     break;
                 }
-                if !self.first
-                    && delay < -0.040
-                    && !self.info.cover
-                    && let Ok(next) = dec.rx.try_recv()
-                {
-                    self.next = Some(next?);
-                    if self.next.as_ref().is_some_and(|p| p.pts <= self.clock.pos) {
-                        self.drops += 1;
-                        continue;
+                if !self.first && delay < -0.040 && !self.info.cover {
+                    let peek = self.decoder.as_ref().map(|dec| dec.rx.try_recv());
+                    match peek {
+                        Some(Ok(Ok(next))) => {
+                            self.next = Some(next);
+                            if self.next.as_ref().is_some_and(|p| p.pts <= self.clock.pos) {
+                                self.drops += 1;
+                                continue;
+                            }
+                        }
+                        Some(Ok(Err(e))) => {
+                            eprintln!("Sonraki kare okunamadı: {e}");
+                            if self.handle_decoder_stop(screen, c, size, true)? {
+                                return Ok(Some(MS * 3));
+                            }
+                            break;
+                        }
+                        Some(Err(TryRecvError::Empty | TryRecvError::Disconnected)) | None => {}
                     }
                 }
                 self.last_pts = picture.pts;
@@ -518,6 +601,12 @@ impl Movie {
                 screen.show(picture);
                 if self.first {
                     self.first = false;
+                    if self.options.hw {
+                        self.hw_ok = true;
+                    }
+                    if std::mem::take(&mut self.hw_warn) {
+                        self.emit(c, "warning", json!("Yazılımsal çözücüye geçildi"))?;
+                    }
                     screen.present(c)?;
                     self.position(c)?;
                     if self.clock.paused || self.ended {
@@ -623,6 +712,10 @@ fn live(hw: bool) -> Result<()> {
                     id = r.id;
                     let seq = r.seq;
                     movie = None;
+                    if sound.disabled {
+                        sound.disabled = false;
+                        sound.sink = 0;
+                    }
                     match Movie::open(r, screen.size, hw) {
                         Ok(m) => movie = Some(m),
                         Err(e) => {
