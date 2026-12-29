@@ -18,7 +18,8 @@ wait_for 10 python3 "$E2E_DIR/nvim_rpc.py" "$SOCK" wait_lua "
 local l = require('nvgui').list()
 return #l == 2 and l[1].state == 'Ready' and l[2].state == 'Ready'
 "
-sleep 1.0
+# Bekleyen mpv 1,5 sn sonra bir kez açılır; ölçülen, ondan sonraki boşluk.
+sleep 5
 shot idle
 
 stat_ticks() {
