@@ -12,6 +12,9 @@ local DIR_MODE = tonumber("700", 8)
 local BAR_WIDTH = 16
 
 local active_session = nil
+-- Arkada bekleyen boş mpv oturumu; sıradaki video buna yüklenir.
+local spare = nil
+local prewarm_soon
 
 local function notify_err(msg)
   vim.notify("nvgui video: " .. msg, vim.log.levels.ERROR)
@@ -330,6 +333,10 @@ local function cleanup_session(session)
   session.closed = true
   if active_session == session then
     active_session = nil
+    prewarm_soon(500)
+  end
+  if spare == session then
+    spare = nil
   end
   if session.augroup then
     pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
@@ -571,6 +578,7 @@ local function spawn_surface_for_session(session, argv, on_exit)
       argv = argv,
       name = session.name,
       placement = placement,
+      hidden = session.hidden,
     })
   end)
 
@@ -588,8 +596,10 @@ local function spawn_surface_for_session(session, argv, on_exit)
   session.surface = surface
   require("nvgui.lifecycle").get(surface.buf).managed = "video oynatıcı"
   install_keymaps(session, surface.buf)
-  install_autocmds(session)
-  apply_winbar(session)
+  if not session.hidden then
+    install_autocmds(session)
+    apply_winbar(session)
+  end
 
   surface:on("exit", function(_, info)
     if session.surface == surface and not session.closed and not session.restarting then
@@ -661,14 +671,27 @@ function M.open(items, opts)
     return active_session
   end
 
-  local name = is_url(targets[1]) and (targets[1]:match("([^/]+)$") or "video")
-    or vim.fn.fnamemodify(targets[1], ":t")
+  local reused = backend == "mpv" and M._take_spare(opts, targets)
+  if reused then
+    return reused
+  end
+  return M._start(targets, opts, backend, config)
+end
+
+local function display_name(target)
+  return is_url(target) and (target:match("([^/]+)$") or "video") or vim.fn.fnamemodify(target, ":t")
+end
+
+--- Yeni oynatıcı başlatır. `opts.hidden`: dosyasız, arkada bekleyen oturum.
+function M._start(targets, opts, backend, config)
+  local name = opts.hidden and "mpv" or display_name(targets[1])
 
   local session = {
     backend = backend,
     name = name,
     path = targets[1],
     placement = opts.placement or "split",
+    hidden = opts.hidden,
     pause_hidden_override = opts.pause_hidden,
     surface = nil,
     player = nil,
@@ -709,7 +732,7 @@ function M.open(items, opts)
     return spawn_surface_for_session(session, argv, on_exit)
   end
 
-  local initial_files = opts.launcher == nil and targets or nil
+  local initial_files = opts.launcher == nil and not opts.hidden and targets or nil
 
   local factory = backend == "ffmpeg" and require("nvgui.ffvideo") or mpv
   local ok, p_or_err = pcall(factory.new, {
@@ -737,7 +760,15 @@ function M.open(items, opts)
   local p = p_or_err
   session.player = p
   session.mpv_state = p.state
-  active_session = session
+  if session.hidden then
+    p:on("state", function(state)
+      if session.hidden and state == "durdu" then
+        cleanup_session(session)
+      end
+    end)
+  else
+    active_session = session
+  end
 
   if backend == "ffmpeg" then
     p:on("exit", function()
@@ -859,7 +890,7 @@ function M.open(items, opts)
     apply_winbar(session)
   end)
 
-  if not initial_files then
+  if not initial_files and not session.hidden then
     for i = 1, #targets do
       local flag = (i == 1) and "replace" or "append"
       p:command({ "loadfile", targets[i], flag })
@@ -873,6 +904,84 @@ function M.open(items, opts)
   end
   apply_winbar(session)
   return session
+end
+
+local function spare_key()
+  local cfg = mpv.get_config()
+  return vim.inspect({ cfg.cmd, cfg.args, cfg.volume, watch_later_dir() })
+end
+
+--- Bekleyen mpv'yi istenen dosyalarla gösterir; uygun değilse nil.
+function M._take_spare(opts, targets)
+  local session = spare
+  if not session then
+    return nil
+  end
+  local plain = not (opts.launcher or opts.surface or opts.cmd or opts.args or opts.volume or opts.watch_later_dir)
+  if not plain then
+    return nil
+  end
+  local buf = session.surface.buf
+  if session.key ~= spare_key() or session.mpv_state == "durdu" or not vim.api.nvim_buf_is_valid(buf) then
+    cleanup_session(session)
+    return nil
+  end
+  spare = nil
+  session.hidden = nil
+  session.name = display_name(targets[1])
+  session.path = targets[1]
+  session.placement = opts.placement or "split"
+  session.pause_hidden_override = opts.pause_hidden
+  active_session = session
+  for i = 1, #targets do
+    session.player:command({ "loadfile", targets[i], i == 1 and "replace" or "append" })
+  end
+  local lifecycle = require("nvgui.lifecycle")
+  lifecycle.reveal(buf, session.name)
+  local placed, win = pcall(lifecycle.place, buf, session.placement)
+  if not placed then
+    cleanup_session(session)
+    error(win, 0)
+  end
+  session.surface.name, session.surface.win = session.name, win
+  sync.sync_wins()
+  install_autocmds(session)
+  apply_winbar(session)
+  return session
+end
+
+local function prewarm()
+  local cfg = mpv.get_config()
+  if not cfg.prewarm or spare or active_session or not sync.is_attached() then
+    return
+  end
+  local config = require("nvgui").get_config().video
+  if config.backend ~= "mpv" or vim.fn.executable(cfg.cmd) ~= 1 then
+    return
+  end
+  local session = M._start({}, { hidden = true }, "mpv", config)
+  if session and not session.closed then
+    session.key = spare_key()
+    spare = session
+  end
+end
+
+prewarm_soon = function(delay)
+  vim.defer_fn(function()
+    if vim.v.exiting == vim.NIL then
+      pcall(prewarm)
+    end
+  end, delay)
+end
+
+--- Eski GUI'nin beklettiği süreç onunla kapanmıştır.
+function M._on_attach()
+  if spare then
+    cleanup_session(spare)
+  end
+  if mpv.get_config().prewarm then
+    prewarm_soon(1500)
+  end
 end
 
 function M.current()

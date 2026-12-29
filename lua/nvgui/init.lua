@@ -59,6 +59,7 @@ local config = {
     cmd = "mpv",
     args = {},
     pause_hidden = true,
+    prewarm = true,
     volume = nil,
     autoplay_next = false,
   },
@@ -253,6 +254,9 @@ function M.setup(opts)
     if opts.mpv.pause_hidden ~= nil then
       config.mpv.pause_hidden = opts.mpv.pause_hidden == true
     end
+    if opts.mpv.prewarm ~= nil then
+      config.mpv.prewarm = opts.mpv.prewarm == true
+    end
     if opts.mpv.autoplay_next ~= nil then
       config.mpv.autoplay_next = opts.mpv.autoplay_next == true
     end
@@ -295,6 +299,9 @@ function M._attach(chan, caps)
   gui.on_attach()
   vim.schedule(image._on_attach)
   vim.schedule(pdf._on_attach)
+  vim.schedule(function()
+    require("nvgui.video")._on_attach()
+  end)
   vim.schedule(function()
     require("nvgui.markdown")._on_attach()
   end)
