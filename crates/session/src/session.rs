@@ -126,6 +126,8 @@ struct CanvasMeta {
     pointer_local: Option<Point>,
     drag: bool,
     pointer: Option<Point>,
+    /// Basış üreticiye gitti; bırakışta yeniden gönderilmesin.
+    press_sent: bool,
     buf: BufId,
     proc: Option<CanvasProcess>,
     connected: bool,
@@ -1057,8 +1059,11 @@ impl Session {
     /// grafik UI ayrılır; RPC bağlantısı ve uygulamalar yaşar.
     fn yield_to_foreign_ui(&mut self) {
         tracing::info!(uis = ?self.foreign_uis, "oturumu terminal devraldı");
-        let routes = self.router.set_mode(InputMode::Neovim);
+        // Basılı tuş ve sürükleme takılı kalmasın: bırakma olayı artık bize gelmeyecek.
+        let mut routes = self.router.handle(&PlatformEvent::Focus(false), None);
+        routes.extend(self.router.set_mode(InputMode::Neovim));
         self.apply_routes(routes);
+        self.canvas_drag_win = None;
         if self.ui_attached {
             self.ui_attached = false;
             if let Some(nvim) = &self.nvim {
@@ -1243,6 +1248,7 @@ impl Session {
                 pointer_local: None,
                 drag: false,
                 pointer: None,
+                press_sent: false,
                 buf,
                 proc: Some(proc),
                 connected: false,
@@ -2392,6 +2398,10 @@ impl Session {
                     {
                         self.send_canvas_pointer(target.owner, "end", Some((target, local)));
                     }
+                    if let Some(meta) = self.canvas_meta.get_mut(&target.owner) {
+                        meta.pointer = None;
+                        meta.press_sent = false;
+                    }
                     if let Some(win) = self.canvas_drag_win.take() {
                         let vp = self.logical_viewport(target.owner, win);
                         self.notify_lua_viewport(win, vp.scroll.x, vp.scroll.y, vp.zoom);
@@ -2404,10 +2414,10 @@ impl Session {
                 } => {
                     // Sürüklemeli canvas'ta sol basış zaten iletildi.
                     let sent = button == BTN_LEFT
-                        && self
-                            .canvas_meta
-                            .get(&target.owner)
-                            .is_some_and(|m| m.pointer.is_some());
+                        && self.canvas_meta.get_mut(&target.owner).is_some_and(|m| {
+                            m.pointer = None;
+                            std::mem::take(&mut m.press_sent)
+                        });
                     if !sent {
                         self.handle_canvas_click(target, local, button);
                     }
@@ -2558,6 +2568,7 @@ impl Session {
             )
             .filter(|h| h.target == InputTarget::Image(target))
             .map(|h| h.local);
+            meta.press_sent = meta.pointer.is_some();
             if let Some(local) = meta.pointer {
                 self.handle_canvas_click(target, local, BTN_LEFT);
             }
@@ -2585,13 +2596,20 @@ impl Session {
     }
 
     fn handle_canvas_drag(&mut self, target: ImageKey, delta: Point) {
+        // Üretici kendi ölçeklediği içerikte kaydırma zaten ekran pikselidir.
+        let scale = match (self.canvas_meta.get(&target.owner), self.canvas_drag_win) {
+            (Some(meta), Some(win)) if meta.content_size.is_none() => {
+                self.logical_viewport(target.owner, win).zoom
+            }
+            _ => 1.0,
+        };
         if let Some(local) = self
             .canvas_meta
             .get_mut(&target.owner)
             .and_then(|m| m.pointer_local.as_mut())
         {
-            local.x += delta.x;
-            local.y += delta.y;
+            local.x += delta.x / scale;
+            local.y += delta.y / scale;
             let p = *local;
             self.send_canvas_pointer(target.owner, "move", Some((target, p)));
             return;
@@ -2602,8 +2620,8 @@ impl Session {
             .get_mut(&target.owner)
             .and_then(|m| m.pointer.as_mut())
         {
-            point.x += delta.x;
-            point.y += delta.y;
+            point.x += delta.x / scale;
+            point.y += delta.y / scale;
             let local = *point;
             self.handle_canvas_click(target, local, 0);
             return;
@@ -2617,12 +2635,6 @@ impl Session {
         };
         let buf = meta.buf;
         let vp = self.logical_viewport(sref, win);
-        // Üretici kendi ölçeklediği içerikte kaydırma zaten ekran pikselidir.
-        let scale = if meta.content_size.is_some() {
-            1.0
-        } else {
-            vp.zoom
-        };
         let moved = ViewportState::new(
             Point {
                 x: vp.scroll.x - delta.x / scale,

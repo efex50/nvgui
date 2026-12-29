@@ -75,28 +75,31 @@ impl State {
 
     /// Değişen piksellerin, iki görüntünün birleşim alanına yüzdesi.
     pub fn percent(&self) -> f64 {
-        let (w, h) = self.canvas();
-        let (mut changed, mut total) = (0u64, 0u64);
-        for y in 0..i64::from(h) {
-            for x in 0..i64::from(w) {
-                match (at(self.a.as_ref(), x, y), at(self.b.as_ref(), x, y)) {
-                    (Some(a), Some(b)) => {
-                        total += 1;
-                        changed += u64::from(differs(a, b, self.threshold));
-                    }
+        let (Some(a), Some(b)) = (self.a.as_ref(), self.b.as_ref()) else {
+            let only = self.a.as_ref().or(self.b.as_ref());
+            let area = only.map_or(0u64, |i| u64::from(i.width) * u64::from(i.height));
+            return if area == 0 { 0.0 } else { 100.0 };
+        };
+        let (ow, oh) = (a.width.min(b.width), a.height.min(b.height));
+        let area_a = u64::from(a.width) * u64::from(a.height);
+        let area_b = u64::from(b.width) * u64::from(b.height);
+        let overlap = u64::from(ow) * u64::from(oh);
+        // Taşan alan bütünüyle değişmiş sayılır; yalnız kesişim taranır.
+        let total = area_a + (area_b - overlap);
+        if total == 0 {
+            return 0.0;
+        }
+        let mut changed = total - overlap;
+        for y in 0..i64::from(oh) {
+            for x in 0..i64::from(ow) {
+                match (at(Some(a), x, y), at(Some(b), x, y)) {
+                    (Some(pa), Some(pb)) => changed += u64::from(differs(pa, pb, self.threshold)),
                     (None, None) => {}
-                    _ => {
-                        total += 1;
-                        changed += 1;
-                    }
+                    _ => changed += 1,
                 }
             }
         }
-        if total == 0 {
-            0.0
-        } else {
-            changed as f64 * 100.0 / total as f64
-        }
+        changed as f64 * 100.0 / total as f64
     }
 
     fn pane_width(&self, w: u32) -> u32 {
@@ -368,5 +371,51 @@ mod tests {
             .count();
         assert!(white > 100, "{white}");
         assert!((s.percent() - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn percent_cross_shapes_fast() {
+        let mut s = State::new();
+        s.a = Some(solid(65536, 1, [10, 20, 30, 255]));
+        s.b = Some(solid(1, 65536, [10, 20, 30, 255]));
+        let expected = 131_070.0 * 100.0 / 131_071.0;
+        assert!((s.percent() - expected).abs() < 1e-9);
+        s.b = Some(solid(1, 65536, [200, 20, 30, 255]));
+        assert!((s.percent() - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn percent_missing_and_empty_sides() {
+        let mut s = State::new();
+        assert_eq!(s.percent(), 0.0);
+        s.a = Some(solid(0, 0, [0, 0, 0, 255]));
+        assert_eq!(s.percent(), 0.0);
+        s.a = Some(solid(2, 3, [10, 20, 30, 255]));
+        assert_eq!(s.percent(), 100.0);
+        s.a = None;
+        s.b = Some(solid(2, 3, [10, 20, 30, 255]));
+        assert_eq!(s.percent(), 100.0);
+        s.a = Some(solid(0, 5, [0, 0, 0, 255]));
+        s.b = Some(solid(5, 0, [0, 0, 0, 255]));
+        assert_eq!(s.percent(), 0.0);
+    }
+
+    #[test]
+    fn percent_partial_overlap() {
+        let mut s = State::new();
+        s.a = Some(solid(4, 4, [10, 10, 10, 255]));
+        s.b = Some(solid(2, 6, [10, 10, 10, 255]));
+        assert!((s.percent() - 60.0).abs() < 1e-9);
+        let mut data = solid(2, 6, [10, 10, 10, 255]).pixels.to_vec();
+        data[0] = 200;
+        data[(3 * 2 + 1) * 4] = 200;
+        s.b = Some(RasterImage {
+            width: 2,
+            height: 6,
+            pixels: data.into(),
+        });
+        assert!((s.percent() - 70.0).abs() < 1e-9);
+        std::mem::swap(&mut s.a, &mut s.b);
+        assert!((s.percent() - 70.0).abs() < 1e-9);
     }
 }

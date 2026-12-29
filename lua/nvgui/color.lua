@@ -37,6 +37,12 @@ function M.pick()
     if api.nvim_buf_is_valid(source) then api.nvim_buf_del_extmark(source, ns, mark) end
   end, source)
   panel.drag(cv, true)
+  local alpha_notified = false
+  local function notify_alpha_locked()
+    if alpha_notified then return end
+    alpha_notified = true
+    vim.notify("nvgui renk: 0xRRGGBB biçiminde alfa desteklenmez", vim.log.levels.INFO)
+  end
   local function update()
     if not api.nvim_win_is_valid(win) then return end
     vim.wo[win][0].winbar = " " .. token.format(c):gsub("%%", "%%%%")
@@ -49,10 +55,25 @@ function M.pick()
     if type(u) ~= "number" or type(v) ~= "number" or not (u >= 0 and u <= 1 and v >= 0 and v <= 1) then return end
     if z == 1 then c[2], c[3] = u, v
     elseif z == 2 then c[1] = u
-    elseif z == 3 then c[4] = u
+    elseif z == 3 then
+      if token.alpha_locked then
+        c[4] = 1
+        if math.abs(u - 1) > 1e-4 then notify_alpha_locked() end
+      else
+        c[4] = u
+      end
     else return end
     update()
   end)
+  -- Canvas passthrough ve pan/zoom/kaydırma tuşlarını devre dışı bırak.
+  for _, key in ipairs({
+    "i", "gg", "G", "<Home>", "<End>", "<Left>", "<Right>", "<Up>", "<Down>",
+    "<C-d>", "<C-u>", "<C-f>", "<C-b>", "<PageUp>", "<PageDown>",
+    "+", "-", "=", "0",
+    "<ScrollWheelUp>", "<ScrollWheelDown>", "<ScrollWheelLeft>", "<ScrollWheelRight>",
+  }) do
+    map(key, function() end)
+  end
   for key, step in pairs({
     h = {2,-1}, l = {2,1}, j = {3,-1}, k = {3,1},
     H = {2,-16}, L = {2,16}, J = {3,-16}, K = {3,16},
@@ -60,6 +81,11 @@ function M.pick()
   }) do
     map(key, function()
       local i = step[1]
+      if i == 4 and token.alpha_locked then
+        c[4] = 1
+        notify_alpha_locked()
+        return
+      end
       local n = c[i] + step[2] * vim.v.count1 / (i == 1 and 360 or 255)
       c[i] = i == 1 and n % 1 or math.max(0, math.min(1, n))
       update()

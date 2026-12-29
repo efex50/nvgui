@@ -166,6 +166,18 @@ impl Outbox {
             self.pending_viewport = Some(vp);
             return Ok(());
         }
+        // Ardışık fare hareketlerini (`button: 0`) sıra bozmadan birleştir.
+        if let Outgoing::Click { u, v, button: 0 } = msg
+            && let Some(Outgoing::Click {
+                u: last_u,
+                v: last_v,
+                button: 0,
+            }) = self.items.back_mut()
+        {
+            *last_u = u;
+            *last_v = v;
+            return Ok(());
+        }
         let is_close = matches!(msg, Outgoing::Closed);
         let size = msg.approx_bytes();
         if self.items.len() >= MAX_OUTBOX_ITEMS
@@ -1909,5 +1921,113 @@ mod tests {
         .unwrap();
         wire::send_frame(&c, &stale, &[]).unwrap();
         assert!(wait_failed(&server, surf, Duration::from_secs(2)).contains("seq"));
+    }
+
+    #[test]
+    fn outbox_coalesces_consecutive_motion_clicks() {
+        let mut outbox = Outbox::new();
+        outbox.set_welcome(Outgoing::Welcome {
+            version: PROTOCOL_VERSION,
+            surface: sref(70, 1),
+        });
+        let _ = outbox.pop_next();
+
+        for i in 0..320u32 {
+            outbox
+                .push(Outgoing::Click {
+                    u: i as f32,
+                    v: (i * 2) as f32,
+                    button: 0,
+                })
+                .unwrap();
+        }
+        assert_eq!(outbox.items.len(), 1);
+        assert_eq!(outbox.queued_bytes, 64);
+        match outbox.pop_next() {
+            Some(Outgoing::Click { u, v, button }) => {
+                assert_eq!(button, 0);
+                assert_eq!(u, 319.0);
+                assert_eq!(v, 638.0);
+            }
+            _ => panic!("beklenen birleşmiş hareket tıklaması"),
+        }
+        assert!(outbox.pop_next().is_none());
+        assert_eq!(outbox.queued_bytes, 0);
+    }
+
+    #[test]
+    fn outbox_preserves_nonzero_clicks_and_order() {
+        let mut outbox = Outbox::new();
+        outbox.set_welcome(Outgoing::Welcome {
+            version: PROTOCOL_VERSION,
+            surface: sref(71, 1),
+        });
+        let _ = outbox.pop_next();
+
+        for msg in [
+            Outgoing::Click {
+                u: 0.1,
+                v: 0.2,
+                button: 0,
+            },
+            Outgoing::Click {
+                u: 0.3,
+                v: 0.4,
+                button: 0,
+            },
+            Outgoing::Click {
+                u: 0.5,
+                v: 0.6,
+                button: 1,
+            },
+            Outgoing::Click {
+                u: 0.7,
+                v: 0.8,
+                button: 1,
+            },
+            Outgoing::Click {
+                u: 0.9,
+                v: 1.0,
+                button: 0,
+            },
+            Outgoing::Message(vec![42]),
+            Outgoing::Click {
+                u: 1.1,
+                v: 1.2,
+                button: 0,
+            },
+            Outgoing::Click {
+                u: 1.3,
+                v: 1.4,
+                button: 2,
+            },
+        ] {
+            outbox.push(msg).unwrap();
+        }
+
+        let mut got = Vec::new();
+        while let Some(msg) = outbox.pop_next() {
+            match msg {
+                Outgoing::Click { u, v, button } => got.push((u, v, button)),
+                Outgoing::Message(data) => {
+                    assert_eq!(data, vec![42]);
+                    got.push((-1.0, -1.0, u32::MAX));
+                }
+                _ => panic!("beklenmeyen giden mesaj"),
+            }
+        }
+        assert_eq!(
+            got,
+            vec![
+                (0.3, 0.4, 0),
+                (0.5, 0.6, 1),
+                (0.7, 0.8, 1),
+                (0.9, 1.0, 0),
+                (-1.0, -1.0, u32::MAX),
+                (1.1, 1.2, 0),
+                (1.3, 1.4, 2),
+            ]
+        );
+        assert_eq!(outbox.queued_bytes, 0);
     }
 }

@@ -39,7 +39,7 @@ local class = {
 package.loaded["fzf-lua.previewer.builtin"] = { buffer_or_file = class }
 
 -- Sahte oil: kendi önizleme penceresini `previewwindow` + `oil_preview` ile işaretler.
-local oil_calls, oil_entry, oil_hold = 0, nil, nil
+local oil_calls, oil_entry, oil_hold, oil_hook = 0, nil, nil, nil
 local oil = {
   get_cursor_entry = function() return oil_entry end,
   get_current_dir = function() return dir .. "/" end,
@@ -53,6 +53,7 @@ local function oil_window()
 end
 oil.open_preview = function(_, cb)
   oil_calls = oil_calls + 1
+  if oil_hook then return oil_hook(cb) end
   local source = api.nvim_get_current_win()
   local function finish()
     local win = oil_window()
@@ -184,6 +185,44 @@ snacks(files.image)
 api.nvim_win_close(win, true)
 idle("snacks penceresi kapandı")
 
+-- Mpris 3: pencere ve opts yenilenince reset güncel durumu temizler.
+local win1 = scratch_win()
+local win2 = scratch_win()
+local opts1 = { fixbuf = true }
+local opts2 = { fixbuf = true }
+local p2_resets = 0
+local p2 = {
+  win = { win = win1, buf = api.nvim_win_get_buf(win1), opts = opts1 },
+  set_title = function() end,
+  reset = function() p2_resets = p2_resets + 1 end,
+}
+wrapped[1]({ win = win1, preview = p2, item = { file = files.image } })
+assert(opts1.fixbuf == false and p2.nvgui_state.win == win1)
+p2.win = { win = win2, buf = api.nvim_win_get_buf(win2), opts = opts2 }
+wrapped[1]({ win = win2, preview = p2, item = { file = files.pdf } })
+assert(opts1.fixbuf == true, "eski opts1.fixbuf geri gelmeli")
+assert(opts2.fixbuf == false and p2.nvgui_state.win == win2 and p2.nvgui_state.opts == opts2)
+p2:reset()
+assert(p2_resets == 1 and opts2.fixbuf == true, "opts2.fixbuf geri gelmeli")
+assert(p2.nvgui_state == nil and p2.win.buf == api.nvim_win_get_buf(win2))
+assert(not vim.b[api.nvim_win_get_buf(win2)].nvgui, "win2 handle temizlenmeli")
+api.nvim_win_close(win1, true)
+api.nvim_win_close(win2, true)
+idle("snacks mpris 3")
+
+-- Mpris 4: geçersiz ctx.win hata atmadan opts.fixbuf'ı geri yükler.
+local bad_opts = { fixbuf = true }
+local bad_picker = {
+  win = { win = 999999, buf = -1, opts = bad_opts },
+  set_title = function() end,
+  reset = function() end,
+}
+snacks_calls = 0
+local bad_ok, bad_err = pcall(wrapped[1], { win = 999999, preview = bad_picker, item = { file = files.image } })
+assert(bad_ok, "geçersiz win hata attı: " .. tostring(bad_err))
+assert(bad_opts.fixbuf == true, "geçersiz win fixbuf geri gelmedi")
+assert(bad_picker.nvgui_state == nil and snacks_calls == 1)
+
 -- fzf-lua
 win = scratch_win()
 fzf.win.preview_winid = win
@@ -238,6 +277,109 @@ oil_hold = nil
 expect("music", oil_window())
 api.nvim_win_close(oil_window(), true)
 idle("oil penceresi kapandı")
+
+-- Mpris 1: ilk original() uçuşta iken attach(win) eski callback ve next'i iptal eder.
+local function open_oil_win()
+  vim.cmd("rightbelow vsplit")
+  local pw = api.nvim_get_current_win()
+  local pb = api.nvim_create_buf(false, true)
+  vim.bo[pb].bufhidden = "wipe"
+  api.nvim_win_set_buf(pw, pb)
+  vim.wo[pw].previewwindow = true
+  vim.w[pw].oil_preview = true
+  vim.w[pw].oil_source_win = source
+  api.nvim_set_current_win(source)
+  return pw
+end
+local saved_cb, cb1_done, cb2_done
+oil_hook = function(cb) saved_cb = cb end
+oil_entry = { id = 10, name = vim.fs.basename(files.image), type = "file" }
+wrapped[3]({}, function() cb1_done = true end)
+local pw1 = open_oil_win()
+oil_entry = { id = 11, name = vim.fs.basename(files.music), type = "file" }
+wrapped[3]({}, function() cb2_done = true end)
+assert(cb2_done and vim.w[pw1].oil_entry_id == 11)
+saved_cb()
+assert(cb1_done and vim.w[pw1].oil_entry_id == 11, "eski callback yeni önizlemeyi ezmemeli")
+expect("music", pw1)
+api.nvim_win_close(pw1, true)
+idle("oil mpris 1a")
+
+local mid_err
+cb1_done, cb2_done, saved_cb = nil, nil, nil
+oil_entry = { id = 12, name = vim.fs.basename(files.image), type = "file" }
+wrapped[3]({}, function() cb1_done = true end)
+oil_entry = { id = 13, name = vim.fs.basename(files.video), type = "file" }
+wrapped[3]({}, function(e) mid_err = e end)
+local pw2 = open_oil_win()
+oil_entry = { id = 14, name = vim.fs.basename(files.music), type = "file" }
+wrapped[3]({}, function() cb2_done = true end)
+assert(cb2_done and mid_err == "superseded" and vim.w[pw2].oil_entry_id == 14)
+saved_cb()
+assert(cb1_done and vim.w[pw2].oil_entry_id == 14, "eski next yeni önizlemeyi ezmemeli")
+expect("music", pw2)
+api.nvim_win_close(pw2, true)
+oil_hook = nil
+idle("oil mpris 1b")
+
+-- Mpris 2: original() hata atınca pending temizlenir ve ardışık next superseded alır.
+oil_hook = function() error("patladi") end
+oil_entry = { id = 20, name = vim.fs.basename(files.image), type = "file" }
+local oil_ok, oil_err = pcall(wrapped[3], {})
+assert(not oil_ok and tostring(oil_err):find("patladi", 1, true), "hata iletilmeli")
+oil_hook = nil
+oil_calls = 0
+wrapped[3]()
+assert(oil_calls == 1, "hata sonrası pending kilitli kalmamalı")
+expect("image", oil_window())
+api.nvim_win_close(oil_window(), true)
+idle("oil mpris 2a")
+
+oil_hold = {}
+local oil_errs = {}
+oil_entry = { id = 21, name = vim.fs.basename(files.image), type = "file" }
+wrapped[3]({}, function(e) oil_errs.first = e or "ok" end)
+oil_entry = { id = 22, name = vim.fs.basename(files.pdf), type = "file" }
+wrapped[3]({}, function(e) oil_errs.second = e or "ok" end)
+oil_entry = { id = 23, name = vim.fs.basename(files.video), type = "file" }
+wrapped[3]({}, function(e) oil_errs.third = e or "ok" end)
+assert(#oil_hold == 1 and oil_errs.second == "superseded" and oil_errs.third == nil)
+while #oil_hold > 0 do table.remove(oil_hold, 1)() end
+oil_hold = nil
+assert(oil_errs.first == "ok" and oil_errs.third == "ok")
+expect("video", oil_window())
+api.nvim_win_close(oil_window(), true)
+idle("oil mpris 2b")
+
+-- Mpris 2: callback gelmeden kaynak buffer değişimi ve WinClosed pending'i bırakır.
+local dropped_err
+oil_hook = function() end
+oil_entry = { id = 24, name = vim.fs.basename(files.image), type = "file" }
+wrapped[3]()
+oil_entry = { id = 25, name = vim.fs.basename(files.pdf), type = "file" }
+wrapped[3]({}, function(e) dropped_err = e end)
+local src_buf = api.nvim_win_get_buf(source)
+local alt_buf = api.nvim_create_buf(false, true)
+vim.bo[alt_buf].bufhidden = "wipe"
+api.nvim_win_set_buf(source, alt_buf)
+oil_hook = nil
+oil_calls = 0
+wrapped[3]()
+assert(dropped_err == "superseded" and oil_calls == 1, "buf değişiminde pending temizlenmeli")
+api.nvim_win_close(oil_window(), true)
+api.nvim_win_set_buf(source, src_buf)
+idle("oil mpris 2c")
+
+local closed_win = scratch_win()
+api.nvim_set_current_win(closed_win)
+local win_closed_err
+oil_hook = function() end
+wrapped[3]()
+wrapped[3]({}, function(e) win_closed_err = e end)
+api.nvim_win_close(closed_win, true)
+assert(win_closed_err == "cancelled", "WinClosed pending temizlemeli")
+api.nvim_set_current_win(source)
+oil_hook = nil
 
 -- Kapatılan bağlayıcı standart önizlemeye döner.
 gui.setup({ preview = { snacks = false, fzf_lua = false, oil = false } })

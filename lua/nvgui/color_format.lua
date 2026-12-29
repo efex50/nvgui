@@ -44,7 +44,7 @@ local function hex(raw)
     local compact = short
     for i, v in ipairs(rgb(c)) do
       local b = math.floor(v * 255 + 0.5)
-      if i <= 3 or rgba[4] or b < 255 then
+      if i <= 3 or rgba[4] or (prefix == "#" and b < 255) then
         bytes[i] = (upper and "%02X" or "%02x"):format(b)
         compact = compact and b % 17 == 0
       end
@@ -53,7 +53,7 @@ local function hex(raw)
       for i, b in ipairs(bytes) do bytes[i] = b:sub(1, 1) end
     end
     return prefix .. table.concat(bytes)
-  end
+  end, prefix ~= "#" and not rgba[4]
 end
 
 local scales = { deg = 360, grad = 400, turn = 1, rad = math.pi * 2, [""] = 360 }
@@ -123,7 +123,7 @@ end
 
 --- Sütun ve bitiş nvim_buf_set_text gibi bayt cinsinden, sıfır tabanlıdır.
 function M.find(line, col)
-  for _, pattern in ipairs({ "%f[%a]%a+%b()", "#%x+", "0[xX]%x+" }) do
+  for _, pattern in ipairs({ "%f[%a]%a+%b()", "#%x+%f[^%w_]", "%f[%w_]0[xX]%x+" }) do
     local pos = 1
     while true do
       local a, b = line:find(pattern, pos)
@@ -131,13 +131,17 @@ function M.find(line, col)
       if col < b then
         local raw = line:sub(a, b)
         local parser = raw:sub(-1) == ")" and functional or hex
-        local value, encode = parser(raw)
+        local value, encode, alpha_locked = parser(raw)
         if value then
           local initial = vim.deepcopy(value)
-          return { start = a - 1, finish = b, raw = raw, value = value, format = function(c)
-            if vim.deep_equal(initial, c) then return raw end
-            return encode(c)
-          end }
+          return {
+            start = a - 1, finish = b, raw = raw, value = value,
+            alpha_locked = alpha_locked or false,
+            format = function(c)
+              if vim.deep_equal(initial, c) then return raw end
+              return encode(c)
+            end,
+          }
         end
       end
       pos = a + 1

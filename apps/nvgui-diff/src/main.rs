@@ -7,6 +7,7 @@ mod view;
 use anyhow::{Context, Result};
 use document::{Pair, Source, pairs};
 use nvgui_core::{geometry::Size, router::BTN_LEFT};
+use nvgui_image::RasterImage;
 use nvgui_ipc::{
     client::{CanvasClient, ClientError, Event},
     panel::{self, Panel},
@@ -50,9 +51,20 @@ impl Diff {
     }
 
     fn load(&mut self, page: usize) -> Result<()> {
+        self.load_with(page, Source::page)
+    }
+
+    fn load_with(
+        &mut self,
+        page: usize,
+        fetch: impl Fn(&Source, Option<usize>) -> Result<Option<RasterImage>>,
+    ) -> Result<()> {
         let &(a, b) = self.pages.get(page).context("Sayfa yok")?;
-        self.state.a = self.old.page(a)?;
-        self.state.b = self.new.page(b)?;
+        // İki taraf da yüklenmeden görünüm durumu değiştirilmez.
+        let old = fetch(&self.old, a)?;
+        let new = fetch(&self.new, b)?;
+        self.state.a = old;
+        self.state.b = new;
         self.page = page;
         self.percent = None;
         Ok(())
@@ -169,4 +181,59 @@ fn main() -> Result<()> {
     std::fs::write(out, file)?;
     println!("{}", diff.status());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixel(rgba: [u8; 4]) -> RasterImage {
+        RasterImage {
+            width: 1,
+            height: 1,
+            pixels: rgba.to_vec().into(),
+        }
+    }
+
+    #[test]
+    fn failed_load_keeps_previous_page() {
+        let mut state = State::new();
+        state.a = Some(pixel([1, 2, 3, 255]));
+        state.b = Some(pixel([4, 5, 6, 255]));
+        let mut diff = Diff {
+            old: Source::Missing,
+            new: Source::Missing,
+            pages: vec![(Some(0), Some(0)), (Some(1), Some(99))],
+            page: 0,
+            state,
+            size: (1, 1),
+            percent: Some((0, 16, 100.0)),
+            sent: String::new(),
+            error: None,
+        };
+        let px = |img: &Option<RasterImage>| img.as_ref().map(|i| i.pixels.to_vec());
+
+        let err = diff.load_with(1, |_, num| match num {
+            Some(1) => Ok(Some(pixel([9, 9, 9, 255]))),
+            Some(99) => anyhow::bail!("Sayfa yok"),
+            _ => Ok(None),
+        });
+        assert!(err.is_err());
+        assert_eq!(diff.page, 0);
+        assert_eq!(diff.percent, Some((0, 16, 100.0)));
+        assert_eq!(px(&diff.state.a), Some(vec![1, 2, 3, 255]));
+        assert_eq!(px(&diff.state.b), Some(vec![4, 5, 6, 255]));
+
+        diff.pages[1] = (Some(1), Some(2));
+        let ok = diff.load_with(1, |_, num| match num {
+            Some(1) => Ok(Some(pixel([9, 9, 9, 255]))),
+            Some(2) => Ok(Some(pixel([8, 8, 8, 255]))),
+            _ => Ok(None),
+        });
+        assert!(ok.is_ok());
+        assert_eq!(diff.page, 1);
+        assert_eq!(diff.percent, None);
+        assert_eq!(px(&diff.state.a), Some(vec![9, 9, 9, 255]));
+        assert_eq!(px(&diff.state.b), Some(vec![8, 8, 8, 255]));
+    }
 }
