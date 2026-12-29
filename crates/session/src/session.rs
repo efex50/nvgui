@@ -477,6 +477,13 @@ impl Session {
         }
     }
 
+    /// Gömülü uygulamalar tuşu host'un hızıyla tekrarlar.
+    pub fn set_repeat_info(&mut self, rate: i32, delay: i32) {
+        if let Some(wl) = &self.wayland {
+            wl.send(WaylandCmd::RepeatInfo { rate, delay });
+        }
+    }
+
     pub fn set_layout_group(&mut self, group: u32) {
         if let Some(wl) = &self.wayland {
             wl.send(WaylandCmd::LayoutGroup(group));
@@ -695,6 +702,11 @@ impl Session {
             NvimEvent::Redraw(ops) => self.handle_redraw(ops),
             NvimEvent::Closed => {
                 tracing::info!("neovim bağlantısı kapandı");
+                if !self.should_exit
+                    && let Some(detail) = self.nvim.as_mut().and_then(NvimClient::failure_report)
+                {
+                    crate::crash::report("nvim", &detail);
+                }
                 self.should_exit = true;
             }
         }
@@ -753,6 +765,7 @@ impl Session {
                 }
                 Err(err) => {
                     tracing::error!(error = ?err, "nvim_ui_attach başarısız");
+                    crate::crash::report("attach", "nvim_ui_attach başarısız");
                     self.should_exit = true;
                 }
             },
@@ -1014,7 +1027,7 @@ impl Session {
         }
 
         if self.grids_dirty_since_flush {
-            self.published_grids = self.pending_grids.clone();
+            self.published_grids.clone_from(&self.pending_grids);
             self.grids_dirty_since_flush = false;
             self.scene_dirty = true;
         }
@@ -1286,6 +1299,7 @@ impl Session {
                 if let Err(err) = self.renderer.upload(&frame) {
                     if matches!(err, GpuError::DeviceLost) {
                         tracing::error!("GPU aygıtı kayboldu");
+                        crate::crash::report("gpu", "GPU aygıtı kayboldu");
                         self.device_lost = true;
                         return;
                     }
@@ -1481,6 +1495,7 @@ impl Session {
                 if let Err(err) = uploaded {
                     if matches!(err, GpuError::DeviceLost) {
                         tracing::error!("GPU aygıtı kayboldu");
+                        crate::crash::report("gpu", "GPU aygıtı kayboldu");
                         self.device_lost = true;
                         return;
                     }

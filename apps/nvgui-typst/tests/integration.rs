@@ -452,16 +452,8 @@ fn lru_cache_respects_memory_limit() {
     let limit = one_page_bytes * 2;
     let mut cache = PageCache::new(limit);
     let layout = DocLayout::compute(&doc.document, 100, 1.0);
-    for i in 0..10 {
-        let _ = render_to_rgba(
-            &mut cache,
-            &doc,
-            100,
-            100,
-            0.0,
-            layout.pages[i].y as f32,
-            1.0,
-        );
+    for page in layout.pages.iter().take(10) {
+        let _ = render_to_rgba(&mut cache, &doc, 100, 100, 0.0, page.y as f32, 1.0);
         assert!(
             cache.total_bytes() <= limit,
             "önbellek sınırı aşıldı: {} > {}",

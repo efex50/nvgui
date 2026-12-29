@@ -508,6 +508,54 @@ test("canvas: create_canvas, send, _on_message, iki split bağımsız viewport",
   check_all_envelopes()
 end)
 
+test("canvas: autocmd içinde silinen buffer sonradan kapatılınca GUI'ye bildirilir", function()
+  reset_env()
+  nvgui._attach(7, { owner = false })
+  local c = nvgui.canvas({ argv = { "true" }, placement = "vsplit" })
+  -- Seçiciler önizleme buffer'ını autocmd içinden siler; BufWipeout iç içe tetiklenmez.
+  vim.api.nvim_create_autocmd("User", {
+    pattern = "NvguiSil",
+    once = true,
+    callback = function()
+      vim.api.nvim_buf_delete(c.buf, { force = true })
+      recorded = {}
+      c:close()
+    end,
+  })
+  vim.api.nvim_exec_autocmds("User", { pattern = "NvguiSil" })
+  assert_eq(#filter_events("buf_wiped"), 1, "üretici GUI'de sahipsiz kalmamalı")
+  assert_eq(lifecycle.get(c.buf), nil)
+end)
+
+test("canvas: autocmd içinde ya da noautocmd ile silinen buffer eşitleme olayı beklemeden bildirilir", function()
+  reset_env()
+  nvgui._attach(7, { owner = false })
+  local win = vim.api.nvim_get_current_win()
+  for _, silme in ipairs({ "autocmd", "noautocmd" }) do
+    local c = nvgui.canvas({ argv = { "true" }, placement = "vsplit" })
+    -- Buffer hiçbir pencerede değilken silinir; ardından BufEnter gibi bir olay gelmez.
+    vim.api.nvim_win_close(c.win, true)
+    vim.api.nvim_set_current_win(win)
+    drain()
+    recorded = {}
+    if silme == "autocmd" then
+      vim.api.nvim_create_autocmd("User", {
+        pattern = "NvguiSil",
+        once = true,
+        callback = function()
+          vim.api.nvim_buf_delete(c.buf, { force = true })
+        end,
+      })
+      vim.api.nvim_exec_autocmds("User", { pattern = "NvguiSil" })
+    else
+      vim.cmd("noautocmd bwipeout! " .. c.buf)
+    end
+    wait_for(function()
+      return #filter_events("buf_wiped") >= 1
+    end, 300, silme .. ": üretici GUI'de sahipsiz kalmamalı")
+  end
+end)
+
 test("canvas: varsayılan tuşlar, sayı önekleri, fare tekeri ve keymaps=false", function()
   reset_env()
   nvgui._attach(16, {})

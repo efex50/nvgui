@@ -71,6 +71,10 @@ Gerçek pencere kabul testleri (ekransız Sway, podman içinde):
 scripts/dev cargo build --workspace && scripts/dev tests/e2e/all.sh
 ```
 
+Başarım ölçümleri: `tests/perf/run.sh` (yöntem ve sonuçlar [docs/PERFORMANCE.md](docs/PERFORMANCE.md)).
+
+nvgui beklenmedik biçimde kapanırsa kısa bir tanı raporu `stdpath("state")/nvgui/crash/` altına yazılır (en çok 10 dosya, buffer metni içermez) ve yolu stderr'e basılır.
+
 ## Fedora paketi
 
 `scripts/rpm` Fedora 44 ve 45 için `target/rpm` altında RPM üretir: `sudo dnf install ./target/rpm/nvgui-*.fc44.x86_64.rpm`. Neovim, mpv, ffmpeg ve waypipe Fedora'nın depolarından gelir.

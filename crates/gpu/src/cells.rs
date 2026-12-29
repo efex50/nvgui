@@ -122,6 +122,9 @@ fn build_grid(
     let mut deco_rects = Vec::new();
     let mut seen_hls: HashMap<u64, HlAttr> = HashMap::new();
 
+    // Komşu hücreler çoğunlukla aynı vurguda; hücre başına karma hesabı yapılmasın.
+    let mut last_hl: Option<(u64, HlAttr)> = None;
+
     for row in 0..grid.height {
         let Some(row_start) = (row as usize).checked_mul(grid.width as usize) else {
             break;
@@ -139,9 +142,13 @@ fn build_grid(
             let Some(cell) = grid.cells.get(idx) else {
                 break;
             };
-            let attr = *seen_hls
-                .entry(cell.hl)
-                .or_insert_with(|| grids.highlights.get(&cell.hl).copied().unwrap_or_default());
+            let attr = match last_hl {
+                Some((id, attr)) if id == cell.hl => attr,
+                _ => *seen_hls
+                    .entry(cell.hl)
+                    .or_insert_with(|| grids.highlights.get(&cell.hl).copied().unwrap_or_default()),
+            };
+            last_hl = Some((cell.hl, attr));
             let (fg, bg, sp) = resolve_hl(&attr, &grids.colors);
 
             match run_bg {

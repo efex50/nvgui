@@ -29,6 +29,7 @@ image.sh
 media.sh
 window.sh
 preview.sh
+telescope.sh
 pdf.sh
 "
 

@@ -187,6 +187,12 @@ function M.create_proxy(opts)
   }
   surfaces[buf] = entry
   update_buffer_view(entry)
+  -- Autocmd içinden ya da noautocmd ile silmede BufWipeout gelmez; bu geri çağrı yine gelir.
+  vim.api.nvim_buf_attach(buf, false, {
+    on_detach = function()
+      vim.schedule(M.sweep)
+    end,
+  })
   return entry
 end
 
@@ -277,7 +283,9 @@ function M.close(buf)
     M.sweep()
     return ok
   end
+  -- Buffer autocmd içinden silinmişse BufWipeout tetiklenmemiştir; GUI de öğrenmeli.
   if surfaces[id] then
+    sync.buf_wiped(id)
     M._on_buf_wiped(id)
     return true
   end
@@ -290,6 +298,8 @@ function M.sweep()
   for buf in pairs(surfaces) do
     if not vim.api.nvim_buf_is_valid(buf) then
       sync.buf_wiped(buf)
+      -- Kancalar kurulu değilse de kayıt kalmasın.
+      surfaces[buf] = nil
     end
   end
 end
@@ -315,14 +325,11 @@ end
 
 --- `_attach` cevabı için `{buf, kind, argv, cwd}` listesi (buf'a göre sıralı).
 function M.get_surfaces()
+  M.sweep()
   local out = {}
   local ids = {}
   for buf in pairs(surfaces) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      ids[#ids + 1] = buf
-    else
-      surfaces[buf] = nil
-    end
+    ids[#ids + 1] = buf
   end
   table.sort(ids)
   for i = 1, #ids do
@@ -339,14 +346,11 @@ end
 
 --- `:Nvgui list` ve Lua denetimi için özet liste.
 function M.list()
+  M.sweep()
   local out = {}
   local ids = {}
   for buf in pairs(surfaces) do
-    if vim.api.nvim_buf_is_valid(buf) then
-      ids[#ids + 1] = buf
-    else
-      surfaces[buf] = nil
-    end
+    ids[#ids + 1] = buf
   end
   table.sort(ids)
   for i = 1, #ids do
