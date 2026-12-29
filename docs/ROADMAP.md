@@ -2,7 +2,30 @@
 
 Her kilometre taşı kabul ölçütü geçmeden sonraki başlamaz. Tablo satırları ayrı ajanlara verilebilir; dosyalar çakışmaz. `Cargo.toml`, `Cargo.lock`, `lib.rs` ve `crates/core` tipleri yalnızca entegratörde değişir.
 
-**Durum (2026-12-26):** M0–M5 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. DMA-BUF tamam (tek düzlemli RGB; `NVGUI_NO_DMABUF=1` kapatır). E1 (resim görüntüleyici) tamam. E2 (müzik ve video) tamam. E3 (PDF) tamam. Kalanlar "Sonrası" başlığında.
+**Durum (2026-12-29):** M0–M5 ve E1–E3 tamam; kabul maddeleri `tests/e2e/all.sh` ile sınanır. Aşağıdaki kilometre taşları yapıldıkları hâliyle, kayıt olarak durur.
+
+## Tamamlananlar (kilometre taşlarından sonra)
+
+| Alan | Özellikler |
+|---|---|
+| Görüntü | Tek düzlemli RGB DMA-BUF (`NVGUI_NO_DMABUF=1` kapatır), tam ekran, bölme büyütme, canlı yazı boyutu |
+| Belgeler | Markdown önizlemesi (LaTeX, Mermaid), Jupyter hücreleri ve `.ipynb`, PDF notları, alıntı, SyncTeX, canlı SVG, resim galerisi |
+| Medya | MPRIS, snacks/fzf-lua/oil önizlemeleri, renk seçici, görsel git karşılaştırması |
+| Uygulamalar | Yönetici, yeniden başlatma, başlatma profilleri, çalışma alanları, istatistik paneli, `:checkhealth` |
+| Uzak | Yerelde açılan pencere ve kayıpsız kare akışı, `--audio` ile sunucudan istemciye ses, tek uzak uygulama (`:Nvgui remote`) |
+| Bakım | Çökme raporu, performans ölçümleri ([PERFORMANCE.md](PERFORMANCE.md)), CI |
+
+## Planlananlar
+
+| İş | Not |
+|---|---|
+| Uzak video için kayıplı codec (H.264 ya da AV1) | Bugünkü akış kayıpsızdır; metinde iyi, tam ekran videoda pahalı |
+| Çok düzlemli DMA-BUF (NV12), açık eşzamanlama | Donanım çözmede kopyayı azaltır |
+| VFS (SFTP/HTTP) | |
+| `ext_tabline`, `ext_cmdline`, `ext_messages` | |
+| DRM/KMS üzerinde masaüstüsüz çalışma | |
+
+Açık işler ve hatalar [GitHub issue'larında](https://github.com/efex50/nvgui/issues) izlenir.
 
 ## M0 — Wayland fizibilitesi (geçiş kapısı)
 
@@ -71,10 +94,6 @@ En riskli parça önce, Neovim olmadan.
 
 **Kabul:** `nvgui --connect efeserver dev` çalışır. SSH tuş basılıyken kesilip bağlanınca tuş takılı kalmaz, süreçler değişmez, ilk kare tamdır.
 
-## Sonrası
-
-DMA-BUF → video ve ses akışı → VFS → `ext_*` arayüz → SDK → DRM/KMS. Sıra M5 ölçümlerine göre değişebilir. Bunlardan DMA-BUF, E2'den önce gelir.
-
 ## E1 — Resim görüntüleyici
 
 M2'nin canvas'ını kullanır, M3'e bağlı değildir. Typst önizlemesiyle aynı biçimde kurulur: Lua eklentisi ve ayrı üretici süreç.
@@ -119,7 +138,7 @@ En sona kalır. Typst önizlemesi ve E1 ile aynı kalıp: Lua eklentisi ve ayrı
 | Lua API, `:Nvgui pdf`, arama ve içindekiler tuşları | `lua/nvgui/pdf.lua` |
 | Telescope önizlemesi | `lua/telescope/_extensions/nvgui.lua` |
 
-**Kabul:** Yüzlerce sayfalık PDF'te yalnızca görünen sayfalar çizilir, yakınlaşınca metin nettir. Arama, içindekilerden atlama, bağlantı ve metin kopyalama çalışır; kalınan sayfa hatırlanır. Şifreli dosya parola sorar. Bozuk dosya yalnızca hata metni gösterir. SyncTeX ikinci adımdır.
+**Kabul:** Yüzlerce sayfalık PDF'te yalnızca görünen sayfalar çizilir, yakınlaşınca metin nettir. Arama, içindekilerden atlama, bağlantı ve metin kopyalama çalışır; kalınan sayfa hatırlanır. Şifreli dosya parola sorar. Bozuk dosya yalnızca hata metni gösterir. SyncTeX sonradan eklendi.
 
 ## Riskler
 

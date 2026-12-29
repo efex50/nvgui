@@ -1,6 +1,6 @@
 # nvgui mimarisi
 
-`../docs/` altındaki beş planın tek ve çelişkisiz hali. Tarih: 2026-12-26. Tasarım Claude ve Astra (gpt-6.3-astra) tarafından yapıldı, kritik varsayımlar bu makinede ölçüldü.
+`../docs/` altındaki beş planın tek ve çelişkisiz hali. İlk sürüm 2026-12-26, son gözden geçirme 2026-12-29. Tasarım Claude ve Astra (gpt-6.3-astra) tarafından yapıldı, kritik varsayımlar bu makinede ölçüldü.
 
 ## 1. Tek cümlelik model
 
@@ -29,7 +29,7 @@ KALICI      nvgui --headless ─ Session ─ offscreen kare ─ Unix soket
 | GPU'dan CPU'ya kare kopyası (Radeon 660M/680M iGPU, medyan) | 1080p 0,41 + 0,90 ms, 1440p 0,74 + 2,72 ms, 4K 1,59 + 5,96 ms (readback + memcpy) |
 | glyphon + wgpu 31 | Uyuşmuyor; glyphon 0.12, wgpu 30'a bağlı. |
 
-Nvim 0.13.0 ile ölçüldü. Uzak yolun ölçümü 6. bölümdedir.
+İlk tasarım ölçümleridir (Nvim 0.13.0, 2026-12-26). Güncel açılış, kaydırma, video ve uzak yol sayıları [PERFORMANCE.md](PERFORMANCE.md) içindedir.
 
 ## 3. Kararlar
 
@@ -40,13 +40,13 @@ Nvim 0.13.0 ile ölçüldü. Uzak yolun ölçümü 6. bölümdedir.
 5. **Canvas memfd ile.** Sunucu oluşturur ve `F_SEAL_SHRINK | F_SEAL_GROW` ile mühürler, üretici soketten FD alır. `/dev/shm` yolu ve RPC üzerinden dosya adı yok.
 6. **Tokio yok.** RPC için bir okuyucu, bir yazıcı thread yeterli.
 7. **winit 0.30**, ana thread'de. SDL3/SCTK backend'leri ve genel pencere trait'leri yazılmaz; girdi `PlatformEvent`'e normalize edilir. İhtiyaç doğarsa sınır oradadır.
-8. **Uzak pencere yerelde açılır, kareler kayıpsız fark olarak akar.** Ek 3'ün H.264/Opus akışı, sessiz sürüm yetersiz kalırsa yapılır.
+8. **Uzak pencere yerelde açılır, kareler kayıpsız fark olarak akar.** Ses ayrı ve isteğe bağlıdır (`--audio`). Ek 3'ün kayıplı video akışı, hareketli içerik için planlanıyor.
 9. **TTY takeover** (§6).
 10. **podman referans ortamdır.** Gerçek GPU ve kare zamanlaması testleri host'ta da koşar.
 
 11. **Pluginler Lua'da kalır.** Grafik çizen plugin = Lua eklentisi + harici üretici süreç. İkisi arasında nvgui'nin yorumlamadığı iki yönlü `Message` vardır. Üreticiye `Viewport` gider; uzun belgede yalnızca görünen bölge çizilir. Typst önizlemesi bunun ilk gerçek kullanıcısıdır.
 
-Bilerek ertelenenler: çok düzlemli DMA-BUF (NV12) ve açık eşzamanlama, ses ve video akışı, VFS (SFTP/HTTP), `ext_tabline/cmdline/messages`, tiled canvas, C ABI, DRM/KMS, tek uzak uygulamayı yerel split'e alma (Ek 4 §49).
+Bilerek ertelenenler: çok düzlemli DMA-BUF (NV12) ve açık eşzamanlama, uzakta kayıplı video akışı, VFS (SFTP/HTTP), `ext_tabline/cmdline/messages`, tiled canvas, C ABI, DRM/KMS.
 
 ## 4. Crate'ler
 
@@ -113,14 +113,16 @@ Akış ya da pencere protokolünün sürümü farklıysa eski yola düşülür: 
 
 Aynı anda iki görünüm sunulmaz: ölçümde float konumları kaybolduğu için güvenilir yapılamıyor.
 
+**Tek uzak uygulama** (`:Nvgui remote`, Ek 4 §49): `waypipe` istemcisi, yerel surface'in soketine bağlanır ve uygulamayı ssh ile başlatır; Neovim ve dosyalar yerelde kalır, sunucuda nvgui gerekmez.
+
 ## 7. Girdi
 
 - Passthrough modunda tuşlar Wayland uygulamasına compositor'dan, canvas üreticisine `ToProducer::Key` ile gider. Canvas'ta sol tuş bırakılınca tıklama, sürüklenince kaydırmadır.
 - Kaçış varsayılan `Esc Esc` ve `Ctrl+\`; `setup({ escape = {...}, escape_timeout = 300 })` ile değişir. Uygulamaya iletilmez, bırakma olayı da süzülür. Dizinin ilk tuşu en fazla `escape_timeout` ms tutulur; dizi tamamlanmazsa sırası bozulmadan uygulamaya gider.
 - Mod veya odak değişince ve bağlantı kopunca eski hedefin basılı tuşları bırakılır.
 - Düğme basılıyken fare, basıldığı hedefe kilitlidir.
-- Tuş olayı fiziksel kod, keysym ve metni ayrı taşır. Wayland seat'i host'un XKB keymap'ini kullanır; Türkçe düzen, AltGr ve ölü tuşlar buna bağlıdır. winit'in bu keymap'i verip vermediği M0'da doğrulanacak.
-- Host'un tuş tekrarı Neovim'e gider, Wayland istemcisine gitmez.
+- Tuş olayı fiziksel kod, keysym ve metni ayrı taşır. Wayland seat'i host'un XKB keymap'ini kullanır; Türkçe düzen, AltGr ve ölü tuşlar buna bağlıdır. Keymap winit'ten değil, ayrı bir Wayland bağlantısından okunur (`crates/host/src/keymap.rs`).
+- Host'un tekrar olayları Neovim'e gider. Wayland istemcisi kendisi tekrarlar; hız ve gecikme yerel pencerede host'tan alınır, kalıcı ve uzak oturumda 400 ms / 25 Hz'dir.
 
 ## 8. Planlardan düzeltilenler
 
