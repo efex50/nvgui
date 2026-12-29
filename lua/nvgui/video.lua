@@ -1,6 +1,8 @@
 -- Video oynatıcı Lua eklentisi (`:Nvgui video <dosya|url>...`).
 -- Wayland ve Canvas oynatıcılarının ortak oturumu.
+local lifecycle = require("nvgui.lifecycle")
 local mpv = require("nvgui.mpv")
+local pool = require("nvgui.video_pool")
 local sync = require("nvgui.sync")
 local wayland = require("nvgui.wayland")
 local zoom = require("nvgui.zoom")
@@ -12,6 +14,7 @@ local DIR_MODE = tonumber("700", 8)
 local BAR_WIDTH = 16
 
 local active_session = nil
+local sessions = {}
 
 local function notify_err(msg)
   vim.notify("nvgui video: " .. msg, vim.log.levels.ERROR)
@@ -229,6 +232,18 @@ local function is_hidden(session)
     and #get_buf_wins_in_current_tab(buf) == 0
 end
 
+local function pause_if_hidden(session, exclude_win)
+  local buf = session.surface and session.surface.buf
+  if not buf or session.closed or session.hidden or session.paused or session.user_paused then
+    return
+  end
+  if should_pause_hidden(session) and #get_buf_wins_in_current_tab(buf, exclude_win) == 0 then
+    session.auto_paused = true
+    session.paused = true
+    session.player:set("pause", true)
+  end
+end
+
 local function update_visibility(session, exclude_win)
   if session.closed or session.in_fs_transition or session.restarting then
     return
@@ -242,17 +257,19 @@ local function update_visibility(session, exclude_win)
   if visible then
     apply_winbar(session)
     if should_pause_hidden(session) and session.auto_paused and not session.user_paused then
+      -- Yerini aldığı video önce dursun ki sürecini bırakabilsin.
+      for _, other in pairs(sessions) do
+        if other ~= session then
+          pause_if_hidden(other, exclude_win)
+        end
+      end
       session.auto_paused = false
       session.paused = false
       session.player:set("pause", false)
       apply_winbar(session)
     end
   else
-    if should_pause_hidden(session) and not session.paused and not session.user_paused then
-      session.auto_paused = true
-      session.paused = true
-      session.player:set("pause", true)
-    end
+    pause_if_hidden(session, exclude_win)
   end
 end
 
@@ -339,15 +356,23 @@ local function cleanup_session(session)
   if active_session == session then
     active_session = nil
   end
+  if session.surface then
+    sessions[session.surface.buf] = nil
+  end
   if session.augroup then
     pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
     session.augroup = nil
   end
   restore_fullscreen_state(session)
   restore_winbars(session)
-  if session.player then
-    pcall(session.player.close, session.player, { wiping = session.wiping })
+  local player = session.engine and session.engine.player or session.player
+  if player then
+    pcall(player.close, player, { wiping = session.wiping })
     session.player = nil
+  end
+  if session.engine then
+    pool.remove(session.engine)
+    pool.settle()
   end
   if session.surface and vim.api.nvim_buf_is_valid(session.surface.buf) then
     pcall(session.surface.close, session.surface)
@@ -515,6 +540,7 @@ local function install_autocmds(session)
       if not session.restarting then
         -- Buffer zaten siliniyor; ikinci silme E937 verir ve Neovim ENTER bekler.
         session.wiping = true
+        sessions[buf] = nil
         session.surface = nil
         cleanup_session(session)
       end
@@ -553,71 +579,78 @@ local function normalize_targets(items)
   return targets
 end
 
-local function spawn_surface_for_session(session, argv, on_exit)
-  local old_surface = session.surface
-  local target_win = nil
-  if old_surface and vim.api.nvim_buf_is_valid(old_surface.buf) then
-    local wins = get_buf_wins_in_current_tab(old_surface.buf)
-    target_win = wins[1]
+--- Buffer'ın tuşlarını, olaylarını ve süreç çıkışını oturuma bağlar.
+local function bind_surface(session, surface)
+  session.surface = surface
+  sessions[surface.buf] = session
+  lifecycle.get(surface.buf).managed = "video oynatıcı"
+  if not session.hidden then
+    install_keymaps(session, surface.buf)
+    install_autocmds(session)
+    apply_winbar(session)
   end
-
-  local placement = target_win and "current" or (session.placement or "split")
-  local surface
-  local spawned_ok, spawned_res = pcall(function()
-    if target_win and vim.api.nvim_win_is_valid(target_win) then
-      local out
-      vim.api.nvim_win_call(target_win, function()
-        out = wayland.spawn({
-          argv = argv,
-          name = session.name,
-          placement = "current",
-        })
-      end)
-      return out
+  surface:on("exit", function(_, info)
+    local engine = session.engine
+    if engine and engine.on_exit and session.surface == surface and not session.closed and not session.restarting then
+      engine.on_exit(info and info.code or 1, nil)
     end
-    return wayland.spawn({
-      argv = argv,
-      name = session.name,
-      placement = placement,
-    })
   end)
+end
 
-  if not spawned_ok or not spawned_res then
-    error("nvgui video: wayland yüzeyi açılamadı: " .. tostring(spawned_res), 2)
+local function spawn_surface(engine, argv, on_exit)
+  local session = engine.session
+  engine.on_exit = on_exit
+  local function handle()
+    local function close()
+      local owner = engine.session
+      if owner and owner.closed and not owner.wiping and owner.surface then
+        pcall(owner.surface.close, owner.surface)
+      end
+    end
+    return { close = close, kill = close }
   end
-  surface = spawned_res
 
-  if old_surface and vim.api.nvim_buf_is_valid(old_surface.buf) then
+  local old_surface = session.surface
+  local old_entry = old_surface and lifecycle.get(old_surface.buf)
+  if old_entry and old_entry.still then
+    -- Buffer hazır; süreç donuk karenin (ya da boş bölmenin) arkasında başlar.
+    old_entry.argv, old_entry.still = argv, nil
+    if not old_surface:start(argv) then
+      old_entry.still = true
+      error("nvgui video: GUI bağlı değil", 2)
+    end
+    return handle()
+  end
+
+  local target_win = old_entry and get_buf_wins_in_current_tab(old_surface.buf)[1]
+  local ok, surface = pcall(function()
+    local function spawn(placement)
+      return wayland.spawn({
+        argv = argv,
+        name = session.name,
+        placement = placement,
+        hidden = session.hidden,
+      })
+    end
+    if target_win then
+      return vim.api.nvim_win_call(target_win, function()
+        return spawn("current")
+      end)
+    end
+    return spawn(session.placement or "split")
+  end)
+  if not ok or not surface then
+    error("nvgui video: wayland yüzeyi açılamadı: " .. tostring(surface), 2)
+  end
+
+  if old_entry then
     session.restarting = true
+    sessions[old_surface.buf] = nil
     pcall(old_surface.close, old_surface)
     session.restarting = false
   end
-
-  session.surface = surface
-  require("nvgui.lifecycle").get(surface.buf).managed = "video oynatıcı"
-  install_keymaps(session, surface.buf)
-  install_autocmds(session)
-  apply_winbar(session)
-
-  surface:on("exit", function(_, info)
-    if session.surface == surface and not session.closed and not session.restarting then
-      local code = info and info.code or 1
-      on_exit(code, nil)
-    end
-  end)
-
-  return {
-    close = function()
-      if session.closed and not session.wiping and vim.api.nvim_buf_is_valid(surface.buf) then
-        pcall(surface.close, surface)
-      end
-    end,
-    kill = function()
-      if session.closed and not session.wiping and vim.api.nvim_buf_is_valid(surface.buf) then
-        pcall(surface.close, surface)
-      end
-    end,
-  }
+  bind_surface(session, surface)
+  return handle()
 end
 
 function M.configure(current, opts)
@@ -632,59 +665,19 @@ function M.configure(current, opts)
   return cfg
 end
 
-function M.open(items, opts)
-  opts = opts or {}
-  if not sync.is_attached() then
-    notify_err("GUI bağlı değil")
-    return nil
+local function display_name(target)
+  if not target then
+    return "mpv"
   end
-  if type(items) ~= "table" or #items == 0 then
-    notify_err("kullanım: :Nvgui video <dosya|url>...")
-    return nil
-  end
+  return is_url(target) and (target:match("([^/]+)$") or "video") or vim.fn.fnamemodify(target, ":t")
+end
 
-  local config = require("nvgui").get_config().video
-  local backend = opts.backend or config.backend
-  if backend ~= "mpv" and backend ~= "ffmpeg" then
-    notify_err("geçersiz arka uç, mpv veya ffmpeg seçin")
-    return nil
-  end
-  if backend == "ffmpeg" then
-    local missing = require("nvgui.deps").ffvideo()
-    if missing then notify_err(missing) return nil end
-  end
-  local targets = normalize_targets(items)
-  if #targets == 0 then
-    notify_err("kullanım: :Nvgui video <dosya|url>...")
-    return nil
-  end
-
-  if active_session and active_session.backend ~= backend then active_session:close() end
-  if active_session and not active_session.closed then
-    active_session.path = targets[1]
-    for i = 1, #targets do
-      local flag = (i == 1) and "replace" or "append"
-      active_session.player:command({ "loadfile", targets[i], flag })
-    end
-    if active_session.backend == "ffmpeg" and is_hidden(active_session) then
-      if not active_session.user_paused then
-        active_session.auto_paused = true
-      end
-      if not active_session.paused then
-        active_session.paused = true
-        active_session.player:set("pause", true)
-      end
-    end
-    return active_session
-  end
-
-  local name = is_url(targets[1]) and (targets[1]:match("([^/]+)$") or "video")
-    or vim.fn.fnamemodify(targets[1], ":t")
-
+local function new_session(targets, opts, backend)
   local session = {
     backend = backend,
-    name = name,
+    name = display_name(targets[1]),
     path = targets[1],
+    files = targets,
     placement = opts.placement or "split",
     pause_hidden_override = opts.pause_hidden,
     surface = nil,
@@ -720,17 +713,23 @@ function M.open(items, opts)
   function session:close()
     cleanup_session(self)
   end
+  return session
+end
 
+--- Oturuma oynatıcı süreci başlatır. `files` komut satırından açılır; nil ise sonradan yüklenir.
+local function start_player(session, opts, files)
+  local backend = session.backend
+  local config = require("nvgui").get_config().video
+  local engine = { session = session }
+  session.engine = engine
   local wl_dir = backend == "mpv" and (opts.watch_later_dir or watch_later_dir())
   local base_launcher = opts.launcher or function(argv, on_exit)
-    return spawn_surface_for_session(session, argv, on_exit)
+    return spawn_surface(engine, argv, on_exit)
   end
-
-  local initial_files = opts.launcher == nil and targets or nil
 
   local factory = backend == "ffmpeg" and require("nvgui.ffvideo") or mpv
   local ok, p_or_err = pcall(factory.new, {
-    name = name,
+    name = session.name,
     placement = session.placement,
     hwaccel = config.hwaccel,
     kind = "video",
@@ -740,103 +739,134 @@ function M.open(items, opts)
     save_position = true,
     watch_later_dir = wl_dir,
     launcher = base_launcher,
-    files = initial_files,
+    files = files,
     check_cmd = opts.launcher == nil,
     connect_timeout_ms = opts.connect_timeout_ms,
     retry_interval_ms = opts.retry_interval_ms,
   })
   if not ok then
-    cleanup_session(session)
+    if not session.saved then
+      cleanup_session(session)
+    end
+    session.engine = nil
     notify_err(tostring(p_or_err))
     return nil
   end
 
   local p = p_or_err
-  session.player = p
+  engine.player = p
   session.mpv_state = p.state
-  active_session = session
+  if not session.saved then
+    session.player = p
+  end
+
+  -- Süreç başka videoya geçebilir: her bildirim o anki sahibine gider.
+  -- Yüklenirken gelen boş değerler videonun saklanan konumunu silmesin.
+  local while_loading = { pause = true, ["time-pos"] = true, duration = true, ["eof-reached"] = true, volume = true,
+    mute = true, speed = true, aid = true, sid = true, ["loop-file"] = true, ["loop-playlist"] = true, ["sub-visibility"] = true }
+  local function watch(prop, fn)
+    p:observe(prop, function(val)
+      local owner = engine.session
+      if owner and not (engine.loading and while_loading[prop]) then
+        fn(owner, val)
+      end
+    end)
+  end
+  local function hear(event, fn)
+    p:on(event, function(msg)
+      if engine.session then
+        fn(engine.session, msg)
+      end
+    end)
+  end
 
   if backend == "ffmpeg" then
-    p:on("exit", function()
+    hear("exit", function(session)
       if not session.closed then
         cleanup_session(session)
         notify_err("oynatıcı durdu")
       end
     end)
   end
-  p:on("state", function(new_state)
+  hear("state", function(session, new_state)
     session.mpv_state = new_state
+    if session.hidden and new_state == "durdu" then
+      return cleanup_session(session)
+    end
     apply_winbar(session)
   end)
 
-  p:observe("pause", function(val)
+  watch("pause", function(session, val)
     if type(val) == "boolean" then
       session.paused = val
       apply_winbar(session)
+      if session.pooled then
+        pool.settle()
+      end
     end
   end)
-  p:observe("time-pos", function(val)
+  watch("time-pos", function(session, val)
     session.time_pos = is_finite(val) and math.max(0, val) or 0
     apply_winbar(session)
   end)
-  p:observe("duration", function(val)
+  watch("duration", function(session, val)
     session.duration = is_finite(val) and math.max(0, val) or 0
     apply_winbar(session)
   end)
-  p:observe("volume", function(val)
+  watch("volume", function(session, val)
     if is_finite(val) then
       session.volume = val
       apply_winbar(session)
     end
   end)
-  p:observe("mute", function(val)
+  watch("mute", function(session, val)
     if type(val) == "boolean" then
       session.mute = val
       apply_winbar(session)
     end
   end)
-  p:observe("speed", function(val)
+  watch("speed", function(session, val)
     if is_finite(val) and val > 0 then
       session.speed = val
       apply_winbar(session)
     end
   end)
-  p:observe("loop-file", function(val)
+  watch("loop-file", function(session, val)
     session.loop_file = val == "inf" and "inf" or "no"
     apply_winbar(session)
   end)
-  p:observe("loop-playlist", function(val)
+  watch("loop-playlist", function(session, val)
     session.loop_playlist = val == "inf" and "inf" or "no"
     apply_winbar(session)
   end)
-  p:observe("aid", function(val)
+  watch("aid", function(session, val)
     session.aid = val
     apply_winbar(session)
   end)
-  p:observe("sid", function(val)
+  watch("sid", function(session, val)
     session.sid = val
     apply_winbar(session)
   end)
-  p:observe("sub-visibility", function(val)
+  watch("sub-visibility", function(session, val)
     if type(val) == "boolean" then
       session.sub_visibility = val
       apply_winbar(session)
     end
   end)
-  p:observe("track-list", function(val)
+  watch("track-list", function(session, val)
     session.track_list = type(val) == "table" and val or {}
     apply_winbar(session)
   end)
-  p:observe("chapter", function(val)
+  watch("chapter", function(session, val)
     session.chapter = is_finite(val) and math.floor(val) or nil
     apply_winbar(session)
   end)
-  p:observe("chapter-list", function(val)
+  watch("chapter-list", function(session, val)
     session.chapter_list = type(val) == "table" and val or {}
     apply_winbar(session)
   end)
 
-  p:observe("eof-reached", function(val)
+  watch("eof-reached", function(session, val)
     local ended = val == true
     if ended == session.ended then
       return
@@ -859,16 +889,16 @@ function M.open(items, opts)
       end
     end
   end)
-  p:observe("playlist", function(val)
+  watch("playlist", function(session, val)
     session.playlist = type(val) == "table" and val or {}
   end)
-  p:on("file-loaded", function()
+  hear("file-loaded", function(session)
     if backend == "ffmpeg" then session.path = p._resume.path end
     session.failed = nil
     session.ended = false
     apply_winbar(session)
   end)
-  p:on("end-file", function(msg)
+  hear("end-file", function(session, msg)
     if type(msg) ~= "table" or msg.reason ~= "error" then
       return
     end
@@ -884,7 +914,8 @@ function M.open(items, opts)
     apply_winbar(session)
   end)
 
-  if not initial_files then
+  if not files and not session.pooled then
+    local targets = session.files
     for i = 1, #targets do
       local flag = (i == 1) and "replace" or "append"
       p:command({ "loadfile", targets[i], flag })
@@ -893,19 +924,159 @@ function M.open(items, opts)
 
   if p.surface or opts.surface then
     session.surface = p.surface or opts.surface
+    sessions[session.surface.buf] = session
     if backend == "ffmpeg" then
-      local entry = require("nvgui.lifecycle").get(session.surface.buf)
+      local entry = lifecycle.get(session.surface.buf)
       if entry then entry.managed = "video oynatıcı" end
     end
     install_keymaps(session, session.surface.buf)
     install_autocmds(session)
   end
+  if session.pooled then
+    pool.add(engine)
+  end
   apply_winbar(session)
+  return p
+end
+
+--- Gösterilen ya da duraklatılmış videoya döner; yoksa kendi buffer'ında açar.
+local function open_pooled(targets, opts)
+  for _, session in pairs(sessions) do
+    if #targets == 1 and session.pooled and not session.hidden and not session.closed and session.path == targets[1] then
+      local win = get_buf_wins_in_current_tab(session.surface.buf)[1]
+      if win then
+        vim.api.nvim_set_current_win(win)
+      else
+        lifecycle.place(session.surface.buf, opts.placement or "split")
+      end
+      active_session = session
+      return session
+    end
+  end
+  local missing = require("nvgui.deps").playback(mpv.get_config().cmd)
+  if missing then
+    notify_err(missing)
+    return nil
+  end
+
+  local session = new_session(targets, opts, "mpv")
+  session.pooled = true
+  -- Önce yerleşir: yerini aldığı video gizlenip duraklar ve mpv'sini bırakabilir.
+  local surface = wayland.spawn({
+    argv = { mpv.get_config().cmd },
+    name = session.name,
+    placement = session.placement,
+    deferred = true,
+  })
+  lifecycle.get(surface.buf).still = true
+  bind_surface(session, surface)
+  active_session = session
+  pool.wake(session)
+  return not session.closed and session or nil
+end
+
+function M.open(items, opts)
+  opts = opts or {}
+  if not sync.is_attached() then
+    notify_err("GUI bağlı değil")
+    return nil
+  end
+  if type(items) ~= "table" or #items == 0 then
+    notify_err("kullanım: :Nvgui video <dosya|url>...")
+    return nil
+  end
+
+  local config = require("nvgui").get_config().video
+  local backend = opts.backend or config.backend
+  if backend ~= "mpv" and backend ~= "ffmpeg" then
+    notify_err("geçersiz arka uç, mpv veya ffmpeg seçin")
+    return nil
+  end
+  if backend == "ffmpeg" then
+    local missing = require("nvgui.deps").ffvideo()
+    if missing then notify_err(missing) return nil end
+  end
+  local targets = normalize_targets(items)
+  if #targets == 0 then
+    notify_err("kullanım: :Nvgui video <dosya|url>...")
+    return nil
+  end
+
+  if backend == "mpv" and not (opts.launcher or opts.surface or opts.cmd or opts.args or opts.volume or opts.watch_later_dir) then
+    return open_pooled(targets, opts)
+  end
+
+  if active_session and not active_session.pooled and active_session.backend ~= backend then active_session:close() end
+  if active_session and not active_session.pooled and not active_session.closed then
+    active_session.path = targets[1]
+    for i = 1, #targets do
+      local flag = (i == 1) and "replace" or "append"
+      active_session.player:command({ "loadfile", targets[i], flag })
+    end
+    if active_session.backend == "ffmpeg" and is_hidden(active_session) then
+      if not active_session.user_paused then
+        active_session.auto_paused = true
+      end
+      if not active_session.paused then
+        active_session.paused = true
+        active_session.player:set("pause", true)
+      end
+    end
+    return active_session
+  end
+
+  local session = new_session(targets, opts, backend)
+  if not start_player(session, opts, opts.launcher == nil and targets or nil) then
+    return nil
+  end
+  active_session = session
   return session
 end
 
-function M.current()
-  return active_session
+local function start_hidden()
+  local cfg = mpv.get_config()
+  local video = require("nvgui").get_config().video
+  if not cfg.prewarm or video.backend ~= "mpv" or vim.fn.executable(cfg.cmd) ~= 1 then
+    return
+  end
+  local session = new_session({}, {}, "mpv")
+  session.hidden, session.pooled = true, true
+  start_player(session, {}, nil)
+end
+
+pool.setup({
+  start = function(session)
+    start_player(session, {}, not session.saved and session.files or nil)
+  end,
+  prewarm = start_hidden,
+  close = cleanup_session,
+  is_hidden = is_hidden,
+})
+
+--- Eski GUI'nin boşta beklettiği süreç onunla kapanmıştır.
+function M._on_attach()
+  for _, session in pairs(sessions) do
+    if session.hidden then
+      cleanup_session(session)
+    end
+  end
+  pool.settle(1500)
+end
+
+--- `buf`un videosu; verilmezse imlecin bulunduğu, o da değilse son açılan video.
+function M.current(buf)
+  if buf then
+    return sessions[buf]
+  end
+  local session = sessions[vim.api.nvim_get_current_buf()] or active_session
+  if session then
+    return session
+  end
+  for _, other in pairs(sessions) do
+    if not other.hidden and not other.closed then
+      return other
+    end
+  end
 end
 
 return M

@@ -6,7 +6,8 @@ enc() { mpv --no-config --really-quiet "$@"; }
 enc "av://lavfi:testsrc2=size=1920x1080:rate=60" --length=12 --ovc=mpeg4 --ovcopts=b=8000000 --o="$M/video.mkv"
 for i in 1 2 3; do enc "av://lavfi:sine=frequency=$((i * 220))" --length=60 --no-video --oac=flac --o="$M/muzik/$i.flac"; done
 : > "$M/muzik/\`touch kabuk\`.flac"
-nvim --clean --headless --listen "$SOCK" -u NONE --cmd "set rtp+=$NVGUI_LUA_DIR" --cmd "cd $M" >/dev/null 2>"$OUT/nvim.log" &
+nvim --clean --headless --listen "$SOCK" -u NONE --cmd "set rtp+=$NVGUI_LUA_DIR" --cmd "cd $M" \
+  --cmd "lua require('nvgui').setup({ mpv = { prewarm = false } })" >/dev/null 2>"$OUT/nvim.log" &
 nvim_pid=$!
 track_pid "$nvim_pid"
 wait_for_sock "$SOCK"
@@ -96,7 +97,7 @@ vkbd key space
 until_lua 5 "$V return not v.ended and not v.paused"
 nvim_cmd "$SOCK" "Nvgui video $M/bozuk.mkv"
 until_lua 5 "$V return v.failed ~= nil and vim.fn.execute('messages'):find('açılamadı', 1, true) ~= nil"
-nvim_lua "$SOCK" "require('nvgui.video').current():close()"
+nvim_lua "$SOCK" "while require('nvgui.video').current() do require('nvgui.video').current():close() end"
 wait_for 5 sh -c "! pgrep -x mpv >/dev/null"
 nvim_cmd "$SOCK" "Nvgui video $M/video.mkv"
 until_lua 10 "$V return v.time_pos > 0.2"

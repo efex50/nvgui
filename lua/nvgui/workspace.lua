@@ -8,8 +8,8 @@ local function contents(win)
   local buf = api.nvim_win_get_buf(win)
   local entry = lifecycle.get(buf)
   if entry then
-    local video = require("nvgui.video").current()
-    if video and video.surface and video.surface.buf == buf then
+    local video = require("nvgui.video").current(buf)
+    if video then
       return {kind = "video", path = video.player._resume.path or video.path}
     end
     if entry.host then

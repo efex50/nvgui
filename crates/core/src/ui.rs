@@ -259,6 +259,15 @@ pub enum LuaEvent {
     Focus {
         buf: BufId,
     },
+    /// Uygulama `to` buffer'ına taşınır; `from` son karesiyle donuk kalır. Yeni sahibi
+    /// `UncoverSurface` gelene dek kendi eski karesini gösterir.
+    MoveSurface {
+        from: BufId,
+        to: BufId,
+    },
+    UncoverSurface {
+        buf: BufId,
+    },
     /// `None`: durumu tersine çevir.
     Fullscreen(Option<bool>),
     /// Boş aile ya da 0 boyut: başlangıç değeri.

@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    os::unix::net::UnixListener,
+    os::{fd::OwnedFd, unix::net::UnixListener},
     path::PathBuf,
     sync::Arc,
     time::Instant,
@@ -817,7 +817,7 @@ impl State {
     pub(crate) fn tick_processes(&mut self) -> Option<Instant> {
         let now = Instant::now();
         let mut exited = Vec::new();
-        let mut any_alive = false;
+        let mut must_poll = false;
         let mut earliest_deadline: Option<Instant> = None;
 
         for (&sref, record) in &mut self.surfaces {
@@ -830,7 +830,7 @@ impl State {
                 }
                 Ok(None) => {
                     proc.tick_close(now);
-                    any_alive = true;
+                    must_poll |= !proc.watched;
                     if let Some(d) = proc.next_deadline() {
                         earliest_deadline = Some(match earliest_deadline {
                             Some(cur) => cur.min(d),
@@ -861,14 +861,27 @@ impl State {
             self.refresh_pending_callbacks(false);
         }
 
-        if any_alive {
+        if must_poll {
             let poll_at = now + std::time::Duration::from_millis(50);
             Some(match earliest_deadline {
                 Some(d) => d.min(poll_at),
                 None => poll_at,
             })
         } else {
-            None
+            earliest_deadline
+        }
+    }
+
+    /// Yeni süreçlerin çıkış olaylarını döngüye bağlar.
+    pub(crate) fn watch_exits(&mut self, mut watch: impl FnMut(OwnedFd) -> bool) {
+        for proc in self
+            .surfaces
+            .values_mut()
+            .filter_map(|r| r.process.as_mut())
+        {
+            if let Some(fd) = proc.exit_fd.take() {
+                proc.watched = watch(fd);
+            }
         }
     }
 

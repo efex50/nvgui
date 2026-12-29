@@ -238,6 +238,20 @@ pub(crate) fn run_loop(
                 tracing::warn!(error = %err, "display dispatch hatası");
             }
 
+            state.watch_exits(|fd| {
+                let flag = std::rc::Rc::clone(&timer_fired_cb);
+                loop_handle
+                    .insert_source(
+                        Generic::new(fd, Interest::READ, Mode::Level),
+                        move |_, _, _| {
+                            flag.set(true);
+                            Ok(PostAction::Remove)
+                        },
+                    )
+                    .inspect_err(|err| tracing::warn!(error = %err, "süreç çıkışı izlenemedi"))
+                    .is_ok()
+            });
+
             // 3) Çocuk süreçleri topla / Close zaman aşımlarını işlet.
             if arm_timer || timer_fired.replace(false) {
                 if let Some(token) = timer_token.take() {
