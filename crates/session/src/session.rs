@@ -81,6 +81,8 @@ pub struct SessionConfig {
     /// Neovim başka bir makinede: yalnızca arayüz çizilir. Eklenti yüklenmez ve oradan gelen
     /// istekler yok sayılır; yoksa uzak taraf bu makinede program başlatabilirdi.
     pub ui_only: bool,
+    /// `ui_only` iken masaüstü panosu uzak Neovim'e açılsın (`--clipboard`).
+    pub share_clipboard: bool,
     pub output_size: Size,
     pub output_scale: f64,
     pub font_family: String,
@@ -99,6 +101,7 @@ impl SessionConfig {
             runtime_dir: None,
             lua_dir: None,
             ui_only: false,
+            share_clipboard: false,
             output_size,
             output_scale: 1.0,
             font_family: "monospace".to_owned(),
@@ -160,6 +163,7 @@ pub struct Session {
     runtime_dir: PathBuf,
     owns_runtime_dir: bool,
     lua_dir: Option<PathBuf>,
+    share_clipboard: bool,
     ui_only: bool,
     output_size: Size,
     output_scale: f64,
@@ -279,6 +283,8 @@ impl NvimStartup {
                 }
                 Err(err) => tracing::error!(error = %err, "nvgui._attach gönderilemedi"),
             }
+        } else if config.share_clipboard {
+            install_remote_clipboard(&self.nvim, chan);
         }
         let grid = compute_grid_size(config.output_size, cell);
         match request_ui_attach(&self.nvim, grid) {
@@ -288,6 +294,21 @@ impl NvimStartup {
             }
             Err(err) => tracing::error!(error = %err, "nvim_ui_attach gönderilemedi"),
         }
+    }
+}
+
+/// Uzak Neovim'de nvgui eklentisi olmayabilir; pano sağlayıcısı tek parça olarak yollanır.
+fn install_remote_clipboard(nvim: &NvimClient, chan: u64) {
+    let code = concat!(
+        "local M = (function()\n",
+        include_str!("../../../lua/nvgui/clipboard.lua"),
+        "\nend)()\nlocal chan = ...\nM.install(function() return chan end, true)",
+    );
+    if let Err(err) = nvim.notify(
+        "nvim_exec_lua",
+        vec![code.into(), Value::Array(vec![chan.into()])],
+    ) {
+        tracing::warn!(error = %err, "pano sağlayıcısı kurulamadı");
     }
 }
 
@@ -405,6 +426,7 @@ impl Session {
             owns_runtime_dir,
             lua_dir: config.lua_dir,
             ui_only: config.ui_only,
+            share_clipboard: config.share_clipboard,
             output_size: config.output_size,
             output_scale: sanitize_scale(config.output_scale),
             initial_font: (
@@ -725,6 +747,11 @@ impl Session {
                         self.nvim_chan = Some(chan);
                         tracing::debug!(chan, "neovim kanal kimliği alındı");
                         if self.ui_only {
+                            if let Some(nvim) = &self.nvim
+                                && self.share_clipboard
+                            {
+                                install_remote_clipboard(nvim, chan);
+                            }
                             self.send_ui_attach();
                         } else {
                             self.send_attach_lua(chan);

@@ -644,6 +644,42 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_request_is_answered_or_times_out() {
+        let (client, _) = embed_client();
+        let info = client
+            .request("nvim_get_api_info", vec![])
+            .expect("api info");
+        let chan = match wait_reply(&client, info).expect("api info") {
+            Value::Array(arr) => arr[0].as_u64().expect("chan id"),
+            other => panic!("unexpected api_info: {other:?}"),
+        };
+        for answer in [Some("yanıt ğ"), None] {
+            let code = format!("return vim.rpcrequest({chan}, 'nvgui_clipboard')");
+            let id = client
+                .request(
+                    "nvim_exec_lua",
+                    vec![Value::from(code), Value::Array(vec![])],
+                )
+                .expect("request");
+            let start = Instant::now();
+            let held = wait_event(&client, TIMEOUT, |ev| matches!(ev, NvimEvent::Clipboard(_)));
+            let Some(NvimEvent::Clipboard(reply)) = held else {
+                panic!("clipboard request not delivered");
+            };
+            if let Some(text) = answer {
+                reply.send(Value::from(text)).expect("reply");
+            }
+            let got = wait_reply(&client, id).expect("lua result");
+            assert_eq!(got, answer.map_or(Value::Nil, Value::from));
+            if answer.is_none() {
+                let waited = start.elapsed();
+                assert!(waited >= Duration::from_millis(900), "{waited:?}");
+                assert!(waited < Duration::from_secs(3), "{waited:?}");
+            }
+        }
+    }
+
+    #[test]
     fn lua_notification_arrives_before_flush() {
         let (client, _) = embed_client();
         attach_ui(&client);

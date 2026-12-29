@@ -12,7 +12,7 @@ local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close", "zoom", "fullscreen" }
+local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "float" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -45,7 +45,7 @@ end
 
 function M.execute(fargs)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|pdf|music|video|list|close|zoom|fullscreen> ...")
+    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|pdf|music|video|list|close|zoom|fullscreen|float> ...")
     return
   end
 
@@ -135,6 +135,13 @@ function M.execute(fargs)
     end
     vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO)
     return items
+  elseif sub == "float" then
+    local buf = fargs[2] and sync.to_int(tonumber(fargs[2])) or (not fargs[2] and vim.api.nvim_get_current_buf())
+    if not buf then
+      notify_err("kullanım: :Nvgui float [buf]")
+      return false
+    end
+    return require("nvgui.float").toggle(buf)
   elseif sub == "zoom" then
     return require("nvgui.zoom").toggle()
   elseif sub == "fullscreen" then
@@ -210,7 +217,7 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
     return vim.tbl_filter(function(s)
       return vim.startswith(s, arg_lead)
     end, { "on", "off", "toggle" })
-  elseif sub == "close" then
+  elseif sub == "close" or sub == "float" then
     local items = lifecycle.list()
     local matches = {}
     for i = 1, #items do
@@ -235,7 +242,7 @@ function M.setup(get_config)
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, pdf, music, video, list, close, zoom, fullscreen)",
+    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, pdf, music, video, list, close, zoom, fullscreen, float)",
   })
 end
 

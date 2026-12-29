@@ -1,9 +1,12 @@
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use nvgui_core::clipboard::{Data, Pipe};
 use nvgui_core::geometry::{Point, Size};
 use nvgui_core::input::{InputMode, KeyEvent, Modifiers, PlatformEvent, PointerEvent};
 use nvgui_core::scene::Draw;
@@ -850,4 +853,190 @@ fn spawn_after_compositor_death_fails_visibly() {
     session.exec_lua_for_test(r#"require("nvgui").spawn({ argv = { "foot" } })"#);
     pump_until(&mut session, TIMEOUT, |s| has_grid_text(s, "Failed"));
     assert!(!session.should_exit());
+}
+
+fn orange_pixels(session: &mut Session) -> usize {
+    render_rgba(session)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 240 && p[1].abs_diff(136) < 12 && p[2] < 12)
+        .count()
+}
+
+fn accepts(session: &mut Session) -> Vec<(u64, bool)> {
+    std::iter::from_fn(|| session.take_data())
+        .filter_map(|d| match d {
+            Data::Accept(id, yes) => Some((id, yes)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn drop_list(session: &mut Session, list: &str) {
+    let (read, mut write) = std::io::pipe().expect("boru");
+    write.write_all(list.as_bytes()).expect("liste");
+    drop(write);
+    session.desktop_data(Data::Drop(OwnedFd::from(read).into()));
+}
+
+#[test]
+fn file_drag_highlights_the_target_window_and_opens_there() {
+    let (mut session, tmp) = new_test_session("drag");
+    wait_ready_ui(&mut session);
+    let marker = tmp.path().join("durum");
+    session.exec_lua_for_test(&format!(
+        "vim.cmd('vsplit') vim.cmd('wincmd l') vim.api.nvim_buf_set_lines(0,0,-1,false,{{'SAG'}}) \
+         vim.cmd('enew') vim.cmd('wincmd h') vim.fn.writefile({{}}, {})",
+        lua_path(&marker)
+    ));
+    pump_until(&mut session, TIMEOUT, |s| {
+        marker.exists() && s.published_grids().placements.len() >= 2
+    });
+    // Ölçek 1: fiziksel ve mantıksal nokta aynı.
+    let right = Point {
+        x: OUTPUT.width as f32 * 0.75,
+        y: 100.0,
+    };
+    let outside = Point {
+        x: 10.0,
+        y: OUTPUT.height as f32 - 2.0,
+    };
+    assert_eq!(orange_pixels(&mut session), 0);
+
+    session.desktop_data(Data::Drag(1, right));
+    assert_eq!(accepts(&mut session), [(1, true)]);
+    assert!(orange_pixels(&mut session) > 200, "hedef vurgulanmadı");
+    session.desktop_data(Data::Leave);
+    assert_eq!(orange_pixels(&mut session), 0, "iptalde vurgu kalmaz");
+    session.desktop_data(Data::Drag(2, right));
+    session.desktop_data(Data::Drag(3, outside));
+    assert_eq!(accepts(&mut session), [(2, true), (3, false)]);
+    assert_eq!(orange_pixels(&mut session), 0);
+
+    let file = tmp.path().join("bırakılan ğ.txt");
+    fs::write(&file, "BIRAKILAN-İÇERİK\n").expect("dosya");
+    let uri = format!(
+        "file://{}\r\n",
+        file.display()
+            .to_string()
+            .bytes()
+            .map(|b| if b.is_ascii_alphanumeric() || b"/-._".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            })
+            .collect::<String>()
+    );
+    session.desktop_data(Data::Drag(4, right));
+    drop_list(&mut session, &uri);
+    assert_eq!(orange_pixels(&mut session), 0);
+    let result = tmp.path().join("sonuc");
+    pump_until(&mut session, TIMEOUT, |s| {
+        has_grid_text(s, "BIRAKILAN-İÇERİK")
+    });
+    session.exec_lua_for_test(&format!(
+        "local w = vim.fn.win_getid(vim.fn.winnr('$')) \
+         vim.fn.writefile({{vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)), tostring(vim.api.nvim_get_current_win()==w)}}, {})",
+        lua_path(&result)
+    ));
+    pump_until(&mut session, TIMEOUT, |_| {
+        fs::read_to_string(&result).is_ok_and(|s| s.lines().count() == 2)
+    });
+    let got = fs::read_to_string(&result).expect("sonuç");
+    assert_eq!(got, format!("{}\ntrue\n", file.display()), "sağ pencere");
+
+    // Bozuk liste açılmaz, vurgu da kalmaz.
+    session.desktop_data(Data::Drag(5, right));
+    drop_list(&mut session, "file:///a%00b\r\n");
+    pump_until(&mut session, TIMEOUT, |s| {
+        has_grid_text(s, "geçersiz dosya")
+    });
+    assert_eq!(orange_pixels(&mut session), 0);
+}
+
+#[test]
+fn neovim_register_and_desktop_clipboard_round_trip() {
+    let (mut session, tmp) = new_test_session("clip");
+    wait_ready_ui(&mut session);
+    let result = tmp.path().join("sonuc");
+    let ready = tmp.path().join("hazir");
+    session.exec_lua_for_test(&format!(
+        "vim.wait(5000, function() return vim.g.clipboard ~= nil end) \
+         vim.fn.writefile({{vim.g.clipboard.name}}, {})",
+        lua_path(&ready)
+    ));
+    pump_until(&mut session, TIMEOUT, |_| ready.exists());
+
+    // Neovim `"+y` -> masaüstü.
+    session.exec_lua_for_test("vim.fn.setreg('+', {'çay ğ 🙂', 'iki'}, 'V')");
+    let mut offered = None;
+    let deadline = Instant::now() + TIMEOUT;
+    while offered.is_none() {
+        session.pump();
+        while let Some(d) = session.take_data() {
+            if let Data::Offer(id, mimes) = d {
+                offered = Some((id, mimes));
+            }
+        }
+        assert!(Instant::now() < deadline, "pano bildirilmedi");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (id, mimes) = offered.expect("teklif");
+    assert!(mimes.iter().any(|m| m == "text/plain;charset=utf-8"));
+    let (mut read, write) = std::io::pipe().expect("boru");
+    session.desktop_data(Data::Read(
+        id,
+        "text/plain".into(),
+        OwnedFd::from(write).into(),
+    ));
+    let mut got = String::new();
+    read.read_to_string(&mut got).expect("içerik");
+    assert_eq!(got, "çay ğ 🙂\niki\n");
+
+    // Masaüstü -> Neovim: içerik ancak yapıştırınca istenir.
+    session.desktop_data(Data::Offer(7, vec!["UTF8_STRING".into()]));
+    assert!(session.take_data().is_none(), "yankı yok, erken okuma yok");
+    for answer in [true, false] {
+        let _ = fs::remove_file(&result);
+        session.exec_lua_for_test(&format!(
+            "vim.fn.writefile({{vim.fn.getreg('+')}}, {}, 'b')",
+            lua_path(&result)
+        ));
+        let mut held = Vec::new();
+        let start = Instant::now();
+        while fs::read(&result).map_or(true, |b| b.is_empty()) {
+            session.pump();
+            while let Some(d) = session.take_data() {
+                let Data::Read(7, mime, Pipe(Some(fd))) = d else {
+                    panic!("beklenmeyen: {d:?}");
+                };
+                assert_eq!(mime, "UTF8_STRING");
+                if answer {
+                    std::fs::File::from(fd.try_clone().expect("fd"))
+                        .write_all("masaüstü metni".as_bytes())
+                        .expect("yaz");
+                } else {
+                    // Takılı kaynak: boru açık kalır, yanıt gelmez.
+                    held.push(fd);
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "Neovim kilitlendi"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let got = fs::read_to_string(&result).expect("sonuç");
+        if answer {
+            assert_eq!(got, "masaüstü metni");
+        } else {
+            // writefile satır sonunu NUL yazar.
+            assert_eq!(got.replace('\0', "\n"), "çay ğ 🙂\niki\n", "son bilinen değer");
+        }
+    }
+}
+
+fn lua_path(path: &Path) -> String {
+    lua_quote(path.to_str().expect("UTF-8 yol"))
 }
