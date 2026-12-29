@@ -12,7 +12,7 @@ local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close", "zoom", "fullscreen" }
+local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "markdown", "jupyter", "image", "pdf", "music", "video", "list", "close", "zoom", "fullscreen" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -45,7 +45,7 @@ end
 
 function M.execute(fargs)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|pdf|music|video|list|close|zoom|fullscreen> ...")
+    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|markdown|jupyter|image|pdf|music|video|list|close|zoom|fullscreen> ...")
     return
   end
 
@@ -83,6 +83,10 @@ function M.execute(fargs)
       return
     end
     return typst.open()
+  elseif sub == "markdown" then
+    return require("nvgui.markdown").command(slice_from(fargs, 2))
+  elseif sub == "jupyter" then
+    return require("nvgui.jupyter").command(slice_from(fargs, 2))
   elseif sub == "image" then
     if not ensure_attached() then
       return
@@ -184,6 +188,15 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
   end
 
   local sub = tokens[2]
+  if sub == "markdown" or sub == "jupyter" then
+    local choices = sub == "markdown" and { "export" } or require("nvgui.jupyter").COMMANDS
+    if sub == "markdown" and arg_index > 3 then
+      return safe_getcompletion(arg_lead, "file")
+    end
+    return vim.tbl_filter(function(s)
+      return vim.startswith(s, arg_lead)
+    end, choices)
+  end
   if sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
     return safe_getcompletion(arg_lead, "file")
   elseif sub == "music" then
@@ -235,7 +248,7 @@ function M.setup(get_config)
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, pdf, music, video, list, close, zoom, fullscreen)",
+    desc = "nvgui komutları (open, run, canvas, triangle, typst, markdown, jupyter, image, pdf, music, video, list, close, zoom, fullscreen)",
   })
 end
 

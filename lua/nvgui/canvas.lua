@@ -304,7 +304,9 @@ function M.new(opts)
   end
 
   local argv = lifecycle.validate_argv(opts.argv)
-  local placement = lifecycle.validate_placement(opts.placement)
+  -- "hidden": pencereye yerleştirmeden (Markdown önizlemesi pencereyi kendisi eşler).
+  local hidden = opts.placement == "hidden"
+  local placement = not hidden and lifecycle.validate_placement(opts.placement)
 
   local entry = lifecycle.create_proxy({
     kind = "canvas",
@@ -331,9 +333,11 @@ function M.new(opts)
     cwd = entry.cwd,
   })
 
-  local win = lifecycle.place(entry.buf, placement)
-  obj.win = win
-  ensure_buf_viewports(entry.buf)[win] = default_viewport()
+  if not hidden then
+    local win = lifecycle.place(entry.buf, placement)
+    obj.win = win
+    ensure_buf_viewports(entry.buf)[win] = default_viewport()
+  end
   sync.sync_wins()
 
   return obj
@@ -357,6 +361,14 @@ end
 function M._on_viewport(win, scroll_x, scroll_y, zoom)
   local id = sync.to_int(win)
   if not id or not is_finite(scroll_x) or not is_finite(scroll_y) or not is_finite(zoom) or zoom <= 0 then
+    return false
+  end
+  local active = sync.win_buf(id)
+  if active ~= nil then
+    if viewports[active] or lifecycle.get(active) then
+      ensure_buf_viewports(active)[id] = { scroll_x = scroll_x, scroll_y = scroll_y, zoom = zoom }
+      return true
+    end
     return false
   end
   for _, map in pairs(viewports) do

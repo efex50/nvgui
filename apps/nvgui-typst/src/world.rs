@@ -366,6 +366,14 @@ impl CompiledSources {
         &self.root
     }
 
+    pub fn main_id(&self) -> FileId {
+        self.main_id
+    }
+
+    pub fn main_source(&self) -> Option<Source> {
+        self.sources.get(&self.main_id).cloned()
+    }
+
     pub fn file_id_to_path(&self, id: FileId) -> Option<&Path> {
         self.paths.get(&id).map(PathBuf::as_path)
     }

@@ -122,6 +122,9 @@ function M.set_hooks(hooks)
   if hooks.get_surfaces ~= nil then
     state.hooks.get_surfaces = hooks.get_surfaces
   end
+  if hooks.shown_buf ~= nil then
+    state.hooks.shown_buf = hooks.shown_buf
+  end
 end
 
 function M.get_chan()
@@ -136,13 +139,18 @@ function M.is_attached()
   return state.chan ~= nil
 end
 
+function M.win_buf(win)
+  return state.win_buf[win]
+end
+
 --- Bağlı tek GUI kanalına bildirim yollar. Kanal bağlı değilse veya geçersizse false döner.
 function M.notify(kind, payload)
   local chan = validate_chan(state.chan)
   if not chan then
     return false
   end
-  local ok, err = pcall(vim.rpcnotify, chan, "nvgui", kind, payload or {})
+  local body = (type(payload) == "table" and next(payload) ~= nil) and payload or vim.empty_dict()
+  local ok, err = pcall(vim.rpcnotify, chan, "nvgui", kind, body)
   if not ok then
     if tostring(err):find("Invalid channel", 1, true) then
       clear_channel()
@@ -180,6 +188,10 @@ function M.sync_wins()
       local buf = buf_ok and validate_chan(raw_buf) or nil
       if buf then
         seen[win] = true
+        -- Pencere başka bir buffer'ın surface'ini gösterebilir (Markdown önizlemesi).
+        if state.hooks.shown_buf then
+          buf = state.hooks.shown_buf(win, buf)
+        end
         if state.win_buf[win] ~= buf then
           state.win_buf[win] = buf
           M.notify("win_buf", { win = win, buf = buf })

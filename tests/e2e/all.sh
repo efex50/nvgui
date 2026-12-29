@@ -16,6 +16,8 @@ modes.sh
 unicode.sh
 triangle.sh
 typst.sh
+markdown.sh
+jupyter.sh
 pan.sh
 keymap.sh
 popup.sh

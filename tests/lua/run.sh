@@ -37,4 +37,10 @@ timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/t
 echo "==> tests/lua/test_mpv.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_mpv.lua"
 
+echo "==> tests/lua/test_markdown.lua"
+timeout 60 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_markdown.lua"
+
+echo "==> tests/lua/test_jupyter.lua"
+timeout 60 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -c "runtime plugin/nvgui.lua" -l "$ROOT/tests/lua/test_jupyter.lua"
+
 echo "==> Tüm Lua testleri geçti"

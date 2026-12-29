@@ -107,6 +107,11 @@ local function wire()
       lifecycle._on_buf_wiped(buf)
     end,
     on_sync = lifecycle.sweep,
+    shown_buf = function(win, buf)
+      -- Modül yüklenmemişse önizleme de yoktur.
+      local markdown = package.loaded["nvgui.markdown"]
+      return markdown and markdown.shown_buf(win, buf) or buf
+    end,
     get_config = gui_config,
     get_surfaces = function()
       return lifecycle.get_surfaces()
@@ -243,6 +248,12 @@ function M.setup(opts)
     end
     mpv.setup(config.mpv)
   end
+  if opts.markdown ~= nil then
+    require("nvgui.markdown").setup(opts.markdown)
+  end
+  if opts.jupyter ~= nil then
+    require("nvgui.jupyter").setup(opts.jupyter)
+  end
   wire()
   sync.notify("config", gui_config())
   return M
@@ -264,11 +275,21 @@ function M._attach(chan, caps)
   gui.on_attach()
   vim.schedule(image._on_attach)
   vim.schedule(pdf._on_attach)
+  vim.schedule(function()
+    require("nvgui.markdown")._on_attach()
+  end)
   return response
 end
 
 function M._detach(chan)
-  return sync._detach(chan)
+  local detached = sync._detach(chan)
+  if detached then
+    local markdown = package.loaded["nvgui.markdown"]
+    if markdown then
+      markdown._on_detach()
+    end
+  end
+  return detached
 end
 
 function M._on_font_rejected(family)
