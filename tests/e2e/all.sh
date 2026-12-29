@@ -23,6 +23,7 @@ workspace.sh
 session.sh
 tty.sh
 remote.sh
+remote_app.sh
 connect.sh
 dmabuf.sh
 image.sh
@@ -53,6 +54,8 @@ for s in $SCENARIOS; do
   fi
   limit=90
   if [ "$name" = "preview" ] || [ "$name" = "ime" ]; then limit=60; fi
+  # ControlPersist=60 temizliği beklenir.
+  if [ "$name" = "remote_app" ]; then limit=180; fi
   if timeout "$limit" env $extra_env OUT="$scen_out" "$E2E_DIR/run.sh" "$E2E_DIR/$s"; then
     dur="$(($(date +%s) - start_ts))"
     PASS=$((PASS + 1))
