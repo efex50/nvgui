@@ -1,0 +1,4 @@
+interface:
+  display_name: "nvgui Lua"
+  short_description: "nvgui için Lua eklentileri yaz ve test et"
+  default_prompt: "Bir PDF seçicisine $nvgui-lua ile grafik önizleme ekle."

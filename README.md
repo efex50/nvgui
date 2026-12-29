@@ -44,6 +44,8 @@ target/release/nvgui --clean belge.typ
 | `:Nvgui run <program>` | Wayland uygulamasını split'te açar; `i` ile içine gir, `Esc Esc` ya da `Ctrl+\` ile çık |
 | `:Nvgui remote <hedef> <komut...>` | Yalnız o uygulamayı sunucuda çalıştırıp yerel split'te gösterir |
 
+- [Lua eklenti API’si](docs/LUA_API.md) — Wayland, Canvas, seçici önizlemeleri ve örnekler
+- [nvgui-lua agent skill](.agents/skills/nvgui-lua/SKILL.md) — `$nvgui-lua ile dosya seçicime PDF önizlemesi ekle.`
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — kararlar, sahiplik, protokoller
 - [docs/ROADMAP.md](docs/ROADMAP.md) — kilometre taşları ve iş paketleri
 - [AGENTS.md](AGENTS.md) — kod yazan ajanlar için kurallar
