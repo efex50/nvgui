@@ -122,6 +122,8 @@ enum PendingMapping {
 }
 
 struct CanvasMeta {
+    pointer_drag: Option<bool>,
+    pointer_local: Option<Point>,
     buf: BufId,
     proc: Option<CanvasProcess>,
     connected: bool,
@@ -860,6 +862,20 @@ impl Session {
                 self.font_size = size.clamp(6.0, 72.0);
                 self.refresh_font();
             }
+            LuaEvent::CanvasPointer { buf, drag, sample } => {
+                if let Some(owner) = self.table.surface_for_buf(buf)
+                    && let Some(meta) = self.canvas_meta.get_mut(&owner)
+                {
+                    meta.pointer_drag = Some(drag);
+                    if !drag {
+                        meta.pointer_local = None;
+                    }
+                    if let Some(action) = sample {
+                        let pos = self.canvas_position(owner);
+                        self.send_canvas_pointer(owner, &action, pos);
+                    }
+                }
+            }
             LuaEvent::CanvasMessage { buf, data } => self.handle_lua_canvas_message(buf, data),
             LuaEvent::Viewport {
                 win,
@@ -1077,6 +1093,8 @@ impl Session {
         self.canvas_meta.insert(
             sref,
             CanvasMeta {
+                pointer_drag: None,
+                pointer_local: None,
                 buf,
                 proc: Some(proc),
                 connected: false,
@@ -1904,6 +1922,11 @@ impl Session {
         match &event {
             PlatformEvent::Key(k) => {
                 self.current_modifiers = k.modifiers;
+                // Değiştirici bilgisi tuş olayından sonra gelir: Ctrl'ün kendi basış ve bırakışı
+                // eski durumu taşır, Ctrl+tık bunu kullanamaz.
+                if k.keysym.starts_with("Control_") {
+                    self.current_modifiers.ctrl = k.pressed;
+                }
             }
             PlatformEvent::Focus(false) => {
                 self.current_modifiers = Modifiers::default();
@@ -2173,6 +2196,13 @@ impl Session {
                 Route::CanvasPress { target } => self.handle_canvas_press(target),
                 Route::CanvasDrag { target, delta } => self.handle_canvas_drag(target, delta),
                 Route::CanvasDragEnd { target } => {
+                    if let Some(local) = self
+                        .canvas_meta
+                        .get_mut(&target.owner)
+                        .and_then(|m| m.pointer_local.take())
+                    {
+                        self.send_canvas_pointer(target.owner, "end", Some((target, local)));
+                    }
                     if let Some(win) = self.canvas_drag_win.take() {
                         let vp = self.logical_viewport(target.owner, win);
                         self.notify_lua_viewport(win, vp.scroll.x, vp.scroll.y, vp.zoom);
@@ -2263,7 +2293,62 @@ impl Session {
         }
     }
 
+    fn canvas_position(&self, owner: SurfaceRef) -> Option<(ImageKey, Point)> {
+        let hit = hit_test(
+            &self.scene,
+            &self.published_grids,
+            self.renderer.cell_size(),
+            self.last_pointer_pos,
+        )?;
+        match hit.target {
+            InputTarget::Image(key) if key.owner == owner => Some((key, hit.local)),
+            _ => None,
+        }
+    }
+
+    fn send_canvas_pointer(
+        &mut self,
+        owner: SurfaceRef,
+        action: &str,
+        pos: Option<(ImageKey, Point)>,
+    ) {
+        let mut fields = vec![
+            (Value::from("type"), Value::from("pointer")),
+            (Value::from("action"), Value::from(action)),
+        ];
+        if let Some((key, p)) = pos
+            && let Some(size) = self.image_sizes.get(&key)
+        {
+            fields.push((
+                Value::from("u"),
+                Value::from((p.x / size.width.max(1) as f32).clamp(0., 1.)),
+            ));
+            fields.push((
+                Value::from("v"),
+                Value::from((p.y / size.height.max(1) as f32).clamp(0., 1.)),
+            ));
+        }
+        let mut raw = Vec::new();
+        if let Err(err) = rmpv::encode::write_value(&mut raw, &Value::Map(fields)) {
+            tracing::warn!(%err,"fare iletisi kodlanamadı");
+        } else if let Some(srv) = &self.canvas_server
+            && let Err(err) = srv.send(owner, CanvasCmd::Message(raw))
+        {
+            tracing::warn!(%err,"fare iletisi gönderilemedi");
+        }
+    }
+
     fn handle_canvas_press(&mut self, target: ImageKey) {
+        if self
+            .canvas_meta
+            .get(&target.owner)
+            .is_some_and(|m| m.pointer_drag == Some(true))
+            && let Some(pos) = self.canvas_position(target.owner)
+            && let Some(meta) = self.canvas_meta.get_mut(&target.owner)
+        {
+            meta.pointer_local = Some(pos.1);
+            self.send_canvas_pointer(target.owner, "start", Some(pos));
+        }
         let win = self.focus_window_under_pointer();
         self.canvas_drag_win = win
             .filter(|w| self.table.buf_for_win(*w) == self.table.buf_for_surface(target.owner.id));
@@ -2287,6 +2372,17 @@ impl Session {
     }
 
     fn handle_canvas_drag(&mut self, target: ImageKey, delta: Point) {
+        if let Some(local) = self
+            .canvas_meta
+            .get_mut(&target.owner)
+            .and_then(|m| m.pointer_local.as_mut())
+        {
+            local.x += delta.x;
+            local.y += delta.y;
+            let p = *local;
+            self.send_canvas_pointer(target.owner, "move", Some((target, p)));
+            return;
+        }
         let Some(win) = self.canvas_drag_win else {
             return;
         };
@@ -2314,6 +2410,24 @@ impl Session {
     }
 
     fn handle_canvas_click(&mut self, target: ImageKey, local: Point, button: u32) {
+        if button == BTN_LEFT
+            && let Some(meta) = self.canvas_meta.get_mut(&target.owner)
+            && meta.pointer_drag.is_some()
+        {
+            let drawing = meta.pointer_local.take().is_some();
+            if self.current_modifiers.ctrl || drawing {
+                self.send_canvas_pointer(
+                    target.owner,
+                    if self.current_modifiers.ctrl {
+                        "reverse"
+                    } else {
+                        "end"
+                    },
+                    Some((target, local)),
+                );
+                return;
+            }
+        }
         if let Some(size) = self.image_sizes.get(&target).copied()
             && size.width > 0
             && size.height > 0

@@ -33,6 +33,9 @@ media.sh
 window.sh
 preview.sh
 pdf.sh
+gallery.sh
+pdf_notes.sh
+synctex.sh
 "
 
 # Argüman verilirse yalnızca o senaryolar: all.sh popup workspace

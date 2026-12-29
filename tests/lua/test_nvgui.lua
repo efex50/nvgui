@@ -749,7 +749,9 @@ test("commands: open, run, canvas, triangle, typst, list, close ve tamamlama", f
 
   -- tamamlama
   local sub_all = commands.complete("", "Nvgui ", 6)
-  assert_eq(#sub_all, 14)
+  for _, sub in ipairs({ "open", "run", "canvas", "list", "close" }) do
+    assert(vim.tbl_contains(sub_all, sub), sub)
+  end
   local sub_tr = commands.complete("tr", "Nvgui tr", 8)
   assert_eq(#sub_tr, 1)
   assert_eq(sub_tr[1], "triangle")

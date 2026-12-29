@@ -41,6 +41,7 @@ local config = {
   keymaps = true,
   handlers = normalize_handlers(nil),
   image = {
+    wrap = true,
     auto_open = true,
     telescope = true,
   },
@@ -170,6 +171,7 @@ function M.setup(opts)
     if opts.image.telescope ~= nil then
       config.image.telescope = opts.image.telescope == true
     end
+    if opts.image.wrap ~= nil then config.image.wrap = opts.image.wrap == true end
     image.setup(config.image)
   end
   if opts.pdf ~= nil then

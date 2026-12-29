@@ -160,6 +160,12 @@ pub enum LuaEvent {
         argv: Vec<String>,
         cwd: String,
     },
+    /// Sürüklemeyi üreticiye yönlendir veya o anki fare konumunu iste.
+    CanvasPointer {
+        buf: BufId,
+        drag: bool,
+        sample: Option<String>,
+    },
     /// Lua eklentisi -> canvas üreticisi; içerik eklentiye aittir.
     CanvasMessage {
         buf: BufId,
