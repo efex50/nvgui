@@ -749,7 +749,9 @@ test("commands: open, run, canvas, triangle, typst, list, close ve tamamlama", f
 
   -- tamamlama
   local sub_all = commands.complete("", "Nvgui ", 6)
-  assert_eq(#sub_all, 13)
+  assert_eq(#sub_all, 15)
+  assert_eq(commands.complete("col", "Nvgui col", 9)[1], "color")
+  assert_eq(commands.complete("di", "Nvgui di", 8)[1], "diff")
   local sub_tr = commands.complete("tr", "Nvgui tr", 8)
   assert_eq(#sub_tr, 1)
   assert_eq(sub_tr[1], "triangle")

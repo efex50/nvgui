@@ -210,7 +210,15 @@ local function build_argv(self, sock_path)
     argv[#argv + 1] = self._extra_args[i]
   end
   for i = 1, #self._user_args do
-    argv[#argv + 1] = self._user_args[i]
+    local arg = self._user_args[i]
+    if not (self._mpris and arg:lower():match("^%-%-scripts?[^=]*=.*mpris")) then
+      argv[#argv + 1] = arg
+    end
+  end
+  if self._mpris then
+    -- mpv tek bir otomatik betiği dışlayamaz. Bu müzik sürecinde tuşların tek sahibi MPRIS.
+    argv[#argv + 1] = "--input-media-keys=no"
+    argv[#argv + 1] = "--load-scripts=no"
   end
   -- Dosyalar komut satırında verilince mpv, IPC bağlanmadan açmaya başlar.
   local files = self._initial_files
@@ -969,6 +977,7 @@ function M.new(opts)
     kind = kind,
     state = "baslatiliyor",
     _cmd = cmd,
+    _mpris = kind == "audio" and opts.mpris,
     _user_args = user_args,
     _extra_args = extra_args,
     _initial_files = opts.files and validate_string_list(opts.files, "files") or nil,

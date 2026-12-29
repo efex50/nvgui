@@ -30,6 +30,10 @@ media.sh
 window.sh
 preview.sh
 pdf.sh
+color.sh
+gitdiff.sh
+mpris.sh
+pickers.sh
 "
 
 # Argüman verilirse yalnızca o senaryolar: all.sh popup workspace
@@ -53,6 +57,8 @@ for s in $SCENARIOS; do
   fi
   limit=90
   if [ "$name" = "preview" ] || [ "$name" = "ime" ]; then limit=60; fi
+  # Üç eklenti, her biri dört tür ve üç kapatma yolu.
+  if [ "$name" = "pickers" ]; then limit=180; fi
   if timeout "$limit" env $extra_env OUT="$scen_out" "$E2E_DIR/run.sh" "$E2E_DIR/$s"; then
     dur="$(($(date +%s) - start_ts))"
     PASS=$((PASS + 1))
