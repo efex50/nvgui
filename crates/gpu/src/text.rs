@@ -15,6 +15,7 @@ use nvgui_core::geometry::Size;
 use crate::atlas::{AtlasKind, GlyphAtlas, GlyphBitmap};
 use crate::colr;
 use crate::device::Options;
+use crate::emoji;
 use crate::quad::GlyphInstance;
 
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +53,7 @@ pub(crate) struct TextEngine {
     /// Biçim (kalın, italik) başına küme → glifler; isabet yolu bellek ayırmaz.
     shape_cache: [HashMap<String, Rc<[ShapedGlyph]>>; 4],
     colrv1_fonts: HashMap<fontdb::ID, bool>,
+    emoji_family: Option<String>,
 }
 
 struct LoadedFonts {
@@ -110,6 +112,7 @@ impl TextEngine {
             default_mono,
         } = take_fonts();
         let swash = SwashCache::new();
+        let emoji_family = emoji::color_family(font_system.db());
         let sanitized = sanitize_options(opts);
         let resolved_family = resolve_font_family(
             font_system.db(),
@@ -137,6 +140,7 @@ impl TextEngine {
             font_version: 1,
             shape_cache: Default::default(),
             colrv1_fonts: HashMap::new(),
+            emoji_family,
         }
     }
 
@@ -259,7 +263,12 @@ impl TextEngine {
             return Rc::clone(cached);
         }
 
-        let family = family_from_name(&self.resolved_family);
+        let emoji = self
+            .emoji_family
+            .as_deref()
+            .filter(|_| emoji::wants_color(text));
+        let family = emoji.map_or_else(|| family_from_name(&self.resolved_family), Family::Name);
+        let (bold, italic) = (bold && emoji.is_none(), italic && emoji.is_none());
         let attrs = Attrs::new()
             .family(family)
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
@@ -641,6 +650,25 @@ mod tests {
             face.weight,
             face.post_script_name
         );
+    }
+
+    #[test]
+    fn emoji_uses_installed_color_font() {
+        let mut engine = TextEngine::new(Options {
+            font_family: "monospace".to_owned(),
+            font_px: 16.0,
+        });
+        let Some(family) = engine.emoji_family.clone() else {
+            eprintln!("ATLANDI: renkli emoji yazı tipi kurulu değil");
+            return;
+        };
+        for bold in [false, true] {
+            let shaped = engine.shape_cluster("😀", bold, false);
+            assert_eq!(shaped.len(), 1);
+            let db = engine.font_system.db();
+            let face = db.face(shaped[0].cache_key.font_id).expect("yüz");
+            assert!(face.families.iter().any(|(f, _)| *f == family), "{face:?}");
+        }
     }
 
     #[test]

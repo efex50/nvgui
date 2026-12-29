@@ -15,6 +15,7 @@ mod cells;
 mod colr;
 mod device;
 mod dmabuf;
+mod emoji;
 mod offscreen;
 mod quad;
 mod renderer;
