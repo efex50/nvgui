@@ -16,6 +16,7 @@ target/release/nvgui --clean belge.typ
 | `:Nvgui typst` | Canlı typst önizlemesi (kaydetmeden güncellenir) |
 | `:Nvgui triangle` | RGBA üçgen, canvas testi |
 | `:Nvgui run <program>` | Wayland uygulamasını split'te açar; `i` ile içine gir, `Esc Esc` ya da `Ctrl+\` ile çık |
+| `:Nvgui remote <hedef> <komut...>` | Yalnız o uygulamayı sunucuda çalıştırıp yerel split'te gösterir |
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — kararlar, sahiplik, protokoller
 - [docs/ROADMAP.md](docs/ROADMAP.md) — kilometre taşları ve iş paketleri
@@ -42,6 +43,8 @@ Uzak oturum: `nvgui --connect efeserver` (ssh takma adı ya da `[kullanıcı@]su
 
 - **Tam:** sunucuda nvgui ve bir Vulkan sürücüsü (yazılımsal da olur) gerekir. İki uçtaki nvgui sürümü farklıysa ayrıca iki tarafta `waypipe` gerekir ve açılış yavaşlar. ssh bağlantısı pencere kapandıktan sonra 10 dakika açık tutulur, böylece sonraki açılış hızlıdır. Uygulamalar, resim ve PDF sunucuda çalışır. Zip paketinden `nvgui --connect efeserver --install` bu sürümü sunucuda `~/opt/nvgui` altına kurar ya da günceller. Ses taşınmaz.
 - **Düz:** bunlardan biri eksikse nedenini yazar ve [nvssh](https://github.com/efex50/nvssh) gibi çalışır: sunucuda `nvim` yeter, pencereyi yerel nvgui çizer, gömülü uygulama yoktur. Aynı adlı canlı bir nvssh oturumu varsa ona bağlanır. `--ui-only` bu yolu zorlar.
+
+Tek uzak uygulama: `:Nvgui remote efeserver foot -T "iki sözcük"` ya da `require('nvgui').remote({ host = 'ssh://efe@sunucu:2222', argv = { 'foot' }, cwd = '~/proje', placement = 'split' })`. Neovim ve dosyalar yerelde kalır. Hedef `kullanıcı@sunucu`, `~/.ssh/config` takma adı (sekmeyle tamamlanır) ya da `ssh://` adresidir. İki tarafta `waypipe` gerekir, sunucuda nvgui gerekmez. Parola, anahtar parolası ya da bilinmeyen host anahtarı altta açılan terminalde sorulur. Aynı hedefteki uygulamalar tek SSH bağlantısını paylaşır; son uygulama kapandıktan 60 sn sonra bağlantı da kapanır. Buffer'ı silmek uzaktaki uygulamayı sonlandırır. Bağlantı koparsa yalnız o yüzey düşer ve nedeni yazar; uzaktaki süreç en geç yaklaşık 20 sn içinde temizlenir. Sunucudaki giriş kabuğu POSIX uyumlu olmalıdır. Ses taşınmaz.
 
 Ayarlar (`init.lua`):
 

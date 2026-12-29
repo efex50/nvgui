@@ -92,6 +92,15 @@ local function render_lines(entry)
   if entry.cwd and entry.cwd ~= "" then
     lines[#lines + 1] = "Dizin:    " .. entry.cwd
   end
+  if entry.host then
+    lines[#lines + 1] = "Sunucu:   " .. entry.host
+  end
+  if entry.remote_cwd then
+    lines[#lines + 1] = "Dizin:    " .. entry.remote_cwd
+  end
+  if entry.first_window_ms then
+    lines[#lines + 1] = "İlk pencere: " .. entry.first_window_ms .. " ms"
+  end
   return lines
 end
 
@@ -107,7 +116,10 @@ local function update_buffer_view(entry)
     argv = copy_list(entry.argv),
   }
 
-  local lines = render_lines(entry)
+  -- Uzak argümanlar yeni satır içerebilir.
+  local lines = vim.tbl_map(function(line)
+    return (line:gsub("\n", "\\n"))
+  end, render_lines(entry))
   local ok = pcall(function()
     vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -245,6 +257,18 @@ function M.emit(buf, event, ...)
   end
 end
 
+--- Görünümü yeniler; `message` verilirse durum satırının nedeni olur.
+function M.annotate(buf, message)
+  local entry = M.get(buf)
+  if not entry then
+    return
+  end
+  if message then
+    entry.info.message = message
+  end
+  update_buffer_view(entry)
+end
+
 --- GUI tarafından surface durumu değiştiğinde çağrılır.
 function M._on_state(buf, state, info)
   local id = sync.to_int(buf)
@@ -327,12 +351,15 @@ function M.get_surfaces()
   table.sort(ids)
   for i = 1, #ids do
     local entry = surfaces[ids[i]]
-    out[i] = {
-      buf = entry.buf,
-      kind = entry.kind,
-      argv = copy_list(entry.argv),
-      cwd = entry.cwd,
-    }
+    -- Uzak uygulama henüz bağlanıyorsa GUI onu başlatmamalı.
+    if not entry.pending then
+      out[#out + 1] = {
+        buf = entry.buf,
+        kind = entry.kind,
+        argv = copy_list(entry.spawn_argv or entry.argv),
+        cwd = entry.cwd,
+      }
+    end
   end
   return out
 end
