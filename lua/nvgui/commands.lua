@@ -12,7 +12,7 @@ local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close" }
+local SUBCOMMANDS = { "open", "run", "canvas", "triangle", "typst", "image", "pdf", "music", "video", "list", "close", "zoom", "fullscreen" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -45,7 +45,7 @@ end
 
 function M.execute(fargs)
   if type(fargs) ~= "table" or #fargs == 0 then
-    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|pdf|music|video|list|close> ...")
+    notify_err("kullanım: :Nvgui <open|run|canvas|triangle|typst|image|pdf|music|video|list|close|zoom|fullscreen> ...")
     return
   end
 
@@ -135,6 +135,16 @@ function M.execute(fargs)
     end
     vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO)
     return items
+  elseif sub == "zoom" then
+    return require("nvgui.zoom").toggle()
+  elseif sub == "fullscreen" then
+    local states = { on = true, off = false }
+    local arg = fargs[2] or "toggle"
+    if arg ~= "toggle" and states[arg] == nil then
+      notify_err("kullanım: :Nvgui fullscreen [on|off|toggle]")
+      return
+    end
+    return require("nvgui.gui").fullscreen(states[arg])
   elseif sub == "close" then
     local target = fargs[2] and tonumber(fargs[2]) or vim.api.nvim_get_current_buf()
     local buf = sync.to_int(target)
@@ -196,6 +206,10 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
       return safe_getcompletion(arg_lead, "shellcmd")
     end
     return safe_getcompletion(arg_lead, "file")
+  elseif sub == "fullscreen" then
+    return vim.tbl_filter(function(s)
+      return vim.startswith(s, arg_lead)
+    end, { "on", "off", "toggle" })
   elseif sub == "close" then
     local items = lifecycle.list()
     local matches = {}
@@ -221,7 +235,7 @@ function M.setup(get_config)
   end, {
     nargs = "+",
     complete = M.complete,
-    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, pdf, music, video, list, close)",
+    desc = "nvgui komutları (open, run, canvas, triangle, typst, image, pdf, music, video, list, close, zoom, fullscreen)",
   })
 end
 

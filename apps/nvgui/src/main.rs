@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nvgui_core::input::PlatformEvent;
-use nvgui_host::{HostEvent, HostInput, apply_cursor, keymap};
-use nvgui_session::{Engine, Session, SessionConfig, SessionEvent};
+use nvgui_host::{HostEvent, HostInput, apply_cursor, apply_fullscreen, keymap};
+use nvgui_session::{Engine, NvimStartup, Session, SessionConfig, SessionEvent};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cli::{CliArgs, ParseOutcome};
 
@@ -33,7 +33,7 @@ enum UserEvent {
 }
 
 struct App {
-    args: Option<CliArgs>,
+    args: Option<(CliArgs, NvimStartup)>,
     keymap: Option<String>,
     proxy: EventLoopProxy<UserEvent>,
     window: Option<Arc<Window>>,
@@ -47,13 +47,14 @@ struct App {
 impl App {
     fn new(
         args: CliArgs,
+        startup: NvimStartup,
         keymap: Option<String>,
         layout_group: u32,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Self {
         let input = HostInput::new(keymap.as_deref(), layout_group);
         Self {
-            args: Some(args),
+            args: Some((args, startup)),
             keymap,
             proxy,
             window: None,
@@ -90,6 +91,9 @@ impl App {
         }
         if let Some(cursor) = session.take_cursor_update() {
             apply_cursor(window, cursor);
+        }
+        if let Some(on) = session.take_fullscreen_request() {
+            apply_fullscreen(window, on);
         }
         if let Some(ime) = session.take_ime_update() {
             window.set_ime_allowed(ime);
@@ -133,7 +137,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.is_some() {
             return;
         }
-        let Some(args) = self.args.take() else {
+        let Some((args, startup)) = self.args.take() else {
             return;
         };
 
@@ -141,7 +145,8 @@ impl ApplicationHandler<UserEvent> for App {
             // Masaüstü, simgeyi `nvgui.desktop` ile bu ad üzerinden eşler.
             .with_name("nvgui", "nvgui")
             .with_title("nvgui")
-            .with_inner_size(LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
+            .with_inner_size(LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT))
+            .with_fullscreen(args.fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -154,10 +159,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.input.read_geometry(&window);
         let size = self.input.size();
         let scale = self.input.scale();
-        let proxy = self.proxy.clone();
-        let waker = Arc::new(move || {
-            let _ = proxy.send_event(UserEvent::Wake);
-        });
+        let waker = waker(&self.proxy);
 
         let frame_interval = window
             .current_monitor()
@@ -175,7 +177,7 @@ impl ApplicationHandler<UserEvent> for App {
         cfg.keymap = self.keymap.take();
         cfg.frame_interval = frame_interval;
 
-        let mut session = match Session::new_window(cfg, Arc::clone(&window)) {
+        let mut session = match Session::new_window(cfg, startup, Arc::clone(&window)) {
             Ok(s) => s,
             Err(err) => {
                 self.init_error = Some(err);
@@ -333,6 +335,13 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+fn waker(proxy: &EventLoopProxy<UserEvent>) -> Arc<dyn Fn() + Send + Sync> {
+    let proxy = proxy.clone();
+    Arc::new(move || {
+        let _ = proxy.send_event(UserEvent::Wake);
+    })
+}
+
 fn main() -> ExitCode {
     nvgui_host::init_tracing();
 
@@ -366,6 +375,7 @@ fn main() -> ExitCode {
         }
     };
 
+    nvgui_session::preload_fonts();
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(el) => el,
         Err(err) => {
@@ -374,6 +384,14 @@ fn main() -> ExitCode {
         }
     };
     let proxy = event_loop.create_proxy();
+    // Neovim pencereyle aynı anda açılır; en uzun iş onun başlangıcıdır.
+    let startup = match NvimStartup::connect(&args.endpoint, waker(&proxy)) {
+        Ok(startup) => startup,
+        Err(err) => {
+            eprintln!("nvgui: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     let km_proxy = proxy.clone();
     let initial_km = keymap::start_keymap_watcher(move |ev| match ev {
         keymap::HostKeymapEvent::Keymap(km) => {
@@ -384,7 +402,7 @@ fn main() -> ExitCode {
         }
     });
     let _keymap_watcher = initial_km.watcher;
-    let mut app = App::new(args, initial_km.keymap, initial_km.group, proxy);
+    let mut app = App::new(args, startup, initial_km.keymap, initial_km.group, proxy);
 
     if let Err(err) = event_loop.run_app(&mut app) {
         eprintln!("nvgui: olay döngüsü hatası: {err}");

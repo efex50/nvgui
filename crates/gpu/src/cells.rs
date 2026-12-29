@@ -10,7 +10,7 @@ use nvgui_core::ui::{CursorShape, HlAttr};
 use crate::atlas::GlyphAtlas;
 use crate::boxdraw::emit_box_or_block;
 use crate::quad::{GlyphInstance, RectInstance};
-use crate::text::TextEngine;
+use crate::text::{GlyphClip, TextEngine};
 
 pub(crate) struct CachedGrid {
     revision: u64,
@@ -112,6 +112,9 @@ fn build_grid(
     let curl_h = (cell_h - baseline).clamp(3.0, 6.0);
     let curl_y = (cell_h - curl_h).max(0.0);
 
+    let grid_w = grid.width as f32 * cell_w;
+    let grid_h = grid.height as f32 * cell_h;
+
     let mut bg_rects = Vec::new();
     let mut box_rects = Vec::new();
     let mut mask_glyphs = Vec::new();
@@ -181,6 +184,13 @@ fn build_grid(
                         cx,
                         cy,
                         cell_span,
+                        // Taşma en çok bir hücredir ve grid'in dışına, komşu bölmeye geçmez.
+                        GlyphClip {
+                            x0: -cx.min(cell_w),
+                            y0: -cy.min(cell_h),
+                            x1: (grid_w - cx).min(slot_w + cell_w),
+                            y1: (grid_h - cy).min(cell_h * 2.0),
+                        },
                         fg_rgba,
                         device,
                         queue,
@@ -357,6 +367,13 @@ pub(crate) fn emit_cursor(
                         cx,
                         cy,
                         span,
+                        // Hücre dışındaki kısmı grid kendi rengiyle zaten çizdi.
+                        GlyphClip {
+                            x0: 0.0,
+                            y0: 0.0,
+                            x1: slot_w,
+                            y1: cell_h,
+                        },
                         fg_rgba,
                         device,
                         queue,
@@ -367,6 +384,53 @@ pub(crate) fn emit_cursor(
                         color_out,
                     );
                 }
+            }
+            // İmleç, komşu harflerin bu hücreye taşan kısmını örttü; onları da üstüne çiz.
+            let left = cursor.col.checked_sub(1).map(|col| {
+                let wide = row_start
+                    .checked_add(col as usize)
+                    .and_then(|i| grid.cells.get(i))
+                    .is_some_and(|c| c.text.is_empty());
+                if wide { col.saturating_sub(1) } else { col }
+            });
+            for col in left.into_iter().chain([cursor.col + span]) {
+                let Some(near) = row_start
+                    .checked_add(col as usize)
+                    .filter(|_| col < grid.width)
+                    .and_then(|i| grid.cells.get(i))
+                else {
+                    continue;
+                };
+                let mut chars = near.text.chars();
+                let is_box = matches!((chars.next(), chars.next()), (Some(ch), None)
+                    if emit_box_or_block(ch, 0.0, 0.0, cell_w, cell_h, [0.0; 4], &mut Vec::new()));
+                if near.text.is_empty() || near.text == " " || is_box {
+                    continue;
+                }
+                let attr = grids.highlights.get(&near.hl).copied().unwrap_or_default();
+                let offset = (cursor.col as f32 - col as f32) * cell_w;
+                text.emit_cluster(
+                    &near.text,
+                    attr.bold,
+                    attr.italic,
+                    cx - offset,
+                    cy,
+                    cell_span_at(grid, row_start, col),
+                    GlyphClip {
+                        x0: offset,
+                        y0: 0.0,
+                        x1: offset + slot_w,
+                        y1: cell_h,
+                    },
+                    rgb_to_rgba(cursor_fg),
+                    device,
+                    queue,
+                    tex_bgl,
+                    glyph_sampler,
+                    atlas,
+                    mask_out,
+                    color_out,
+                );
             }
         }
         CursorShape::Horizontal => {

@@ -50,6 +50,15 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
         "focus" => LuaEvent::Focus {
             buf: BufId(get_i64(payload, "buf")?),
         },
+        "fullscreen" => match map_get(payload, "state")?.as_str()? {
+            "toggle" => LuaEvent::Fullscreen(None),
+            state => LuaEvent::Fullscreen(Some(state == "on")),
+        },
+        "font" => LuaEvent::Font {
+            family: get_string(payload, "family")?,
+            size: get_f32(payload, "size")?,
+        },
+        "font_zoom" => LuaEvent::FontZoom(get_f32(payload, "delta")?),
         "config" => LuaEvent::Config(parse_input_config(payload)?),
         other => {
             tracing::debug!(kind = other, "skipping unknown nvgui lua notification");
@@ -69,6 +78,7 @@ pub fn parse_input_config(map: &[(Value, Value)]) -> Option<InputConfig> {
         ime: map_get(map, "ime")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        global_keys: get_argv(map, "global_keys").unwrap_or_default(),
     })
 }
 

@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, anyhow};
 use nvgui_core::frame::PixelLayout;
 use nvgui_core::geometry::PixelRect;
 use nvgui_core::input::PlatformEvent;
-use nvgui_host::{HostEvent, HostInput, apply_cursor, keymap};
+use nvgui_host::{HostEvent, HostInput, apply_cursor, apply_fullscreen, keymap};
 use nvgui_ipc::present::{OutputLease, PresentClient, ToPresenter, ToServer};
 use nvgui_ipc::shm::ShmRegion;
 use softbuffer::Rect;
@@ -20,7 +20,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
 use winit::platform::wayland::WindowAttributesExtWayland;
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 /// Masaüstü pencereyi ilk kareden sonra yerleştirir. Boyut oturmadan bağlanılırsa
 /// uygulamalar geçici boyuta göre yeniden yerleşir ve ör. PDF kayar.
@@ -63,6 +63,7 @@ struct App {
     pixels: Vec<u8>,
     pixels_size: (u32, u32),
     link: Link,
+    fullscreen: bool,
     outcome: Result<()>,
 }
 
@@ -126,6 +127,11 @@ impl App {
                 {
                     window.set_ime_allowed(allowed);
                     self.ime_allowed = allowed;
+                }
+            }
+            ToPresenter::Fullscreen(on) => {
+                if let Some(window) = &self.window {
+                    apply_fullscreen(window, on);
                 }
             }
             ToPresenter::Refused { reason } => self.fail(event_loop, anyhow!(reason)),
@@ -218,7 +224,8 @@ impl ApplicationHandler<UserEvent> for App {
             // Masaüstü, simgeyi `nvgui.desktop` ile bu ad üzerinden eşler.
             .with_name("nvgui", "nvgui")
             .with_title("nvgui")
-            .with_inner_size(LogicalSize::new(1280.0, 720.0));
+            .with_inner_size(LogicalSize::new(1280.0, 720.0))
+            .with_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -306,7 +313,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-fn run(socket: &Path) -> Result<()> {
+fn run(socket: &Path, fullscreen: bool) -> Result<()> {
     let client = PresentClient::connect(socket).context("oturuma bağlanılamadı")?;
     let reader = client.try_clone()?;
     let event_loop = EventLoop::<UserEvent>::with_user_event()
@@ -355,6 +362,7 @@ fn run(socket: &Path) -> Result<()> {
         pixels: Vec::new(),
         pixels_size: (0, 0),
         link: Link::Unmapped,
+        fullscreen,
         outcome: Ok(()),
     };
     event_loop
@@ -379,14 +387,15 @@ fn refused_help(reason: &str, socket: &Path) -> Option<String> {
 
 fn main() -> ExitCode {
     nvgui_host::init_tracing();
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    let fullscreen = args.next_if(|arg| arg == "--fullscreen").is_some();
     let (Some(socket), None) = (args.next().map(PathBuf::from), args.next()) else {
         eprintln!(
-            "Kullanım: nvgui-present <oturum soketi>  (genelde `nvgui --session <ad>` başlatır)"
+            "Kullanım: nvgui-present [--fullscreen] <oturum soketi>  (genelde `nvgui --session <ad>` başlatır)"
         );
         return ExitCode::FAILURE;
     };
-    match run(&socket) {
+    match run(&socket, fullscreen) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("nvgui-present: {err:#}");

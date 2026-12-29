@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 
 use cosmic_text::{
     Attrs, Buffer, CacheKey, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping, Style,
@@ -18,6 +20,15 @@ use crate::quad::GlyphInstance;
 pub(crate) struct CellMetrics {
     pub(crate) cell: Size,
     pub(crate) baseline: f32,
+}
+
+/// Glifin çizilebileceği alan; hücrenin sol üst köşesine göre.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GlyphClip {
+    pub(crate) x0: f32,
+    pub(crate) y0: f32,
+    pub(crate) x1: f32,
+    pub(crate) y1: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,13 +59,61 @@ pub(crate) struct TextEngine {
     colrv1_fonts: HashMap<fontdb::ID, bool>,
 }
 
-impl TextEngine {
-    pub(crate) fn new(opts: Options) -> Self {
+struct LoadedFonts {
+    font_system: FontSystem,
+    default_mono: Option<String>,
+}
+
+impl LoadedFonts {
+    fn load() -> Self {
         let mut font_system = FontSystem::new();
         let default_mono = resolve_default_monospace(font_system.db());
         if let Some(mono) = &default_mono {
             font_system.db_mut().set_monospace_family(mono.clone());
         }
+        Self {
+            font_system,
+            default_mono,
+        }
+    }
+}
+
+static PRELOADED: Mutex<Option<JoinHandle<LoadedFonts>>> = Mutex::new(None);
+
+/// Sistem fontlarını arka planda taramaya başlar; sonucu ilk `TextEngine` kullanır.
+pub fn preload_fonts() {
+    let mut slot = PRELOADED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = std::thread::Builder::new()
+            .name("nvgui-fonts".to_owned())
+            .spawn(LoadedFonts::load)
+            .ok();
+    }
+}
+
+pub(crate) fn has_family(db: &fontdb::Database, name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case("monospace") || find_family_in_db(db, name).is_some()
+}
+
+fn take_fonts() -> LoadedFonts {
+    let handle = PRELOADED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(LoadedFonts::load)
+}
+
+impl TextEngine {
+    pub(crate) fn new(opts: Options) -> Self {
+        let LoadedFonts {
+            mut font_system,
+            default_mono,
+        } = take_fonts();
         let swash = SwashCache::new();
         let sanitized = sanitize_options(opts);
         let resolved_family = resolve_font_family(
@@ -114,6 +173,10 @@ impl TextEngine {
         true
     }
 
+    pub(crate) fn has_family(&self, name: &str) -> bool {
+        has_family(self.font_system.db(), name)
+    }
+
     pub(crate) fn cell_size(&self) -> Size {
         self.metrics.cell
     }
@@ -130,8 +193,8 @@ impl TextEngine {
         self.font_version
     }
 
-    /// Tek hücre metin kümesini şekillendirip rasterize eder ve hücre kutusuna kırpılmış glif
-    /// instance'larını üretir.
+    /// Tek hücre metin kümesini şekillendirip rasterize eder. İtalik gibi hücreden taşan glifler
+    /// `clip` sınırına kadar çizilir.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_cluster(
         &mut self,
@@ -141,6 +204,7 @@ impl TextEngine {
         cell_x: f32,
         cell_y: f32,
         cell_span: u32,
+        clip: GlyphClip,
         color: [f32; 4],
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -185,9 +249,7 @@ impl TextEngine {
                 }
             }
 
-            if let Some(inst) =
-                clip_glyph_to_cell(cell_x, cell_y, gx, gy, gw, gh, slot_w, slot_h, &bmp, color)
-            {
+            if let Some(inst) = clip_glyph(cell_x, cell_y, gx, gy, gw, gh, clip, &bmp, color) {
                 match bmp.kind {
                     AtlasKind::Mask => mask_out.push(inst),
                     AtlasKind::Color => color_out.push(inst),
@@ -510,15 +572,14 @@ fn fallback_vertical(font_px: f32) -> (u32, f32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clip_glyph_to_cell(
+fn clip_glyph(
     cell_x: f32,
     cell_y: f32,
     gx: f32,
     gy: f32,
     gw: f32,
     gh: f32,
-    slot_w: f32,
-    slot_h: f32,
+    clip: GlyphClip,
     bmp: &GlyphBitmap,
     color: [f32; 4],
 ) -> Option<GlyphInstance> {
@@ -530,10 +591,10 @@ fn clip_glyph_to_cell(
     let qx1 = gx + gw;
     let qy1 = gy + gh;
 
-    let cx0 = qx0.max(0.0);
-    let cy0 = qy0.max(0.0);
-    let cx1 = qx1.min(slot_w);
-    let cy1 = qy1.min(slot_h);
+    let cx0 = qx0.max(clip.x0);
+    let cy0 = qy0.max(clip.y0);
+    let cx1 = qx1.min(clip.x1);
+    let cy1 = qy1.min(clip.y1);
     if cx1 <= cx0 || cy1 <= cy0 {
         return None;
     }

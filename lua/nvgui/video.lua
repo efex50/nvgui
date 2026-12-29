@@ -3,6 +3,7 @@
 local mpv = require("nvgui.mpv")
 local sync = require("nvgui.sync")
 local wayland = require("nvgui.wayland")
+local zoom = require("nvgui.zoom")
 
 local M = {}
 
@@ -110,8 +111,14 @@ local function current_chapter_label(session)
 end
 
 local function format_winbar(session)
-  local status = session.mpv_state == "durdu" and "⏹ durdu"
-    or (session.paused and "⏸" or "▶")
+  local status = session.paused and "⏸" or "▶"
+  if session.mpv_state == "durdu" then
+    status = "⏹ durdu"
+  elseif session.failed then
+    status = "✖ açılamadı: " .. escape_winbar(session.failed)
+  elseif session.ended then
+    status = "⏹ bitti"
+  end
   local parts = {
     status,
     format_time(session.time_pos) .. "/" .. format_time(session.duration),
@@ -181,35 +188,9 @@ local function restore_winbars(session)
 end
 
 local function restore_fullscreen_state(session)
-  local fs = session.fullscreen
-  if not fs then
-    return
+  if session.fullscreen then
+    zoom.close()
   end
-  session.fullscreen = nil
-  session.in_fs_transition = true
-
-  pcall(function()
-    if fs.tab and vim.api.nvim_tabpage_is_valid(fs.tab) then
-      local cur_tab = vim.api.nvim_get_current_tabpage()
-      if fs.orig_tab and vim.api.nvim_tabpage_is_valid(fs.orig_tab) and fs.orig_tab ~= fs.tab then
-        vim.api.nvim_set_current_tabpage(fs.orig_tab)
-      end
-      if vim.api.nvim_tabpage_is_valid(fs.tab) and #vim.api.nvim_list_tabpages() > 1 then
-        local tabnr = vim.api.nvim_tabpage_get_number(fs.tab)
-        vim.cmd("tabclose " .. tostring(tabnr))
-      elseif cur_tab == fs.tab and fs.orig_tab and vim.api.nvim_tabpage_is_valid(fs.orig_tab) then
-        vim.api.nvim_set_current_tabpage(fs.orig_tab)
-      end
-    end
-  end)
-
-  pcall(function()
-    vim.o.laststatus = fs.laststatus
-    vim.o.showtabline = fs.showtabline
-    vim.o.cmdheight = fs.cmdheight
-  end)
-
-  session.in_fs_transition = false
 end
 
 local function toggle_fullscreen(session)
@@ -217,42 +198,18 @@ local function toggle_fullscreen(session)
     return
   end
   if session.fullscreen then
-    restore_fullscreen_state(session)
-    apply_winbar(session)
-    return
+    return restore_fullscreen_state(session)
   end
-
-  local buf = session.surface and session.surface.buf
-  if not buf or not vim.api.nvim_buf_is_valid(buf) then
-    return
-  end
-
   session.in_fs_transition = true
-  local fs = {
-    orig_tab = vim.api.nvim_get_current_tabpage(),
-    laststatus = vim.o.laststatus,
-    showtabline = vim.o.showtabline,
-    cmdheight = vim.o.cmdheight,
-    tab = nil,
-  }
-  local ok = pcall(function()
-    vim.cmd("tabnew")
-    fs.tab = vim.api.nvim_get_current_tabpage()
-    local fs_win = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_buf(fs_win, buf)
-    vim.o.laststatus = 0
-    vim.o.showtabline = 0
-    vim.o.cmdheight = 0
-  end)
-  if ok then
-    session.fullscreen = fs
-  else
-    pcall(function()
-      vim.o.laststatus = fs.laststatus
-      vim.o.showtabline = fs.showtabline
-      vim.o.cmdheight = fs.cmdheight
-    end)
-  end
+  local ok = zoom.open({
+    on_close = function()
+      session.fullscreen = nil
+      if not session.closed then
+        apply_winbar(session)
+      end
+    end,
+  })
+  session.fullscreen = ok and { tab = zoom.tab() } or nil
   session.in_fs_transition = false
   apply_winbar(session)
 end
@@ -349,6 +306,15 @@ local function change_speed(session, delta)
 end
 
 local function toggle_pause(session)
+  if session.ended then
+    session.ended = false
+    session.paused = false
+    session.user_paused = false
+    session.player:command({ "seek", 0, "absolute" })
+    session.player:set("pause", false)
+    apply_winbar(session)
+    return
+  end
   local next_paused = not session.paused
   session.paused = next_paused
   session.user_paused = next_paused
@@ -526,10 +492,29 @@ local function install_autocmds(session)
     buffer = buf,
     callback = function()
       if not session.restarting then
+        -- Buffer zaten siliniyor; ikinci silme E937 verir ve Neovim ENTER bekler.
+        session.wiping = true
+        session.surface = nil
         cleanup_session(session)
       end
     end,
   })
+end
+
+--- Aynı klasördeki, ada göre sıradaki video; yoksa nil.
+local function next_in_directory(path)
+  if type(path) ~= "string" or is_url(path) then
+    return nil
+  end
+  local kind = require("nvgui.open").kind
+  local dir, name = vim.fs.dirname(path), vim.fs.basename(path)
+  local best
+  for entry, type_ in vim.fs.dir(dir) do
+    if type_ ~= "directory" and entry > name and (not best or entry < best) and kind(dir .. "/" .. entry) == "video" then
+      best = entry
+    end
+  end
+  return best and (dir .. "/" .. best) or nil
 end
 
 local function normalize_targets(items)
@@ -601,12 +586,12 @@ local function spawn_surface_for_session(session, argv, on_exit)
 
   return {
     close = function()
-      if session.closed and vim.api.nvim_buf_is_valid(surface.buf) then
+      if session.closed and not session.wiping and vim.api.nvim_buf_is_valid(surface.buf) then
         pcall(surface.close, surface)
       end
     end,
     kill = function()
-      if session.closed and vim.api.nvim_buf_is_valid(surface.buf) then
+      if session.closed and not session.wiping and vim.api.nvim_buf_is_valid(surface.buf) then
         pcall(surface.close, surface)
       end
     end,
@@ -652,6 +637,8 @@ function M.open(items, opts)
     fullscreen = nil,
     in_fs_transition = false,
     restarting = false,
+    ended = false,
+    failed = nil,
     closed = false,
     mpv_state = "baslatiliyor",
     paused = false,
@@ -682,6 +669,8 @@ function M.open(items, opts)
     return spawn_surface_for_session(session, argv, on_exit)
   end
 
+  local initial_files = opts.launcher == nil and targets or nil
+
   local ok, p_or_err = pcall(mpv.new, {
     kind = "video",
     cmd = opts.cmd,
@@ -690,6 +679,7 @@ function M.open(items, opts)
     save_position = true,
     watch_later_dir = wl_dir,
     launcher = base_launcher,
+    files = initial_files,
     check_cmd = opts.launcher == nil,
     connect_timeout_ms = opts.connect_timeout_ms,
     retry_interval_ms = opts.retry_interval_ms,
@@ -777,9 +767,49 @@ function M.open(items, opts)
     apply_winbar(session)
   end)
 
-  for i = 1, #targets do
-    local flag = (i == 1) and "replace" or "append"
-    p:command({ "loadfile", targets[i], flag })
+  p:observe("eof-reached", function(val)
+    local ended = val == true
+    if ended == session.ended then
+      return
+    end
+    session.ended = ended
+    apply_winbar(session)
+    if ended and mpv.get_config().autoplay_next then
+      local following = next_in_directory(p._resume.path)
+      if following then
+        p:command({ "loadfile", following, "replace" })
+        p:set("pause", false)
+      end
+    end
+  end)
+  p:observe("playlist", function(val)
+    session.playlist = type(val) == "table" and val or {}
+  end)
+  p:on("file-loaded", function()
+    session.failed = nil
+    session.ended = false
+    apply_winbar(session)
+  end)
+  p:on("end-file", function(msg)
+    if type(msg) ~= "table" or msg.reason ~= "error" then
+      return
+    end
+    local path = session.name
+    for _, item in ipairs(session.playlist or {}) do
+      if item.id == msg.playlist_entry_id and type(item.filename) == "string" then
+        path = vim.fn.fnamemodify(item.filename, ":t")
+      end
+    end
+    session.failed = path
+    notify_err("video açılamadı: " .. path .. " (" .. tostring(msg.file_error or "bilinmeyen hata") .. ")")
+    apply_winbar(session)
+  end)
+
+  if not initial_files then
+    for i = 1, #targets do
+      local flag = (i == 1) and "replace" or "append"
+      p:command({ "loadfile", targets[i], flag })
+    end
   end
 
   if opts.surface then

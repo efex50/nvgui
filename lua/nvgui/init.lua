@@ -1,6 +1,7 @@
 -- nvgui Lua köprüsü: yalnızca kontrol düzlemi. Piksel, FD veya soket yolu taşımaz.
 local canvas = require("nvgui.canvas")
 local commands = require("nvgui.commands")
+local gui = require("nvgui.gui")
 local image = require("nvgui.image")
 local lifecycle = require("nvgui.lifecycle")
 local media = require("nvgui.media")
@@ -56,6 +57,7 @@ local config = {
     args = {},
     pause_hidden = true,
     volume = nil,
+    autoplay_next = false,
   },
 }
 
@@ -90,6 +92,7 @@ local function gui_config()
     escape_timeout = config.escape_timeout,
     click_to_focus = config.click_to_focus and true or false,
     ime = config.ime,
+    global_keys = gui.global_keys(),
   }
 end
 
@@ -147,6 +150,12 @@ function M.setup(opts)
   end
   if opts.keymaps ~= nil then
     config.keymaps = type(opts.keymaps) == "table" and vim.deepcopy(opts.keymaps) or opts.keymaps
+  end
+  if opts.keys ~= nil then
+    gui.setup_keys(opts.keys)
+    if sync.is_attached() then
+      gui.install_keys()
+    end
   end
   if opts.handlers ~= nil then
     config.handlers = normalize_handlers(opts.handlers)
@@ -219,6 +228,9 @@ function M.setup(opts)
     if opts.mpv.pause_hidden ~= nil then
       config.mpv.pause_hidden = opts.mpv.pause_hidden == true
     end
+    if opts.mpv.autoplay_next ~= nil then
+      config.mpv.autoplay_next = opts.mpv.autoplay_next == true
+    end
     if opts.mpv.volume ~= nil then
       local vol = opts.mpv.volume
       if vol == vim.NIL then
@@ -237,7 +249,9 @@ function M.setup(opts)
 end
 
 function M.get_config()
-  return vim.deepcopy(config)
+  local out = vim.deepcopy(config)
+  out.keys = gui.get_keys()
+  return out
 end
 
 function M.is_attached()
@@ -247,6 +261,7 @@ end
 function M._attach(chan, caps)
   wire()
   local response = sync._attach(chan, caps)
+  gui.on_attach()
   vim.schedule(image._on_attach)
   vim.schedule(pdf._on_attach)
   return response
@@ -254,6 +269,20 @@ end
 
 function M._detach(chan)
   return sync._detach(chan)
+end
+
+function M._on_font_rejected(family)
+  gui.on_font_rejected(family)
+end
+
+--- `on`: true, false ya da nil (tersine çevir).
+function M.fullscreen(on)
+  return gui.fullscreen(on)
+end
+
+--- Geçerli bölmeyi tüm pencereye yayar ya da eski yerleşime döner.
+function M.zoom()
+  return require("nvgui.zoom").toggle()
 end
 
 function M._on_state(buf, state, info)

@@ -8,7 +8,7 @@ use nvgui_core::geometry::{Point, Size};
 use nvgui_core::input::{PlatformEvent, PointerEvent};
 use tracing::level_filters::LevelFilter;
 use winit::event::{Ime, WindowEvent};
-use winit::window::{CursorIcon, Window};
+use winit::window::{CursorIcon, Fullscreen, Window};
 
 use crate::keymap::LayoutGroupDetector;
 use crate::keys::InputTranslator;
@@ -163,6 +163,12 @@ pub fn apply_cursor(window: &Window, name: Option<&str>) {
 }
 
 /// `NVGUI_LOG` düzeyine göre stderr günlüğü.
+/// `None` durumu tersine çevirir; masaüstünün kendi kısayoluyla yapılan değişiklik de sayılır.
+pub fn apply_fullscreen(window: &Window, on: Option<bool>) {
+    let on = on.unwrap_or_else(|| window.fullscreen().is_none());
+    window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+}
+
 pub fn init_tracing() {
     let level = match std::env::var("NVGUI_LOG") {
         Ok(val) => match val.trim().to_ascii_lowercase().as_str() {

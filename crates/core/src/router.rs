@@ -120,6 +120,8 @@ pub struct InputRouter {
     keyboard_focus: Option<ImageKey>,
     escapes: Vec<EscapeSequence>,
     escape_timeout: Duration,
+    /// Uygulama odaktayken de Neovim'e giden tek tuşlar (tam ekran gibi).
+    global_keys: Vec<EscapeKey>,
     /// Bir kaçış dizisinin başı olabilecek, henüz uygulamaya iletilmemiş tuş olayları.
     held: Vec<KeyEvent>,
     held_until: Option<Instant>,
@@ -147,6 +149,7 @@ impl InputRouter {
             keyboard_focus: None,
             escapes: default_sequences(),
             escape_timeout: DEFAULT_ESCAPE_TIMEOUT,
+            global_keys: Vec::new(),
             held: Vec::new(),
             held_until: None,
             click_to_focus: true,
@@ -168,6 +171,10 @@ impl InputRouter {
     pub fn set_escapes(&mut self, escapes: Vec<EscapeSequence>, timeout: Duration) {
         self.escapes = escapes;
         self.escape_timeout = timeout;
+    }
+
+    pub fn set_global_keys(&mut self, keys: Vec<EscapeKey>) {
+        self.global_keys = keys;
     }
 
     /// Tutulan tuşların uygulamaya iletileceği an; `tick` bu anda çağrılmalı.
@@ -506,6 +513,12 @@ impl InputRouter {
             }
 
             if self.mode == InputMode::Passthrough {
+                if self.global_keys.iter().any(|want| want.matches(key)) {
+                    let mut routes = self.flush_held();
+                    self.record_pressed(key, KeyTarget::Neovim);
+                    routes.push(Route::NvimInput(key.clone()));
+                    return routes;
+                }
                 return self.passthrough_press(key, now);
             }
 
@@ -1270,5 +1283,21 @@ mod tests {
         press(&mut router, esc(false), now);
         press(&mut router, esc(true), now);
         assert_eq!(router.mode(), InputMode::Neovim);
+    }
+
+    #[test]
+    fn global_key_reaches_neovim_from_passthrough() {
+        let mut router = InputRouter::new();
+        router.set_mode(InputMode::Passthrough);
+        router.set_keyboard_focus(Some(img_key(1)));
+        router.set_global_keys(crate::escape::parse_sequence("<F11>").unwrap());
+        for pressed in [true, false] {
+            let key = key_event(87, "F11", Modifiers::default(), pressed, false);
+            assert_eq!(
+                router.handle(&PlatformEvent::Key(key.clone()), None),
+                vec![Route::NvimInput(key)]
+            );
+            assert_eq!(router.mode(), InputMode::Passthrough);
+        }
     }
 }

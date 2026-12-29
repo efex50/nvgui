@@ -67,29 +67,64 @@ pub struct WgpuRenderer {
 
 impl WgpuRenderer {
     pub fn for_window(
-        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        target: impl Into<wgpu::SurfaceTarget<'static>> + Clone + Send,
         size: Size,
         opts: Options,
+        on_cell_size: impl FnOnce(Size),
     ) -> Result<(Self, WindowSurface), GpuError> {
-        let (ctx, ws) = GpuContext::for_window(target, size)?;
-        let renderer = Self::from_context(ctx, opts);
-        Ok((renderer, ws))
+        Self::build(|| GpuContext::for_window(target, size), opts, on_cell_size)
     }
 
     pub fn headless(opts: Options, format: wgpu::TextureFormat) -> Result<Self, GpuError> {
-        let ctx = GpuContext::headless(format)?;
-        Ok(Self::from_context(ctx, opts))
+        Self::headless_with(opts, format, |_| {})
     }
 
-    fn from_context(ctx: GpuContext, opts: Options) -> Self {
-        let pipelines = GpuPipelines::new(&ctx.device, ctx.format);
+    pub fn headless_with(
+        opts: Options,
+        format: wgpu::TextureFormat,
+        on_cell_size: impl FnOnce(Size),
+    ) -> Result<Self, GpuError> {
+        Self::build(
+            || GpuContext::headless(format).map(|ctx| (ctx, ())),
+            opts,
+            on_cell_size,
+        )
+        .map(|(renderer, ())| renderer)
+    }
+
+    /// GPU'yu ayrı thread'de açar; bu sırada font ölçülür ve `on_cell_size` çağrılır.
+    fn build<T: Send>(
+        open_gpu: impl FnOnce() -> Result<(GpuContext, T), GpuError> + Send,
+        opts: Options,
+        on_cell_size: impl FnOnce(Size),
+    ) -> Result<(Self, T), GpuError> {
+        std::thread::scope(|scope| {
+            let gpu = std::thread::Builder::new()
+                .name("nvgui-gpu-init".to_owned())
+                .spawn_scoped(scope, || {
+                    let (ctx, extra) = open_gpu()?;
+                    let pipelines = GpuPipelines::new(&ctx.device, ctx.format);
+                    Ok((ctx, pipelines, extra))
+                })
+                .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
+            let text = TextEngine::new(opts);
+            on_cell_size(text.cell_size());
+            let (ctx, pipelines, extra) = gpu.join().unwrap_or_else(|_| {
+                Err(GpuError::NoAdapter(
+                    "GPU başlatma thread'i panikledi".to_owned(),
+                ))
+            })?;
+            Ok((Self::from_parts(ctx, pipelines, text), extra))
+        })
+    }
+
+    fn from_parts(ctx: GpuContext, pipelines: GpuPipelines, text: TextEngine) -> Self {
         let atlas = GlyphAtlas::new(
             &ctx.device,
             &pipelines.tex_bgl,
             &pipelines.glyph_sampler,
             ctx.max_texture_dimension_2d,
         );
-        let text = TextEngine::new(opts);
         let rect_buf = GrowableBuffer::new(&ctx.device, "nvgui rect instances", 1024 * RECT_STRIDE);
         let image_buf =
             GrowableBuffer::new(&ctx.device, "nvgui image instances", 64 * IMAGE_STRIDE);
@@ -130,6 +165,10 @@ impl WgpuRenderer {
     /// `None`: bu GPU DMA-BUF alamıyor, uygulamalar `wl_shm` kullanır.
     pub fn dmabuf_support(&self) -> Option<DmabufSupport> {
         self.ctx.dmabuf.clone()
+    }
+
+    pub fn has_font_family(&self, name: &str) -> bool {
+        self.text.has_family(name)
     }
 
     pub fn set_font(&mut self, opts: Options) {

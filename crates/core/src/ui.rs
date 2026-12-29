@@ -130,6 +130,8 @@ pub struct InputConfig {
     pub escape_timeout_ms: u64,
     pub click_to_focus: bool,
     pub ime: bool,
+    /// Uygulama odaktayken de Neovim'e giden tuşlar.
+    pub global_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +176,15 @@ pub enum LuaEvent {
     Focus {
         buf: BufId,
     },
+    /// `None`: durumu tersine çevir.
+    Fullscreen(Option<bool>),
+    /// Boş aile ya da 0 boyut: başlangıç değeri.
+    Font {
+        family: String,
+        size: f32,
+    },
+    /// Yazı boyutunu değiştirir; 0 ayarlı boyuta döner.
+    FontZoom(f32),
     /// `setup()` ayarlarının GUI'yi ilgilendiren kısmı.
     Config(InputConfig),
 }

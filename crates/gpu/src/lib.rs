@@ -27,6 +27,7 @@ mod tests;
 pub use device::{Options, SurfaceFrame, WindowSurface};
 pub use offscreen::Offscreen;
 pub use renderer::WgpuRenderer;
+pub use text::preload_fonts;
 pub use wgpu::TextureFormat;
 
 #[derive(Debug, thiserror::Error)]

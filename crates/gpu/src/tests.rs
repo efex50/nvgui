@@ -1103,3 +1103,99 @@ fn cursor_shapes_unaligned_stride_and_revision_cache() {
         [255, 255, 255, 255]
     );
 }
+
+/// Tek hücreye konan geniş harf kesinlikle taşar; italikle aynı yoldan geçer.
+#[test]
+fn overflowing_glyph_covers_next_cell_but_stays_in_grid() {
+    let Some(mut renderer) = make_renderer(wgpu::TextureFormat::Rgba8Unorm) else {
+        return;
+    };
+    let cell = renderer.cell_size();
+    let size = Size {
+        width: 8 * cell.width,
+        height: cell.height,
+    };
+    let off = Offscreen::new(&renderer, size).expect("offscreen");
+    let (gid, mut grids) = make_grid(5, 1, 0x10_10_10, 0xFF_FF_FF);
+    let next_bg = 0x00_00_80;
+    grids.highlights.insert(
+        1,
+        HlAttr {
+            italic: true,
+            ..Default::default()
+        },
+    );
+    grids.highlights.insert(
+        2,
+        HlAttr {
+            bg: Some(next_bg),
+            ..Default::default()
+        },
+    );
+    let cells = &mut grids.grids.get_mut(&gid).expect("grid").cells;
+    for (col, text, hl) in [(0, "漢", 1), (1, " ", 2), (4, "漢", 1)] {
+        cells[col] = GridCell {
+            text: text.to_owned(),
+            hl,
+        };
+    }
+    let scene = |cursor: bool| {
+        let node = |order, draw| RenderNode {
+            z: order as i32,
+            order,
+            clip: full_rect(size),
+            draw,
+        };
+        let mut nodes = vec![
+            node(
+                0,
+                Draw::Fill {
+                    rgba: [0.0, 0.0, 0.0, 1.0],
+                },
+            ),
+            node(
+                1,
+                Draw::Grid {
+                    grid: gid,
+                    origin: Point::default(),
+                },
+            ),
+        ];
+        if cursor {
+            nodes.push(node(2, Draw::Cursor { grid: gid }));
+        }
+        Scene { nodes }
+    };
+    let mut count = |grids: &Grids, cursor: bool, col: u32, bg: [u8; 4]| {
+        renderer
+            .render(&scene(cursor), grids, off.view())
+            .expect("render");
+        let rgba = off.read_rgba(&renderer).expect("readback");
+        (0..cell.height)
+            .flat_map(|y| (col * cell.width..(col + 1) * cell.width).map(move |x| (x, y)))
+            .filter(|(x, y)| px_at(&rgba, size.width, *x, *y) != bg)
+            .count()
+    };
+
+    let blue = [0, 0, 0x80, 0xFF];
+    assert!(count(&grids, false, 1, blue) > 0, "taşan kısım görünmeli");
+    assert_eq!(
+        count(&grids, false, 5, [0, 0, 0, 0xFF]),
+        0,
+        "grid dışına taştı"
+    );
+
+    // İmleç komşu hücredeyken taşan kısım imlecin üstünde kalır.
+    grids.cursor = CursorState {
+        grid: Some(gid),
+        row: 0,
+        col: 1,
+        mode: ModeInfo {
+            shape: CursorShape::Block,
+            percentage: 0,
+            attr_id: 0,
+        },
+        busy: false,
+    };
+    assert!(count(&grids, true, 1, [0xFF, 0xFF, 0xFF, 0xFF]) > 0);
+}

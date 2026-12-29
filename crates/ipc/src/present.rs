@@ -25,8 +25,9 @@ use std::thread;
 use std::time::Duration;
 use thiserror::Error;
 
-/// v1 bilinmeyen iletide bağlantıyı keser. IME için yalnızca sunum sürümü değişti.
-pub const PRESENT_VERSION: u32 = 2;
+/// Bilinmeyen ileti bağlantıyı keser; her yeni ileti sürümü artırır.
+/// v2: `ime_allowed`, v3: `fullscreen`.
+pub const PRESENT_VERSION: u32 = 3;
 
 /// Presenter okumayı bıraktıysa sunucuyu bundan uzun bekletemez.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -77,6 +78,8 @@ pub enum ToPresenter {
     /// CSS imleç adı; `None` gizli.
     Cursor(Option<String>),
     ImeAllowed(bool),
+    /// `None`: durumu tersine çevir.
+    Fullscreen(Option<bool>),
     /// Oturumu başka bir pencere devraldı ya da sürüm uyuşmuyor.
     Refused {
         reason: String,
@@ -170,6 +173,10 @@ pub fn encode_to_presenter(msg: &ToPresenter) -> Result<Vec<u8>, WireError> {
             name.as_deref().map_or(ValueRef::Nil, v_str),
         ]),
         ToPresenter::ImeAllowed(on) => arr(vec![v_str("ime_allowed"), ValueRef::Boolean(*on)]),
+        ToPresenter::Fullscreen(on) => arr(vec![
+            v_str("fullscreen"),
+            on.map_or(ValueRef::Nil, ValueRef::Boolean),
+        ]),
         ToPresenter::Refused { reason } => arr(vec![v_str("refused"), v_str(reason)]),
         ToPresenter::Closed => arr(vec![v_str("closed")]),
     };
@@ -253,7 +260,7 @@ pub fn decode_to_presenter(bytes: &[u8]) -> Result<ToPresenter, WireError> {
     let (tag, f) = split(&root, |tag| {
         Some(match tag {
             "attached" | "buffers" | "frame" => 2,
-            "title" | "cursor" | "ime_allowed" | "refused" => 1,
+            "title" | "cursor" | "ime_allowed" | "fullscreen" | "refused" => 1,
             "closed" => 0,
             _ => return None,
         })
@@ -277,6 +284,10 @@ pub fn decode_to_presenter(bytes: &[u8]) -> Result<ToPresenter, WireError> {
             other => Some(expect_str(other)?.to_owned()),
         }),
         "ime_allowed" => ToPresenter::ImeAllowed(expect_bool(&f[0])?),
+        "fullscreen" => ToPresenter::Fullscreen(match &f[0] {
+            ValueRef::Nil => None,
+            other => Some(expect_bool(other)?),
+        }),
         "refused" => ToPresenter::Refused {
             reason: expect_str(&f[0])?.to_owned(),
         },

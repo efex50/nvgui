@@ -27,6 +27,7 @@ connect.sh
 dmabuf.sh
 image.sh
 media.sh
+window.sh
 preview.sh
 pdf.sh
 "

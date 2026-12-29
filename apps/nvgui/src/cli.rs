@@ -14,6 +14,7 @@ Seçenekler:
   --nvim <prog>       Neovim çalıştırılabilir dosyası (varsayılan: nvim)
   --font <aile>       Font ailesi (varsayılan: monospace)
   --font-size <pt>    Mantıksal font boyutu (varsayılan: 14)
+  --fullscreen        Pencereyi tam ekran aç
   --clean             Gömülü Neovim'i --clean ile başlat
   --session <ad>      Kalıcı oturum: pencere kapansa da uygulamalar yaşar.
                       Oturum yoksa başlatılır, varsa ona bağlanılır.
@@ -47,6 +48,7 @@ pub struct CliArgs {
     pub font_size: f32,
     pub lua_dir: Option<PathBuf>,
     pub ui_only: bool,
+    pub fullscreen: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +70,7 @@ pub struct SessionArgs {
     pub clean: bool,
     pub files: Vec<String>,
     pub lua_dir: Option<PathBuf>,
+    pub fullscreen: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +109,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
     let mut dir: Option<String> = None;
     let mut install = false;
     let mut ui_only = false;
+    let mut fullscreen = false;
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -152,6 +156,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         }
         if arg == "--install" {
             install = true;
+            continue;
+        }
+        if arg == "--fullscreen" {
+            fullscreen = true;
             continue;
         }
         if arg == "--ui-only" {
@@ -205,6 +213,11 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
     }
 
     if let Some(mut target) = connect {
+        if fullscreen {
+            anyhow::bail!(
+                "--fullscreen --connect ile kullanılamaz; içeride :Nvgui fullscreen verin"
+            );
+        }
         let list = mode == SessionMode::List;
         if !(list || mode == SessionMode::Window) || server.is_some() || clean {
             anyhow::bail!(
@@ -270,6 +283,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
             clean,
             files,
             lua_dir: find_lua_dir(),
+            fullscreen,
         }));
     }
 
@@ -300,6 +314,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         font_size,
         lua_dir: find_lua_dir(),
         ui_only,
+        fullscreen,
     }))
 }
 

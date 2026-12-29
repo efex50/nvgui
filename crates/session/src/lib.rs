@@ -14,9 +14,9 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub use nvgui_gpu::{GpuError, Offscreen, TextureFormat};
+pub use nvgui_gpu::{GpuError, Offscreen, TextureFormat, preload_fonts};
 pub use nvgui_nvim::Endpoint;
-pub use session::{Session, SessionConfig, Waker};
+pub use session::{NvimStartup, Session, SessionConfig, Waker};
 
 #[derive(Debug)]
 pub enum SessionEvent {

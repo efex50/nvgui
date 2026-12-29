@@ -236,6 +236,7 @@ fn ime_updates_on_change_and_reattach() {
             escape_timeout_ms: 300,
             click_to_focus: true,
             ime,
+            global_keys: Vec::new(),
         })))
     };
     for ime in [true, false, true] {

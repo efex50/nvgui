@@ -102,7 +102,13 @@ pub fn run(args: SessionArgs) -> Result<ExitCode> {
             .arg(&paths.nvim)
             .arg("--remote-ui")
             .exec(),
-        _ => sibling("nvgui-present").arg(&paths.present).exec(),
+        _ => {
+            let mut cmd = sibling("nvgui-present");
+            if args.fullscreen {
+                cmd.arg("--fullscreen");
+            }
+            cmd.arg(&paths.present).exec()
+        }
     };
     Err(err).context("oturuma bağlanacak program çalıştırılamadı")
 }

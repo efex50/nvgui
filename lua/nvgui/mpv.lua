@@ -5,7 +5,7 @@ local M = {}
 local uv = vim.uv or vim.loop
 
 local DEFAULT_CONNECT_TIMEOUT_MS = 5000
-local DEFAULT_RETRY_INTERVAL_MS = 50
+local DEFAULT_RETRY_INTERVAL_MS = 10
 local DEFAULT_MAX_LINE_BYTES = 1024 * 1024
 -- Büyük bir klasör, mpv bağlanmadan eklenebilir.
 local MAX_QUEUE = 50000
@@ -36,6 +36,7 @@ local config = {
   args = {},
   pause_hidden = true,
   volume = nil,
+  autoplay_next = false,
 }
 
 local active_instances = {}
@@ -179,7 +180,10 @@ local function build_argv(self, sock_path)
     argv[#argv + 1] = "--idle"
     argv[#argv + 1] = "--no-terminal"
   else
-    argv[#argv + 1] = "--force-window"
+    -- İlk kareyi beklemeden pencere açılır; bölme boş kalmaz.
+    argv[#argv + 1] = "--force-window=immediate"
+    -- Liste bitince son kare duraklatılmış kalır.
+    argv[#argv + 1] = "--keep-open=yes"
     -- Boyutu Neovim penceresi belirler; mpv videoya göre büyütüp taşırmasın.
     argv[#argv + 1] = "--auto-window-resize=no"
     argv[#argv + 1] = "--keepaspect-window=no"
@@ -207,6 +211,13 @@ local function build_argv(self, sock_path)
   end
   for i = 1, #self._user_args do
     argv[#argv + 1] = self._user_args[i]
+  end
+  -- Dosyalar komut satırında verilince mpv, IPC bağlanmadan açmaya başlar.
+  local files = self._initial_files
+  self._initial_files = nil
+  if files then
+    argv[#argv + 1] = "--"
+    vim.list_extend(argv, files)
   end
   return argv
 end
@@ -888,6 +899,9 @@ function M.setup(opts)
   if opts.pause_hidden ~= nil then
     config.pause_hidden = opts.pause_hidden == true
   end
+  if opts.autoplay_next ~= nil then
+    config.autoplay_next = opts.autoplay_next == true
+  end
   if opts.volume ~= nil then
     if opts.volume == vim.NIL then
       config.volume = nil
@@ -957,6 +971,7 @@ function M.new(opts)
     _cmd = cmd,
     _user_args = user_args,
     _extra_args = extra_args,
+    _initial_files = opts.files and validate_string_list(opts.files, "files") or nil,
     _initial_volume = volume,
     _watch_later_dir = opts.watch_later_dir,
     _save_position = opts.save_position == true,
@@ -992,6 +1007,7 @@ function M.new(opts)
     _event_listeners = {},
     _resume = {
       volume = volume,
+      path = opts.files and opts.files[1] or nil,
     },
     _need_restore = false,
     _pending_seek = nil,

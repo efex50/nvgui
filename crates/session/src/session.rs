@@ -1,7 +1,7 @@
 //! Oturum durum makinesi: Neovim RPC, gömülü Wayland compositor, canvas sunucusu,
 //! sahne kurucu, girdi yönlendirici ve wgpu renderer'ı tek çatı altında birleştirir.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ use nvgui_gpu::{
 };
 use nvgui_ipc::canvas::Viewport as IpcViewport;
 use nvgui_ipc::server::{CanvasCmd, CanvasEvent, CanvasServer};
-use nvgui_nvim::{Endpoint, MouseAction, MouseButton, NvimClient, NvimEvent, RequestId};
+use nvgui_nvim::{Endpoint, MouseAction, MouseButton, NvimClient, NvimError, NvimEvent, RequestId};
 use nvgui_wayland::{Config as WaylandConfig, SpawnSpec, WaylandCmd, WaylandEvent, WaylandHandle};
 use rmpv::Value;
 
@@ -34,6 +34,8 @@ use crate::{Engine, SessionEvent};
 
 const DEFAULT_TITLE: &str = "nvgui";
 const PROTOCOL_VERSION: u64 = 1;
+/// Neovim bu sürede yanıt vermezse açılış beklemeden sürer.
+const EARLY_ATTACH_WAIT: Duration = Duration::from_secs(1);
 const INIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
@@ -144,6 +146,9 @@ struct WaylandMeta {
 
 pub struct Session {
     nvim: Option<NvimClient>,
+    early_events: VecDeque<NvimEvent>,
+    created_at: Instant,
+    content_shown: bool,
     is_remote_server: bool,
     wayland: Option<WaylandHandle>,
     canvas_server: Option<CanvasServer>,
@@ -158,6 +163,10 @@ pub struct Session {
     output_scale: f64,
     font_family: String,
     font_size: f32,
+    /// Yakınlaştırma sıfırlanınca dönülen boyut.
+    base_font_size: f32,
+    /// Komut satırındaki font; `guifont` boşalınca dönülür.
+    initial_font: (String, f32),
     frame_interval: Duration,
 
     pending_grids: Grids,
@@ -174,6 +183,8 @@ pub struct Session {
     /// Sürüklenen canvas'ın Neovim penceresi.
     canvas_drag_win: Option<WinId>,
     cursor_update: Option<Option<&'static str>>,
+    /// Pencereye iletilecek tam ekran isteği; `Some(None)` tersine çevirir.
+    fullscreen_request: Option<Option<bool>>,
     ime: bool,
     sent_ime: Option<bool>,
     parts: HashMap<SurfaceId, Vec<(PartId, Rect)>>,
@@ -206,26 +217,146 @@ pub struct Session {
     init_poll_at: Option<Instant>,
 }
 
+/// Pencere ve renderer hazırlanırken kurulan Neovim bağlantısı.
+pub struct NvimStartup {
+    nvim: NvimClient,
+    pending: HashMap<RequestId, PendingRequest>,
+    events: VecDeque<NvimEvent>,
+    chan: Option<u64>,
+    attached_grid: Option<(u32, u32)>,
+    started_at: Instant,
+}
+
+impl NvimStartup {
+    pub fn connect(endpoint: &Endpoint, waker: Waker) -> Result<Self> {
+        let started_at = Instant::now();
+        let nvim =
+            NvimClient::connect(endpoint.clone(), waker).context("neovim bağlantısı kurulamadı")?;
+        let id = nvim
+            .request("nvim_get_api_info", Vec::new())
+            .context("nvim_get_api_info gönderilemedi")?;
+        Ok(Self {
+            nvim,
+            pending: HashMap::from([(id, PendingRequest::ApiInfo)]),
+            events: VecDeque::new(),
+            chan: None,
+            attached_grid: None,
+            started_at,
+        })
+    }
+
+    /// Kendi başlattığımız Neovim, ayarlarını UI bağlanınca yükler. GPU'yu beklemeden bağlanınca
+    /// iki iş paralel yürür. Yetişmezse kalan adımlar `pump` ile sürer.
+    fn attach_early(&mut self, config: &SessionConfig, cell: Size) {
+        if !matches!(config.endpoint, Endpoint::Embed { .. }) {
+            return;
+        }
+        let deadline = Instant::now() + EARLY_ATTACH_WAIT;
+        let chan = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(ev) = self.nvim.recv_timeout(left) else {
+                return;
+            };
+            if let NvimEvent::Reply(id, Ok(val)) = &ev
+                && matches!(self.pending.get(id), Some(PendingRequest::ApiInfo))
+                && let Some(chan) = val
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_u64)
+            {
+                self.pending.remove(id);
+                break chan;
+            }
+            self.events.push_back(ev);
+        };
+        self.chan = Some(chan);
+        if !config.ui_only {
+            match request_attach(&self.nvim, config.lua_dir.as_deref(), chan, true) {
+                Ok(id) => {
+                    self.pending.insert(id, PendingRequest::Attach);
+                }
+                Err(err) => tracing::error!(error = %err, "nvgui._attach gönderilemedi"),
+            }
+        }
+        let grid = compute_grid_size(config.output_size, cell);
+        match request_ui_attach(&self.nvim, grid) {
+            Ok(id) => {
+                self.pending.insert(id, PendingRequest::UiAttach);
+                self.attached_grid = Some(grid);
+            }
+            Err(err) => tracing::error!(error = %err, "nvim_ui_attach gönderilemedi"),
+        }
+    }
+}
+
+fn request_attach(
+    nvim: &NvimClient,
+    lua_dir: Option<&std::path::Path>,
+    chan: u64,
+    owner: bool,
+) -> Result<RequestId, NvimError> {
+    let lua_dir_val = lua_dir
+        .map(|p| Value::from(p.to_string_lossy().into_owned()))
+        .unwrap_or(Value::Nil);
+    let caps = Value::Map(vec![
+        (Value::from("rgb"), Value::from(true)),
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("ext_multigrid"), Value::from(true)),
+        (Value::from("owner"), Value::from(owner)),
+        (
+            Value::from("protocol_version"),
+            Value::from(PROTOCOL_VERSION),
+        ),
+    ]);
+    nvim.request(
+        "nvim_exec_lua",
+        vec![
+            Value::from(LUA_ATTACH_SCRIPT),
+            Value::Array(vec![lua_dir_val, Value::from(chan), caps]),
+        ],
+    )
+}
+
+fn request_ui_attach(nvim: &NvimClient, (cols, rows): (u32, u32)) -> Result<RequestId, NvimError> {
+    let opts = Value::Map(vec![
+        (Value::from("rgb"), Value::from(true)),
+        (Value::from("ext_linegrid"), Value::from(true)),
+        (Value::from("ext_multigrid"), Value::from(true)),
+    ]);
+    nvim.request(
+        "nvim_ui_attach",
+        vec![Value::from(cols), Value::from(rows), opts],
+    )
+}
+
 impl Session {
     pub fn new_window(
         config: SessionConfig,
-        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        mut startup: NvimStartup,
+        target: impl Into<wgpu::SurfaceTarget<'static>> + Clone + Send,
     ) -> Result<Self> {
         let opts = font_options(&config.font_family, config.font_size, config.output_scale);
-        let (renderer, window_surface) = WgpuRenderer::for_window(target, config.output_size, opts)
+        let (renderer, window_surface) =
+            WgpuRenderer::for_window(target, config.output_size, opts, |cell| {
+                startup.attach_early(&config, cell);
+            })
             .context("pencere renderer'ı oluşturulamadı")?;
-        Self::from_renderer(config, renderer, Some(window_surface))
+        Self::from_renderer(config, startup, renderer, Some(window_surface))
     }
 
     pub fn new_headless(config: SessionConfig, format: wgpu::TextureFormat) -> Result<Self> {
         let opts = font_options(&config.font_family, config.font_size, config.output_scale);
-        let renderer =
-            WgpuRenderer::headless(opts, format).context("headless renderer oluşturulamadı")?;
-        Self::from_renderer(config, renderer, None)
+        let mut startup = NvimStartup::connect(&config.endpoint, Arc::clone(&config.waker))?;
+        let renderer = WgpuRenderer::headless_with(opts, format, |cell| {
+            startup.attach_early(&config, cell);
+        })
+        .context("headless renderer oluşturulamadı")?;
+        Self::from_renderer(config, startup, renderer, None)
     }
 
     fn from_renderer(
         config: SessionConfig,
+        startup: NvimStartup,
         renderer: WgpuRenderer,
         window_surface: Option<WindowSurface>,
     ) -> Result<Self> {
@@ -256,20 +387,12 @@ impl Session {
             }
         };
         let is_remote_server = matches!(config.endpoint, Endpoint::Socket(_));
-        let nvim = match NvimClient::connect(config.endpoint, Arc::clone(&config.waker)) {
-            Ok(client) => client,
-            Err(err) => {
-                drop(wayland);
-                drop(canvas_server);
-                if owns_runtime_dir {
-                    let _ = std::fs::remove_dir_all(&runtime_dir);
-                }
-                return Err(err).context("neovim bağlantısı kurulamadı");
-            }
-        };
 
         let mut session = Self {
-            nvim: Some(nvim),
+            nvim: Some(startup.nvim),
+            early_events: startup.events,
+            created_at: startup.started_at,
+            content_shown: false,
             is_remote_server,
             wayland: Some(wayland),
             canvas_server: Some(canvas_server),
@@ -281,8 +404,13 @@ impl Session {
             ui_only: config.ui_only,
             output_size: config.output_size,
             output_scale: sanitize_scale(config.output_scale),
+            initial_font: (
+                config.font_family.clone(),
+                sanitize_font_size(config.font_size),
+            ),
             font_family: config.font_family,
             font_size: sanitize_font_size(config.font_size),
+            base_font_size: sanitize_font_size(config.font_size),
             frame_interval: config
                 .frame_interval
                 .clamp(Duration::from_millis(4), Duration::from_millis(100)),
@@ -298,6 +426,7 @@ impl Session {
             router: InputRouter::new(),
             canvas_drag_win: None,
             cursor_update: None,
+            fullscreen_request: None,
             ime: false,
             sent_ime: Some(false),
             parts: HashMap::new(),
@@ -306,12 +435,12 @@ impl Session {
             wayland_meta: HashMap::new(),
             closing_producers: Vec::new(),
             producer_viewports: HashMap::new(),
-            pending_requests: HashMap::new(),
-            nvim_chan: None,
-            ui_attached: false,
+            pending_requests: startup.pending,
+            nvim_chan: startup.chan,
+            ui_attached: startup.attached_grid.is_some(),
             foreign_uis: HashSet::new(),
             output_visible: true,
-            attached_grid_size: (0, 0),
+            attached_grid_size: startup.attached_grid.unwrap_or((0, 0)),
             last_pointer_pos: Point::default(),
             last_mouse_cell: None,
             nvim_drag_button: None,
@@ -325,8 +454,6 @@ impl Session {
             init_poll_at: None,
         };
 
-        // İlk açılış el sıkışması bloklamadan başlatılır.
-        session.begin_handshake();
         session.rebuild_scene();
         Ok(session)
     }
@@ -384,6 +511,11 @@ impl Session {
     /// Host'a uygulanacak yeni imleç: `Some(None)` gizle, `Some(Some(ad))` CSS adı.
     pub fn take_cursor_update(&mut self) -> Option<Option<&'static str>> {
         self.cursor_update.take()
+    }
+
+    /// `Some(None)`: pencerenin durumunu tersine çevir.
+    pub fn take_fullscreen_request(&mut self) -> Option<Option<bool>> {
+        self.fullscreen_request.take()
     }
 
     pub fn take_ime_update(&mut self) -> Option<bool> {
@@ -488,12 +620,23 @@ impl Session {
         self.renderer
             .render(&self.scene, &self.published_grids, frame.view())?;
         frame.present(&self.renderer);
+        if !self.content_shown && !self.published_grids.grids.is_empty() {
+            self.content_shown = true;
+            tracing::info!(
+                ms = self.created_at.elapsed().as_millis() as u64,
+                "ilk içerik çizildi"
+            );
+        }
         Ok(true)
     }
 
     /// Tüm alt sistem kuyruklarını bloklamadan boşaltır. Yeniden çizim gerekiyorsa `true`.
     pub fn pump(&mut self) -> bool {
-        while let Some(ev) = self.nvim.as_ref().and_then(NvimClient::try_recv) {
+        while let Some(ev) = self
+            .early_events
+            .pop_front()
+            .or_else(|| self.nvim.as_ref().and_then(NvimClient::try_recv))
+        {
             self.handle_nvim_event(ev);
         }
         while let Some(ev) = self.wayland.as_ref().and_then(WaylandHandle::try_recv) {
@@ -506,45 +649,11 @@ impl Session {
         std::mem::take(&mut self.redraw_needed)
     }
 
-    fn begin_handshake(&mut self) {
-        let Some(nvim) = &self.nvim else {
-            return;
-        };
-        match nvim.request("nvim_get_api_info", Vec::new()) {
-            Ok(id) => {
-                self.pending_requests.insert(id, PendingRequest::ApiInfo);
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "nvim_get_api_info gönderilemedi");
-                self.should_exit = true;
-            }
-        }
-    }
-
     fn send_attach_lua(&mut self, chan: u64) {
         let Some(nvim) = &self.nvim else {
             return;
         };
-        let lua_dir_val = self
-            .lua_dir
-            .as_ref()
-            .map(|p| Value::from(p.to_string_lossy().into_owned()))
-            .unwrap_or(Value::Nil);
-        let caps = Value::Map(vec![
-            (Value::from("rgb"), Value::from(true)),
-            (Value::from("ext_linegrid"), Value::from(true)),
-            (Value::from("ext_multigrid"), Value::from(true)),
-            (Value::from("owner"), Value::from(!self.is_remote_server)),
-            (
-                Value::from("protocol_version"),
-                Value::from(PROTOCOL_VERSION),
-            ),
-        ]);
-        let args = vec![
-            Value::from(LUA_ATTACH_SCRIPT),
-            Value::Array(vec![lua_dir_val, Value::from(chan), caps]),
-        ];
-        match nvim.request("nvim_exec_lua", args) {
+        match request_attach(nvim, self.lua_dir.as_deref(), chan, !self.is_remote_server) {
             Ok(id) => {
                 self.pending_requests.insert(id, PendingRequest::Attach);
             }
@@ -562,17 +671,11 @@ impl Session {
         let Some(nvim) = &self.nvim else {
             return;
         };
-        let (cols, rows) = compute_grid_size(self.output_size, self.renderer.cell_size());
-        let opts = Value::Map(vec![
-            (Value::from("rgb"), Value::from(true)),
-            (Value::from("ext_linegrid"), Value::from(true)),
-            (Value::from("ext_multigrid"), Value::from(true)),
-        ]);
-        let args = vec![Value::from(cols), Value::from(rows), opts];
-        match nvim.request("nvim_ui_attach", args) {
+        let grid = compute_grid_size(self.output_size, self.renderer.cell_size());
+        match request_ui_attach(nvim, grid) {
             Ok(id) => {
                 self.pending_requests.insert(id, PendingRequest::UiAttach);
-                self.attached_grid_size = (cols, rows);
+                self.attached_grid_size = grid;
                 self.ui_attached = true;
             }
             Err(err) => {
@@ -746,6 +849,17 @@ impl Session {
             LuaEvent::CreateCanvas { buf, argv, cwd } => {
                 self.create_canvas_surface(buf, argv, cwd);
             }
+            LuaEvent::Fullscreen(on) => self.fullscreen_request = Some(on),
+            LuaEvent::Font { family, size } => self.apply_font(&family, size),
+            LuaEvent::FontZoom(delta) => {
+                let size = if delta == 0.0 {
+                    self.base_font_size
+                } else {
+                    self.font_size + delta
+                };
+                self.font_size = size.clamp(6.0, 72.0);
+                self.refresh_font();
+            }
             LuaEvent::CanvasMessage { buf, data } => self.handle_lua_canvas_message(buf, data),
             LuaEvent::Viewport {
                 win,
@@ -767,6 +881,11 @@ impl Session {
 
     fn apply_input_config(&mut self, config: &InputConfig) {
         self.ime = config.ime;
+        let global = config.global_keys.iter().filter_map(|notation| {
+            let mut seq = parse_sequence(notation)?;
+            (seq.len() == 1).then(|| seq.remove(0))
+        });
+        self.router.set_global_keys(global.collect());
         self.router.set_click_to_focus(config.click_to_focus);
         let mut escapes = Vec::new();
         for notation in &config.escape {
@@ -1834,6 +1953,50 @@ impl Session {
                 .set_font(font_options(&self.font_family, self.font_size, scale));
         }
 
+        self.relayout();
+    }
+
+    /// Geçersiz ailede eski font kalır ve Neovim'e bildirilir.
+    fn apply_font(&mut self, family: &str, size: f32) {
+        let family = if family.is_empty() {
+            self.initial_font.0.clone()
+        } else {
+            family.to_owned()
+        };
+        if !self.renderer.has_font_family(&family) {
+            tracing::warn!(family, "font bulunamadı");
+            if let Some(nvim) = &self.nvim {
+                let _ = nvim.notify(
+                    "nvim_exec_lua",
+                    vec![
+                        Value::from("require('nvgui')._on_font_rejected(...)"),
+                        Value::Array(vec![Value::from(family)]),
+                    ],
+                );
+            }
+            return;
+        }
+        self.font_family = family;
+        self.font_size = if size > 0.0 {
+            size.clamp(6.0, 72.0)
+        } else {
+            self.initial_font.1
+        };
+        self.base_font_size = self.font_size;
+        self.refresh_font();
+    }
+
+    fn refresh_font(&mut self) {
+        self.renderer.set_font(font_options(
+            &self.font_family,
+            self.font_size,
+            self.output_scale,
+        ));
+        self.relayout();
+    }
+
+    /// Pencere ya da hücre boyutu değişince grid'i, yüzeyleri ve sahneyi yeniden kurar.
+    fn relayout(&mut self) {
         if !self.foreign_uis.is_empty() {
             self.show_foreign_ui_notice();
             return;

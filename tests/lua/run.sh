@@ -16,6 +16,9 @@ EOF
 echo "==> tests/lua/test_nvgui.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_nvgui.lua"
 
+echo "==> tests/lua/test_window.lua"
+timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_window.lua"
+
 echo "==> tests/lua/test_media.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_media.lua"
 

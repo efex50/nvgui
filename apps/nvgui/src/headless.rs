@@ -89,6 +89,7 @@ pub fn run(args: SessionArgs, paths: &SessionPaths) -> Result<ExitCode> {
     cfg.lua_dir = args.lua_dir;
     cfg.font_family = args.font_family;
     cfg.font_size = args.font_size;
+    nvgui_session::preload_fonts();
     let mut session = Session::new_headless(cfg, TextureFormat::Bgra8Unorm)?;
     session.set_output_visible(false);
 
@@ -277,6 +278,9 @@ impl Output {
         }
         if let Some(ime) = session.take_ime_update() {
             self.conn.send(&ToPresenter::ImeAllowed(ime), &[])?;
+        }
+        if let Some(on) = session.take_fullscreen_request() {
+            self.conn.send(&ToPresenter::Fullscreen(on), &[])?;
         }
         if !*dirty || self.awaiting_done || self.size.width == 0 || self.size.height == 0 {
             return Ok(());

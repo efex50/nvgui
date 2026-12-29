@@ -146,6 +146,11 @@ impl NvimClient {
         self.event_rx.as_ref()?.try_recv().ok()
     }
 
+    /// Yalnızca açılışta, olay döngüsü başlamadan kullanılır.
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Option<NvimEvent> {
+        self.event_rx.as_ref()?.recv_timeout(timeout).ok()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }

@@ -61,6 +61,28 @@ pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
     }
 }
 
+fn open_adapter(
+    target: impl Into<wgpu::SurfaceTarget<'static>>,
+    backends: Option<wgpu::Backends>,
+) -> Result<(wgpu::Adapter, wgpu::Surface<'static>), GpuError> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    if let Some(backends) = backends {
+        desc.backends = backends;
+    }
+    let instance = wgpu::Instance::new(desc);
+    let surface = instance
+        .create_surface(target)
+        .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::None,
+        force_fallback_adapter: false,
+        compatible_surface: Some(&surface),
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
+    Ok((adapter, surface))
+}
+
 pub(crate) struct GpuContext {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
@@ -87,21 +109,21 @@ impl GpuContext {
     }
 
     pub(crate) fn for_window(
-        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        target: impl Into<wgpu::SurfaceTarget<'static>> + Clone,
         size: Size,
     ) -> Result<(Self, WindowSurface), GpuError> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let surface = instance
-            .create_surface(target)
-            .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::None,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
+        // Tüm arka uçları açmak EGL sürücülerini de yükler; Vulkan varsa buna gerek yok.
+        let (adapter, surface) = if std::env::var_os("WGPU_BACKEND").is_none() {
+            match open_adapter(target.clone(), Some(wgpu::Backends::VULKAN)) {
+                Ok(found) => found,
+                Err(err) => {
+                    tracing::info!(error = %err, "Vulkan açılamadı, diğer arka uçlar deneniyor");
+                    open_adapter(target, None)?
+                }
+            }
+        } else {
+            open_adapter(target, None)?
+        };
 
         let caps = surface.get_capabilities(&adapter);
         if caps.formats.is_empty() {

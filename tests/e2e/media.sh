@@ -77,6 +77,30 @@ D3="$(sed -n 's/.*atlanan=\([0-9]*\).*/\1/p' "$OUT/tek_mpv.log" | tail -1)"
 [ -n "$D3" ] || { echo "BAŞARISIZ: tek başına mpv ölçülemedi" >&2; tail -3 "$OUT/tek_mpv.log" >&2; exit 1; }
 echo "tek başına mpv, 5 sn: $D3 / 300"
 
+# 4b) Video buffer'ı :bd ile silinince Neovim ENTER istemine takılmaz, süreç kalmaz.
+nvim_lua "$SOCK" "vim.cmd('bwipeout! ' .. require('nvgui.video').current().surface.buf)"
+until_lua 3 "return not vim.api.nvim_get_mode().blocking and require('nvgui.video').current() == nil"
+wait_for 5 sh -c "! pgrep -x mpv >/dev/null"
+
+# 4c) Listenin ikincisi başlar; bitince son kare kalır, <Space> baştan oynatır; bozuk dosya ileti verir.
+enc "av://lavfi:color=c=0x00c000:size=320x180:rate=30" --length=1 --ovc=mpeg4 --o="$M/kisa1.mkv"
+enc "av://lavfi:color=c=0xc00000:size=320x180:rate=30" --length=1 --ovc=mpeg4 --o="$M/kisa2.mkv"
+head -c 4096 /dev/urandom > "$M/bozuk.mkv"
+nvim_cmd "$SOCK" "Nvgui video $M/kisa1.mkv $M/kisa2.mkv"
+until_lua 10 "$V return v.ended and v.player._resume.path:find('kisa2', 1, true) ~= nil"
+sleep 0.4; shot bitti
+R="$(python3 "$E2E_DIR/ppm_check.py" find_dominant_color "$OUT/bitti.ppm" red 0 20 1280 380 | cut -d, -f1)"
+[ "$R" -gt 1000 ] || { echo "BAŞARISIZ: son kare görünmüyor" >&2; exit 1; }
+lua "return vim.wo.winbar" | grep -q "bitti" || { echo "BAŞARISIZ: başlıkta bittiği yazmıyor" >&2; exit 1; }
+vkbd key space
+until_lua 5 "$V return not v.ended and not v.paused"
+nvim_cmd "$SOCK" "Nvgui video $M/bozuk.mkv"
+until_lua 5 "$V return v.failed ~= nil and vim.fn.execute('messages'):find('açılamadı', 1, true) ~= nil"
+nvim_lua "$SOCK" "require('nvgui.video').current():close()"
+wait_for 5 sh -c "! pgrep -x mpv >/dev/null"
+nvim_cmd "$SOCK" "Nvgui video $M/video.mkv"
+until_lua 10 "$V return v.time_pos > 0.2"
+
 # 5) mpv çökünce Neovim ve arayüz yaşar.
 pkill -KILL -x mpv
 until_lua 5 "local v = require('nvgui.video').current() return not v or v.mpv_state == 'durdu'"

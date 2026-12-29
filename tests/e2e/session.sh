@@ -109,3 +109,22 @@ nvim_cmd "$SOCK" "qa!" || true
 wait_for 5 sh -c "! kill -0 $win_pid 2>/dev/null"
 wait_for 5 sh -c "! kill -0 $SERVER 2>/dev/null"
 assert_eq "$(nvgui --list-sessions)" "" "kapanan oturum listede kalmamalı"
+
+# Tam ekran isteği oturum penceresine de ulaşır.
+nvgui --session tamekran --clean 2>"$OUT/fs.log" &
+track_pid $!
+FS_SOCK="$HOME/.local/state/nvgui/sessions/tamekran/nvim.sock"
+wait_for_sock "$FS_SOCK"
+nvim_wait_attached "$FS_SOCK"
+sleep 0.6
+fs_is() { swaymsg -t get_tree | python3 -c "
+import json,sys
+def walk(n):
+  yield n
+  for c in n.get('nodes', []) + n.get('floating_nodes', []): yield from walk(c)
+sys.exit(not any(n.get('app_id') == 'nvgui' and n['fullscreen_mode'] == $1 for n in walk(json.load(sys.stdin))))"; }
+nvim_cmd "$FS_SOCK" "Nvgui fullscreen"
+wait_for 3 fs_is 1
+nvim_cmd "$FS_SOCK" "Nvgui fullscreen"
+wait_for 3 fs_is 0
+nvim_cmd "$FS_SOCK" "qa!" || true
