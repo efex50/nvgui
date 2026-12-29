@@ -17,7 +17,8 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Ağdan gelen büyük içerik de buna sığar.
 const TOTAL: Duration = Duration::from_secs(60);
-/// Tek kullanımlık yapıştırma teklifinin en uzun ömrü.
+/// Yapıştırma teklifinin ömrü. İlk okumada silinmez: KWrite gibi uygulamalar pano
+/// değişince bir kez bakar, yapıştırırken yeniden okur.
 const PRIVATE_TTL: Duration = Duration::from_secs(2);
 type Bytes = Arc<Vec<u8>>;
 type Fd = Arc<OwnedFd>;
@@ -361,8 +362,6 @@ impl Session {
                     })
                     .map(|p| p.bytes.clone());
                 if let Some(bytes) = private {
-                    // Boru zaten açık; pano hemen eski haline dönerken yazım tamamlanır.
-                    self.clear_private();
                     worker(move |end| write_pipe(&fd, &bytes, end));
                 } else {
                     self.read(id, m, Sink::Pipe(fd))

@@ -312,6 +312,7 @@ pub(crate) struct State {
     pointer_lock: Option<PointerLock>,
     /// Oturumun klavyeyi verdiği surface; içindeki yüzeyi compositor seçer.
     keyboard_owner: Option<SurfaceRef>,
+    focused_at: Instant,
     cursor: Option<&'static str>,
     host_layout_group: u32,
 }
@@ -415,6 +416,7 @@ impl State {
             pressed_buttons: HashSet::new(),
             pointer_lock: None,
             keyboard_owner: None,
+            focused_at: Instant::now(),
             cursor: Some("default"),
             host_layout_group: 0,
         };
@@ -559,6 +561,7 @@ impl State {
         }
         if self.keyboard_owner != owner {
             self.release_pressed_keys();
+            self.focused_at = Instant::now();
         }
         self.keyboard_owner = owner;
         self.refresh_keyboard_focus();
@@ -591,6 +594,8 @@ impl State {
         if event.repeat {
             return;
         }
+        // Yapıştırmadan sonra yazılan, metnin önüne geçmesin.
+        self.flush_paste();
         // Ham evdev kodu XKB keycode'una +8 ile çevrilir.
         let keycode = Keycode::new(event.evdev.saturating_add(8));
         let state = if event.pressed {

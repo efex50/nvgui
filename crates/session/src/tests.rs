@@ -2311,7 +2311,7 @@ fn isolated_precedes_spawn_for_snapshot_spawn_and_restart() {
 }
 
 #[test]
-fn private_paste_is_single_use_and_restores_selection() {
+fn private_paste_survives_rereads_and_restores_selection() {
     let (mut session, _tmp) = new_test_session("bulgu4-single");
     wait_ready_ui(&mut session);
     session.lua_event_for_test(LuaEvent::SpawnWayland {
@@ -2358,13 +2358,18 @@ fn private_paste_is_single_use_and_restores_selection() {
         .expect("paste konumu");
     assert!(focus_pos < offer_pos && offer_pos < paste_pos);
 
-    let (r1, w1) = std::io::pipe().expect("boru 1");
-    session.embedded_data_for_test(Data::Read(
-        paste_seq,
-        "text/plain;charset=utf-8".into(),
-        OwnedFd::from(w1).into(),
-    ));
-    assert_eq!(read_pipe_timeout(r1), expected.as_bytes());
+    // KWrite panoya önce bakar, yapıştırırken yeniden okur.
+    for _ in 0..2 {
+        let (r1, w1) = std::io::pipe().expect("boru 1");
+        session.embedded_data_for_test(Data::Read(
+            paste_seq,
+            "text/plain;charset=utf-8".into(),
+            OwnedFd::from(w1).into(),
+        ));
+        assert_eq!(read_pipe_timeout(r1), expected.as_bytes());
+    }
+    session.expire_private_for_test();
+    session.pump();
     let after = session.take_wayland_cmds_for_test();
     assert!(
         after
@@ -2373,7 +2378,7 @@ fn private_paste_is_single_use_and_restores_selection() {
         "önceki seçim geri yüklenmedi: {after:?}"
     );
 
-    // İkinci okuma boş kapanır.
+    // Süresi dolan teklif boş kapanır.
     let (r2, w2) = std::io::pipe().expect("boru 2");
     session.embedded_data_for_test(Data::Read(
         paste_seq,

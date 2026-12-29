@@ -682,6 +682,30 @@ fn paste_injects_one_chord_and_leaves_modifiers_alone() {
             (29, false)
         ]
     );
+    // Yeni odaklanan uygulamaya kısayol hemen gönderilmez; araya yazılan sona kalır.
+    let mut b = rig.client(2);
+    for typed in [false, true] {
+        rig.focus(1, &mut a);
+        b.state.keys.clear();
+        let start = Instant::now();
+        rig.handle
+            .send(WaylandCmd::KeyboardFocus(Some(key(sref(2, 0)))));
+        rig.handle.send(WaylandCmd::Paste(sref(2, 0), false));
+        if typed {
+            hold(&rig, 30, true);
+            hold(&rig, 30, false);
+        }
+        b.until("geciken yapıştırma", |s| s.keys.contains(&(29, false)));
+        let mut want = vec![(29, true), (47, true), (47, false), (29, false)];
+        if typed {
+            want.extend([(30, true), (30, false)]);
+            b.until("yazılan", |s| s.keys.len() == want.len());
+        } else {
+            assert!(start.elapsed() >= Duration::from_millis(80));
+        }
+        assert_eq!(b.state.keys, want);
+    }
+    rig.focus(1, &mut a);
     // Odakta olmayan yüzeye tuş gitmez.
     a.state.keys.clear();
     rig.handle.send(WaylandCmd::Paste(sref(2, 0), false));

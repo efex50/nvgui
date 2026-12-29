@@ -20,7 +20,11 @@ use smithay::{
         },
     },
 };
-use std::{collections::HashSet, os::fd::OwnedFd};
+use std::{
+    collections::HashSet,
+    os::fd::OwnedFd,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(super) struct Transfer {
@@ -29,7 +33,11 @@ pub(super) struct Transfer {
     isolated: HashSet<SurfaceRef>,
     mime: bool,
     copy: bool,
+    paste: Option<(SurfaceRef, bool, Instant)>,
 }
+
+/// Qt odağı bir olay turu sonra işler; `enter` ile aynı anda gelen kısayolu yutar.
+const FOCUS_SETTLE: Duration = Duration::from_millis(80);
 
 impl SelectionHandler for State {
     type SelectionUserData = u64;
@@ -144,6 +152,27 @@ impl State {
     }
 
     pub(crate) fn paste(&mut self, owner: SurfaceRef, shift: bool) {
+        self.flush_paste();
+        self.transfer.paste = Some((owner, shift, self.focused_at + FOCUS_SETTLE));
+    }
+
+    /// Zamanı gelen yapıştırmayı yapar; gelmediyse ne zaman geleceğini döner.
+    pub(crate) fn tick_paste(&mut self) -> Option<Instant> {
+        let at = self.transfer.paste?.2;
+        if Instant::now() < at {
+            return Some(at);
+        }
+        self.flush_paste();
+        None
+    }
+
+    pub(super) fn flush_paste(&mut self) {
+        if let Some((owner, shift, _)) = self.transfer.paste.take() {
+            self.press_paste(owner, shift);
+        }
+    }
+
+    fn press_paste(&mut self, owner: SurfaceRef, shift: bool) {
         if self.keyboard_owner != Some(owner) || self.keyboard.current_focus().is_none() {
             return;
         }
