@@ -348,6 +348,9 @@ local function toggle_pause(session)
   apply_winbar(session)
 end
 
+-- Bekleyen mpv kendiliğinden öldüyse (görüntü açılamıyordur) yeniden denenmez.
+local spare_died = false
+
 local function cleanup_session(session)
   if session.closed then
     return
@@ -791,6 +794,7 @@ local function start_player(session, opts, files)
   hear("state", function(session, new_state)
     session.mpv_state = new_state
     if session.hidden and new_state == "durdu" then
+      spare_died = spare_died or not session.closed
       return cleanup_session(session)
     end
     apply_winbar(session)
@@ -1036,7 +1040,7 @@ end
 local function start_hidden()
   local cfg = mpv.get_config()
   local video = require("nvgui").get_config().video
-  if not cfg.prewarm or video.backend ~= "mpv" or vim.fn.executable(cfg.cmd) ~= 1 then
+  if spare_died or not cfg.prewarm or video.backend ~= "mpv" or vim.fn.executable(cfg.cmd) ~= 1 then
     return
   end
   local session = new_session({}, {}, "mpv")
@@ -1055,6 +1059,7 @@ pool.setup({
 
 --- Eski GUI'nin boşta beklettiği süreç onunla kapanmıştır.
 function M._on_attach()
+  spare_died = false
   for _, session in pairs(sessions) do
     if session.hidden then
       cleanup_session(session)
