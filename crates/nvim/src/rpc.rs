@@ -569,11 +569,17 @@ mod tests {
     fn embed_client() -> (NvimClient, Arc<AtomicUsize>) {
         let (waker, count) = noop_waker();
         // Temiz ortamda günlük dizini yoktur; nvim'in uyarısı ENTER isteminde takılır.
+        // Paralel açılan nvim'ler `~/.local`i aynı anda oluşturmaya kalkınca kaybeden de öyle takılır.
+        let state = std::env::current_exe()
+            .expect("test ikilisi")
+            .with_file_name("nvim-state");
+        std::fs::create_dir_all(state.join("nvim")).expect("durum dizini");
         let client = NvimClient::connect(
             Endpoint::Embed {
                 program: "env".into(),
                 args: vec![
                     "NVIM_LOG_FILE=/dev/null".into(),
+                    format!("XDG_STATE_HOME={}", state.display()),
                     "nvim".into(),
                     "--clean".into(),
                     "-u".into(),
