@@ -4,6 +4,7 @@ use nvgui_typst::compiler::{
 };
 use nvgui_typst::markdown::frontend::MarkdownFrontend;
 use nvgui_typst::markdown::typst_str;
+use nvgui_typst::render::{DocLayout, FULL_PAGE_MAX_DIM, PageCache};
 use nvgui_typst::world::{PreviewWorld, embedded_fonts};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -624,4 +625,97 @@ fn submit_source_through_symlink_updates_markdown() {
     let (text, _) = content(&doc(out));
     assert!(squash(&text).contains(&squash("bağdan güncel")), "{text}");
     assert!(!text.contains("ilk metin"), "{text}");
+}
+
+/// Her tür öğeden bol bol içeren, birkaç ekran uzunluğunda belge.
+fn long_document() -> String {
+    (0..30)
+        .map(|i| {
+            format!(
+                "## Başlık {i}\n\nBir **kalın** ve `kod` {i}, $\\frac{{a}}{{b}}$.\n\n> alıntı\n\n- [x] iş\n- [ ] iş\n\n\
+                 ```rust\nfn f() {{}}\n```\n\n| a | b |\n|---|---|\n| {i} | 2 |\n\n---\n\n\
+                 ```mermaid\ngraph LR\n a-->b\n```\n\n"
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn preview_is_one_continuous_page_and_export_is_a4() {
+    let dir = Dir::new();
+    let md = long_document();
+    let one = doc(dir.build(&md));
+    assert_eq!(one.document.pages().len(), 1);
+    let mut world = dir.world();
+    let paged = doc(MarkdownFrontend::new(&world, md, None)
+        .with_diagram_command("/yok/mmdc", None)
+        .with_pages(true)
+        .compile(&mut world, Default::default(), 1));
+    let pages = paged.document.pages();
+    assert!(pages.len() > 3, "{}", pages.len());
+    assert!((pages[0].frame.height().to_mm() - 297.0).abs() < 0.01);
+    assert_eq!(
+        one.document.pages()[0].frame.width(),
+        pages[0].frame.width()
+    );
+    // Dipnot ve metin iki düzende de aynıdır.
+    assert_eq!(squash(&content(&one).0), squash(&content(&paged).0));
+}
+
+/// Şeritler ve görünmeyenlerin elenmesi görüntüyü değiştirmemeli.
+#[test]
+fn strips_match_a_whole_page_render() {
+    let dir = Dir::new();
+    let compiled = doc(dir.build(&long_document()));
+    let (w, h) = (400, 700);
+    let layout = DocLayout::compute(&compiled.document, w, 1.0);
+    let total = layout.content_size.height;
+    assert!(total > FULL_PAGE_MAX_DIM * 2, "belge kısa: {total}");
+    let whole = typst_render::render(
+        &compiled.document.pages()[0],
+        &typst_render::RenderOptions {
+            pixel_per_pt: typst::utils::Scalar::new(f64::from(layout.scale)),
+            render_bleed: false,
+        },
+    );
+    let row = w as usize * 4;
+    let mut cache = PageCache::default();
+    let mut buf = vec![0u8; row * h as usize];
+    for top in [0, 1, 300, 511, 512, 1000, 1777, total / 2, total - h] {
+        cache.render_viewport(
+            &compiled.document,
+            &compiled.page_hashes,
+            &layout,
+            0.0,
+            top as f32,
+            w,
+            h,
+            &mut buf,
+            w * 4,
+        );
+        let at = top as usize * row;
+        let expected = &whole.data()[at..at + buf.len()];
+        // Kenar yumuşatma kayan noktada en çok birkaç birim oynayabilir.
+        let worst = buf
+            .iter()
+            .zip(expected)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 8, "y={top}: fark {worst}");
+    }
+    // Bir adım kaydırmak yeni şerit gerektirmiyorsa hiçbir şey çizilmez.
+    let before = cache.rasterized_count();
+    cache.render_viewport(
+        &compiled.document,
+        &compiled.page_hashes,
+        &layout,
+        0.0,
+        10.0,
+        w,
+        h,
+        &mut buf,
+        w * 4,
+    );
+    assert_eq!(cache.rasterized_count(), before);
 }

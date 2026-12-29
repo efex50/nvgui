@@ -331,6 +331,7 @@ pub struct MarkdownFrontend {
     base: PathBuf,
     root: PathBuf,
     text: String,
+    paged: bool,
     disabled: HashMap<u64, String>,
     diagrams: Option<Diagrams>,
 }
@@ -349,9 +350,17 @@ impl MarkdownFrontend {
             base,
             root: world.root().to_path_buf(),
             text,
+            paged: false,
             disabled: HashMap::new(),
             diagrams,
         }
+    }
+
+    /// A4 sayfalara böler; varsayılan tek ve kesintisiz sayfadır.
+    #[must_use]
+    pub fn with_pages(mut self, paged: bool) -> Self {
+        self.paged = paged;
+        self
     }
 
     /// Dış çizici komutunu değiştirir; bulunamazsa yerleşik çizici kullanılır.
@@ -369,6 +378,7 @@ impl MarkdownFrontend {
                 base: &self.base,
                 root: &self.root,
                 disabled: &self.disabled,
+                paged: self.paged,
                 diagram: &|key| diagrams.as_ref().and_then(|d| d.svg(key)),
             },
         )
@@ -422,7 +432,7 @@ impl MarkdownFrontend {
                 break;
             }
         }
-        let mut conv = convert_plain(&self.text);
+        let mut conv = convert_plain(&self.text, self.paged);
         conv.warnings.push(Warning {
             line: 0,
             message: "belge derlenemedi; kaynak düz metin gösteriliyor".into(),

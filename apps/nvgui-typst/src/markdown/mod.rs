@@ -23,14 +23,19 @@ use std::path::{Path, PathBuf};
 const MAX_DEPTH: usize = 12;
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
-const PREAMBLE: &str = r##"#set page(paper: "a4", margin: 18mm)
-#set text(size: 10.5pt)
+const PREAMBLE: &str = r##"#set text(size: 10.5pt)
 #show raw.where(block: true): it => block(fill: luma(243), inset: 8pt, radius: 3pt, width: 100%, it)
 #show quote.where(block: true): it => block(stroke: (left: 2.5pt + luma(180)), inset: (left: 10pt, y: 2pt), width: 100%, it.body)
 #show link: set text(fill: rgb("#1450b4"))
 #set table(stroke: 0.5pt + luma(150), inset: 5pt)
 #let task(done) = box(width: 0.75em, height: 0.75em, baseline: 0.05em, stroke: 0.7pt, fill: if done { rgb("#2a6fdb") } else { none }, if done { place(line(start: (0.12em, 0.38em), end: (0.3em, 0.57em), stroke: 1pt + white)) + place(line(start: (0.3em, 0.57em), end: (0.62em, 0.18em), stroke: 1pt + white)) })
 "##;
+
+/// Belge başlığı. `paged` değilse tek ve kesintisiz bir sayfa; genişlik yine A4'tür.
+fn preamble(paged: bool) -> String {
+    let height = if paged { "297mm" } else { "auto" };
+    format!("#set page(width: 210mm, height: {height}, margin: 18mm)\n{PREAMBLE}")
+}
 
 /// Typst dize sabiti; her karakter aynen görünür.
 pub fn typst_str(s: &str) -> String {
@@ -102,13 +107,15 @@ pub struct Settings<'a> {
     pub root: &'a Path,
     /// Derlenemeyen parçalar: anahtar -> neden.
     pub disabled: &'a HashMap<u64, String>,
+    /// A4 sayfalara bölünsün mü (dışa aktarma).
+    pub paged: bool,
     /// Dış çizicinin hazır SVG'si.
     pub diagram: &'a dyn Fn(u64) -> Option<String>,
 }
 
 /// Parçayı tek başına denemek için belge başlığıyla birlikte.
 pub fn probe_document(code: &str) -> String {
-    format!("{PREAMBLE}{code}")
+    format!("{}{code}", preamble(true))
 }
 
 pub fn fragment_key(kind: &str, source: &str) -> u64 {
@@ -735,7 +742,7 @@ pub fn convert(md: &str, settings: &Settings<'_>) -> Converted {
             .chain(md.match_indices('\n').map(|(i, _)| i + 1))
             .collect(),
         out: Converted {
-            typst: PREAMBLE.to_owned(),
+            typst: preamble(settings.paged),
             ..Converted::default()
         },
         footnotes,
@@ -763,8 +770,8 @@ pub fn convert(md: &str, settings: &Settings<'_>) -> Converted {
 }
 
 /// Son çare: kaynak olduğu gibi gösterilir.
-pub fn convert_plain(md: &str) -> Converted {
-    let mut typst = PREAMBLE.to_owned();
+pub fn convert_plain(md: &str, paged: bool) -> Converted {
+    let mut typst = preamble(paged);
     let start = typst.len();
     let _ = write!(typst, "#raw({}, block: true);", typst_str(md));
     let end = typst.len();

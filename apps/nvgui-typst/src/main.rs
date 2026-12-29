@@ -18,7 +18,7 @@ use nvgui_typst::compiler::{
 use nvgui_typst::keys::view_action;
 use nvgui_typst::markdown::frontend::{MarkdownFrontend, MdView};
 use nvgui_typst::protocol::{InboundMsg, OutboundMsg, decode_inbound, encode_outbound};
-use nvgui_typst::render::{DocLayout, PageCache, write_ppm};
+use nvgui_typst::render::{BG_COLOR, DocLayout, PAPER_COLOR, PageCache, write_ppm};
 use nvgui_typst::world::PreviewWorld;
 use std::env;
 use std::io::Read;
@@ -43,9 +43,11 @@ struct Args {
     pdf: Option<PathBuf>,
     markdown: bool,
     stdin: bool,
+    /// Markdown'ı A4 sayfalara böl; PDF'te hep böyledir.
+    paged: bool,
 }
 
-const USAGE: &str = "kullanım: nvgui-typst <belge.typ|belge.md> [--root <dizin>] [--markdown] [--stdin] [--pdf <çıktı>] [--ppm <çıktı> --size WxH]";
+const USAGE: &str = "kullanım: nvgui-typst <belge.typ|belge.md> [--root <dizin>] [--markdown] [--paged] [--stdin] [--pdf <çıktı>] [--ppm <çıktı> --size WxH]";
 
 fn parse_size(raw: &str) -> Result<Size, String> {
     let (w_str, h_str) = raw
@@ -74,6 +76,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
     let mut pdf = None;
     let mut markdown = false;
     let mut stdin = false;
+    let mut paged = false;
 
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -98,6 +101,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
             }
             "--markdown" => markdown = true,
             "--stdin" => stdin = true,
+            "--paged" => paged = true,
             "--" => {
                 if let Some(path) = args.next() {
                     main_file = Some(PathBuf::from(path));
@@ -136,6 +140,7 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
         pdf,
         markdown,
         stdin,
+        paged,
     })
 }
 
@@ -175,7 +180,8 @@ fn compile_batch(args: &Args) -> Result<CompiledDoc, String> {
         PreviewWorld::new(&args.main_file, args.root.as_deref()).map_err(|e| e.to_string())?;
     let compiled = if args.markdown {
         let text = source_text(args)?;
-        let mut frontend = MarkdownFrontend::new(&world, text, None);
+        let mut frontend =
+            MarkdownFrontend::new(&world, text, None).with_pages(args.paged || args.pdf.is_some());
         let out = frontend.compile(&mut world, Default::default(), 1);
         for w in &out.warnings {
             eprintln!("nvgui-typst: {}. satır: {}", w.line + 1, w.message);
@@ -223,13 +229,18 @@ fn run_pdf(args: &Args, out_path: &Path) -> Result<(), String> {
         })
 }
 
+fn page_cache(args: &Args) -> PageCache {
+    let continuous = args.markdown && !args.paged;
+    PageCache::default().with_background(if continuous { PAPER_COLOR } else { BG_COLOR })
+}
+
 fn run_ppm(args: &Args, out_path: &Path) -> Result<(), String> {
     let doc = compile_batch(args)?;
 
     let layout = DocLayout::compute(&doc.document, args.size.width, 1.0);
     let stride = args.size.width * 4;
     let mut buf = vec![0u8; stride as usize * args.size.height as usize];
-    let mut cache = PageCache::default();
+    let mut cache = page_cache(args);
     cache.render_viewport(
         &doc.document,
         &doc.page_hashes,
@@ -269,8 +280,9 @@ fn run_live(args: &Args) -> Result<(), String> {
     let main_path = world.main_path().to_path_buf();
     let mut compiler = if args.markdown {
         let text = source_text(args)?;
+        let paged = args.paged;
         CompilerHandle::spawn_with(world, move |world, waker| {
-            Box::new(MarkdownFrontend::new(world, text, Some(waker)))
+            Box::new(MarkdownFrontend::new(world, text, Some(waker)).with_pages(paged))
         })
     } else {
         CompilerHandle::spawn(world)
@@ -295,7 +307,7 @@ fn run_live(args: &Args) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
 
-    let mut cache = PageCache::default();
+    let mut cache = page_cache(args);
     let mut current: Option<CompiledDoc> = None;
     let mut layout: Option<DocLayout> = None;
     let mut last_content_size: Option<Size> = None;

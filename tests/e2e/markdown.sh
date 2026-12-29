@@ -139,6 +139,19 @@ md_red md_double -lt 100
 nvim_cmd "$SOCK" "Nvgui markdown export $OUT/cikti.pdf"
 wait_for 30 test -s "$OUT/cikti.pdf"
 head -c 4 "$OUT/cikti.pdf" | grep -q '%PDF' || { echo "BAŞARISIZ: PDF değil" >&2; exit 1; }
+python3 - "$OUT/cikti.pdf" <<'PY'
+import re, sys, zlib
+data = open(sys.argv[1], "rb").read()
+parts = [data]
+for m in re.finditer(rb"stream\r?\n", data):
+    try:
+        parts.append(zlib.decompressobj().decompress(data[m.end():]))
+    except zlib.error:
+        pass
+boxes = [m.split() for p in parts for m in re.findall(rb"/MediaBox\s*\[([^\]]*)\]", p)]
+assert boxes, "MediaBox bulunamadı"
+assert all(abs(float(b[3]) - 841.89) < 1 for b in boxes), f"PDF A4 değil: {boxes}"
+PY
 
 # 7) Önizlemede düzenleme tuşları gizli metni değiştirmez (gerçek tuşlar).
 vkbd key Escape
@@ -208,6 +221,27 @@ while :; do
 done
 echo "tekerlek: fark=$d"
 md_wait "return _G.user == nil"
+
+# 10) Belge kesintisiz: sol kenar boşluğu hiçbir yerde sayfa arasıyla (koyu gri) bölünmez.
+for step in 1 2 3 4 5 6 7 8; do
+  shot "md_kesintisiz_$step"
+  vkbd key ctrl+d
+  sleep 0.2
+done
+vkbd type G
+sleep 0.4
+shot md_kesintisiz_son
+python3 - "$E2E_DIR" "$OUT" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from ppm_check import load_ppm
+shots = [load_ppm(f"{sys.argv[2]}/md_kesintisiz_{n}.ppm") for n in [*range(1, 9), "son"]]
+for i, (w, h, px) in enumerate(shots):
+    rows = [y for y in range(0, 640) if px[(y * w + 12) * 3] < 240]
+    assert not rows, f"kare {i}: sayfa arası görünüyor, satır {rows[:3]}"
+assert all(a[2] != b[2] for a, b in zip(shots, shots[1:])), "önizleme kaymadı"
+print("kesintisiz: 9 karede sayfa arası yok")
+PY
 
 nvim_cmd "$SOCK" "qa!"
 wait_for 5 sh -c "! kill -0 $gui_pid 2>/dev/null"
