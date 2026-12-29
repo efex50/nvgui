@@ -12,7 +12,7 @@ use zstd::stream::raw::{
 };
 
 /// Akış biçiminin sürümü; `PRESENT_VERSION` ile birlikte uyuşmalıdır.
-pub const STREAM_VERSION: u32 = 1;
+pub const STREAM_VERSION: u32 = 2;
 
 const MAX_RECORD: usize = 256 << 20;
 const MAX_RECTS: usize = 4096;
@@ -28,7 +28,13 @@ pub enum Record {
     Frame(FramePacket),
     /// İstemci bu numaralı kareyi işledi.
     Ack(u64),
+    /// Sunucudaki sesin ham parçası (`AUDIO_*`); yalnızca sunucudan istemciye.
+    Audio(Vec<u8>),
 }
+
+pub const AUDIO_RATE: u32 = 48_000;
+/// s16le, iki kanal.
+pub const AUDIO_BYTES_PER_SEC: usize = AUDIO_RATE as usize * 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FramePacket {
@@ -63,6 +69,7 @@ pub fn write_record(out: &mut impl Write, record: &Record) -> io::Result<()> {
             (1, b)
         }
         Record::Ack(seq) => (2, seq.to_le_bytes().to_vec()),
+        Record::Audio(pcm) => (4, pcm.clone()),
     };
     let mut buf = Vec::with_capacity(5 + body.len());
     buf.push(kind);
@@ -92,6 +99,7 @@ pub fn read_record(input: &mut impl Read) -> io::Result<Record> {
             body.try_into().map_err(|_| invalid("bozuk onay"))?,
         ))),
         3 => zstd::bulk::decompress(&body, 8 << 20).map(Record::Message),
+        4 => Ok(Record::Audio(body)),
         _ => Err(invalid("bilinmeyen kayıt türü")),
     }
 }

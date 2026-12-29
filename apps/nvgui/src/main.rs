@@ -1,5 +1,6 @@
 //! `nvgui`: yerel Wayland/winit penceresinde `Session`'ı çalıştıran giriş noktası.
 
+mod audio;
 mod bridge;
 mod cli;
 mod connect;

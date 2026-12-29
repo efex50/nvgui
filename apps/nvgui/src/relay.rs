@@ -5,10 +5,12 @@ use std::collections::VecDeque;
 use std::io::{self, BufReader, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::audio;
 use anyhow::{Context, Result, anyhow};
 use nvgui_core::frame::PixelLayout;
 use nvgui_core::geometry::Size;
@@ -19,6 +21,9 @@ use nvgui_ipc::shm::ShmRegion;
 use nvgui_ipc::stream::{
     FrameEncoder, Record, STREAM_VERSION, changed_rects, read_record, write_record,
 };
+
+/// 20 ms'lik parça sayısı.
+const AUDIO_BACKLOG: usize = 10;
 
 /// Çıkış kodları `connect.rs` içindeki kabuk betiğiyle ortaktır.
 pub const EXIT_START_FAILED: u8 = 5;
@@ -39,6 +44,7 @@ enum Event {
     Server(ToPresenter, Vec<ShmRegion>),
     ServerLost,
     Ack(u64),
+    Audio(Vec<u8>),
 }
 
 struct InFlight {
@@ -112,20 +118,33 @@ impl Pacer {
     }
 }
 
-pub fn run(present: &Path) -> Result<ExitCode> {
+/// `audio`: sesi aktarılacak oturumun adı.
+pub fn run(present: &Path, audio: Option<&String>) -> Result<ExitCode> {
     let client = PresentClient::connect(present).context("oturuma bağlanılamadı")?;
     let mut out = io::stdout().lock();
     writeln!(out, "{MARKER}")?;
     out.flush()?;
     // İşaretten sonra betik başka yol denememeli; her hata tek koda iner.
-    Ok(stream(client, out).unwrap_or_else(|err| {
+    Ok(stream(client, out, audio).unwrap_or_else(|err| {
         eprintln!("nvgui: pencere akışı kesildi: {err:#}");
         ExitCode::from(EXIT_LOST)
     }))
 }
 
-fn stream(client: PresentClient, out: impl Write) -> Result<ExitCode> {
+fn stream(client: PresentClient, out: impl Write, audio: Option<&String>) -> Result<ExitCode> {
     let (tx, rx) = mpsc::channel();
+    let backlog = Arc::new(AtomicUsize::new(0));
+    if let Some(name) = audio {
+        let (tx, backlog) = (tx.clone(), Arc::clone(&backlog));
+        audio::capture(name.clone(), move |pcm| {
+            // Hat tıkalıysa ses birikip gecikeceğine atlanır.
+            if backlog.load(Ordering::Relaxed) < AUDIO_BACKLOG {
+                backlog.fetch_add(1, Ordering::Relaxed);
+                return tx.send(Event::Audio(pcm)).is_ok();
+            }
+            true
+        });
+    }
     let reader = client.try_clone()?;
     let server_tx = tx.clone();
     std::thread::Builder::new()
@@ -162,7 +181,7 @@ fn stream(client: PresentClient, out: impl Write) -> Result<ExitCode> {
                         }
                         Err(_) => break,
                     },
-                    Record::Frame(_) => break,
+                    Record::Frame(_) | Record::Audio(_) => break,
                 }
             }
             // Bağlantı gitti. Ana thread dolu bir boruya yazmada takılı olabilir.
@@ -204,6 +223,10 @@ fn stream(client: PresentClient, out: impl Write) -> Result<ExitCode> {
                 }
             }
             Some(Event::ServerLost) => break,
+            Some(Event::Audio(pcm)) => {
+                backlog.fetch_sub(1, Ordering::Relaxed);
+                write_record(&mut relay.out, &Record::Audio(pcm))?;
+            }
             Some(Event::Ack(seq)) => relay.pacer.acked(seq, Instant::now()),
             None => {}
         }

@@ -26,6 +26,7 @@ remote.sh
 remote_app.sh
 connect.sh
 connect_time.sh
+audio.sh
 dmabuf.sh
 image.sh
 media.sh

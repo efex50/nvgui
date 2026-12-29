@@ -21,6 +21,7 @@ use nvgui_ipc::stream::{
     FrameDecoder, FramePacket, Record, output_layout, read_record, write_record,
 };
 
+use crate::audio::Player;
 use crate::launch::sibling;
 use crate::relay::MARKER;
 
@@ -84,6 +85,8 @@ pub struct Bridge {
     exit: Option<bool>,
     /// Akış yeniden başlayınca bir kez yazılır.
     pub on_reconnect: Option<String>,
+    pub audio_allowed: bool,
+    player: Option<Player>,
 }
 
 impl Bridge {
@@ -116,6 +119,8 @@ impl Bridge {
             damage: Vec::new(),
             exit: None,
             on_reconnect: None,
+            audio_allowed: false,
+            player: None,
         })
     }
 
@@ -380,6 +385,12 @@ impl Bridge {
                 }
                 if let Some(w) = &self.window {
                     let _ = w.conn.send(&msg, &[]);
+                }
+                Ok(())
+            }
+            Record::Audio(pcm) => {
+                if self.audio_allowed {
+                    self.player.get_or_insert_with(Player::start).push(pcm);
                 }
                 Ok(())
             }

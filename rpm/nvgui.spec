@@ -25,6 +25,7 @@ Requires:       /usr/bin/ffmpeg
 Requires:       /usr/bin/ffprobe
 Requires:       mpv
 Requires:       waypipe
+Recommends:     pulseaudio-utils
 Requires:       openssh-clients
 Requires:       tar
 Requires:       hicolor-icon-theme
