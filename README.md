@@ -34,6 +34,7 @@ target/release/nvgui --clean belge.typ
 
 | Komut | İş |
 |---|---|
+| `:Nvgui html [dosya]` | HTML önizlemesi (deneysel, `blood-browser` gerekir) |
 | `:Nvgui typst` | Canlı typst önizlemesi (kaydetmeden güncellenir) |
 | `:Nvgui markdown` | Markdown'da önizleme ile düz metin arasında geçiş |
 | `:Nvgui jupyter run` | `# %%` hücresini Jupyter çekirdeğinde çalıştırır |
@@ -52,6 +53,8 @@ target/release/nvgui --clean belge.typ
 Kalıcı oturum: `nvgui --session is` pencereyi kapatsan da yaşar, aynı komut geri döner. `--tty` aynı oturumu terminalde açar, `:detach` grafik görünümü geri getirir. `--list-sessions` listeler, `:qa` bitirir. Dosyaları `~/.local/state/nvgui/sessions/` altındadır.
 
 `:Show <dosya>` (uzun adı `:Nvgui open`) dosyayı türüne göre açar: resim, PDF, video ve müzik kendi görüntüleyicisinde, `.typ` önizlemesiyle, metin normal düzenleyicide, diğer ikili dosyalar ve web adresleri sistem uygulamasıyla. Tür uzantıdan, uzantı yoksa içerikten anlaşılır. `:edit` ve yerleşik `:Open` (sistem uygulaması) değişmez. Bir uzantıyı harici uygulamaya bağlamak için: `handlers = { pdf = { "zathura" }, svg = false }` (`false`: metin olarak aç).
+
+HTML (deneysel): `:Nvgui html` geçerli sayfayı yanda gösterir; sayfanın dizinindeki bir dosya (HTML, CSS, JS) kaydedilince yenilenir ve kaydırma yeri korunur. Sayfayı [blood-browser](https://github.com/anomalyco/blood) çizer, PDF görüntüleyicisi gösterir; arama, metin seçme ve yakınlaştırma bu yüzden aynıdır. Etkileşimli değildir ve `<canvas>` öğeleri görünmez. Sayfanın betikleri çalışır, yalnız güvendiğiniz dosyaları açın. Ayar: `html = { cmd = "blood-browser", width = 1000 }`.
 
 Markdown: `.md` açılınca pencerede doğrudan önizleme görünür (GUI yoksa sıradan metin). `i` `a` `I` `A` `o` `<CR>` ya da çift tık aynı pencerede metne geçer; `<Esc>` önce normal moda, bir kez daha basılınca önizlemeye döner. Pencerede hep dosyanın kendisi durur: `:w`, `:q`, `:bd`, `gf` her zamanki gibi çalışır. Belirli satıra atlayan açılışlar (`+120`, quickfix, arama), diff, kayan pencere, git iletisi ve 1 MB üstü dosyalar metin açılır. Önizlemede metni değiştiren tuşlar (`d` `c` `x` `p` `u`, görsel mod, `@`…) gizli metne dokunmaz, yalnız bir ileti verir; `:` komutları, `/`, `y` ve kendi eşlemeleriniz çalışır. Önizlemede `hjkl`, `gg`/`G`, `+`/`-`/`0` ve tekerlek gezdirir; tek tık imleci taşır; `:vs` ile yan yana metin ve önizleme olur. Kod renklendirme, tablo, görev listesi, dipnot, belge dizinindeki yerel resimler, LaTeX formülleri (`$…$`, `$$…$$`) ve Mermaid desteklenir: `mmdc` varsa onunla, yoksa yerleşik basit akış/sıra diyagramı çizicisiyle. `:Nvgui markdown export [dosya.pdf]` PDF yazar (ayrıca `nvgui-typst belge.md --pdf çıktı.pdf`). Ayar: `markdown = { auto = true }`; örnek: `examples/markdown/ornek.md`.
 
