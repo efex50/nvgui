@@ -1,6 +1,0 @@
-# makepkg artıkları
-/src/
-/pkg/
-/*.tar.gz
-/*.tgz
-/*.pkg.tar.*

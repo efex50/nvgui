@@ -159,10 +159,6 @@ nvgui beklenmedik biçimde kapanırsa kısa bir tanı raporu `stdpath("state")/n
 
 `scripts/rpm` Fedora 44 ve 45 için `target/rpm` altında RPM üretir: `sudo dnf install ./target/rpm/nvgui-*.fc44.x86_64.rpm`. Neovim, mpv, ffmpeg ve waypipe Fedora'nın depolarından gelir.
 
-## Arch paketi
-
-`cd packaging/arch && makepkg -si`. Ayrıntı, sınama ve diğer dağıtımların değerlendirmesi: [docs/PACKAGING.md](docs/PACKAGING.md).
-
 ## Lisans
 
 [GPL-3.0-or-later](LICENSE). Pakette gelen PDFium kendi lisansıyla dağıtılır (`share/licenses/pdfium`).

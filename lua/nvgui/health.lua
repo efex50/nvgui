@@ -11,7 +11,7 @@ function M.check()
   local h, gui = vim.health, require("nvgui")
   local caps = require("nvgui.sync").get_caps() or {}
   local cfg = gui.get_config()
-  local package_hint = "Fedora, Debian ve Arch için nvgui paketini kurun veya derleyip PATH'e ekleyin."
+  local package_hint = "Fedora için nvgui paketini kurun veya derleyip PATH'e ekleyin."
   h.start("nvgui")
   if not gui.is_attached() then
     h.warn("GUI bağlı değil. Gömülü uygulamalar kullanılamaz.", package_hint .. " Neovim'i nvgui ile açın.")

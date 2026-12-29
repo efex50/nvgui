@@ -588,6 +588,14 @@ mod tests {
         (client, count)
     }
 
+    /// Çizim gelmediyse Neovim'in bir istemde beklediğini gösterir (`blocking`).
+    fn mode_of(client: &NvimClient) -> String {
+        let id = client
+            .request("nvim_get_mode", vec![])
+            .expect("get_mode request");
+        format!("{:?}", wait_reply(client, id))
+    }
+
     #[test]
     fn embed_attach_vsplit_float_reply_error_and_reverse_request() {
         let (client, wakes) = embed_client();
@@ -659,7 +667,11 @@ mod tests {
             }
         }
         assert!(got_vsplit && got_float, "expected vsplit and float replies");
-        assert!(saw_win_pos, "expected WinPos after vsplit; ops={ops:?}");
+        assert!(
+            saw_win_pos,
+            "expected WinPos after vsplit; mode={} ops={ops:?}",
+            mode_of(&client)
+        );
         assert!(
             saw_float_pos,
             "expected WinFloatPos after nvim_open_win; ops={ops:?}"
@@ -824,7 +836,11 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        assert!(lua_before_flush, "expected Lua WinBuf before Redraw Flush");
+        assert!(
+            lua_before_flush,
+            "expected Lua WinBuf before Redraw Flush; mode={}",
+            mode_of(&client)
+        );
         assert!(expected_pair.is_some(), "expected lua reply with win/buf");
         assert_eq!(got_pair, expected_pair);
     }
