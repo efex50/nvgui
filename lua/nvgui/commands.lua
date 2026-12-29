@@ -11,7 +11,7 @@ local video = require("nvgui.video")
 
 local M = {}
 
-local SUBCOMMANDS = { "color", "diff", "open", "run", "remote", "canvas", "triangle", "typst", "markdown", "jupyter", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace", "float" }
+local SUBCOMMANDS = { "color", "diff", "open", "run", "remote", "canvas", "triangle", "typst", "markdown", "jupyter", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace", "float", "html" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -107,6 +107,8 @@ function M.execute(fargs, args)
     return typst.open()
   elseif sub == "svg" then
     return require("nvgui.svg").open()
+  elseif sub == "html" then
+    return require("nvgui.html").open(#fargs >= 2 and table.concat(fargs, " ", 2) or nil)
   elseif sub == "synctex" then
     return pdf.forward()
   elseif sub == "markdown" then
@@ -242,7 +244,7 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
       return vim.startswith(s, arg_lead)
     end, choices)
   end
-  if sub == "diff" or sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
+  if sub == "diff" or sub == "html" or sub == "open" or sub == "image" or sub == "pdf" or sub == "video" then
     return safe_getcompletion(arg_lead, "file")
   elseif sub == "remote" then
     if arg_index ~= 3 then

@@ -311,6 +311,9 @@ function M.setup(opts)
     end
     config.float = next_float
   end
+  if opts.html ~= nil then
+    require("nvgui.html").setup(opts.html)
+  end
   if opts.markdown ~= nil then
     require("nvgui.markdown").setup(opts.markdown)
   end

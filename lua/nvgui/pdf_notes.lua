@@ -408,7 +408,8 @@ function M.message(s, msg)
   if msg.type == "selection" and s.mode == "select" and type(msg.text) == "string" and vim.islist(msg.rects) then
     s.selection = msg
     refresh(s)
-  elseif msg.type == "draw" and s.mode == "draw" and vim.islist(msg.points) then
+  elseif msg.type == "draw" and vim.islist(msg.points) then
+    -- Kipe bakılmaz: hemen `<Esc>`e basılınca biten çizim kipten sonra gelir.
     -- Sürüklemesiz tık çizgi değildir.
     if #msg.points < 2 then return end
     add(s, { kind = "draw", page = msg.page, points = msg.points, width = msg.width, color = msg.color })
