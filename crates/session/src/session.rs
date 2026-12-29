@@ -18,7 +18,7 @@ use nvgui_core::router::{BTN_LEFT, InputRouter, Route};
 use nvgui_core::scene::{Draw, Scene};
 use nvgui_core::surface::{SurfaceKind, SurfaceState};
 use nvgui_core::table::SurfaceTable;
-use nvgui_core::ui::{Cell, InputConfig, LuaEvent, UiOp};
+use nvgui_core::ui::{Cell, Environment, InputConfig, LuaEvent, UiOp};
 use nvgui_core::viewport::ViewportState;
 use nvgui_gpu::{
     GpuError, Offscreen, Options as GpuOptions, Renderer, WgpuRenderer, WindowSurface,
@@ -179,6 +179,7 @@ pub struct Session {
     redraw_needed: bool,
     scene: Scene,
 
+    pub(crate) reports: crate::reports::Reports,
     table: SurfaceTable,
     pending_mappings: Vec<PendingMapping>,
     router: InputRouter,
@@ -304,6 +305,7 @@ fn request_attach(
         (Value::from("rgb"), Value::from(true)),
         (Value::from("ext_linegrid"), Value::from(true)),
         (Value::from("ext_multigrid"), Value::from(true)),
+        ("version".into(), env!("CARGO_PKG_VERSION").into()),
         (Value::from("owner"), Value::from(owner)),
         (
             Value::from("protocol_version"),
@@ -423,6 +425,7 @@ impl Session {
             scene_dirty: false,
             redraw_needed: false,
             scene: Scene::default(),
+            reports: Default::default(),
             table: SurfaceTable::new(),
             pending_mappings: Vec::new(),
             router: InputRouter::new(),
@@ -590,6 +593,11 @@ impl Session {
     }
 
     #[cfg(test)]
+    pub(crate) fn wayland_event_for_test(&mut self, event: WaylandEvent) {
+        self.handle_wayland_event(event);
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_closing_producers_for_test(&self) -> bool {
         !self.closing_producers.is_empty()
     }
@@ -599,8 +607,13 @@ impl Session {
     }
 
     pub fn render_offscreen(&mut self, target: &Offscreen) -> Result<(), GpuError> {
+        let start = self.reports.stats.as_ref().map(|_| Instant::now());
         self.renderer
-            .render(&self.scene, &self.published_grids, target.view())
+            .render(&self.scene, &self.published_grids, target.view())?;
+        if let (Some(stats), Some(start)) = (&mut self.reports.stats, start) {
+            stats.frame(start);
+        }
+        Ok(())
     }
 
     pub fn read_offscreen(&self, target: &Offscreen) -> Result<Vec<u8>, GpuError> {
@@ -616,12 +629,16 @@ impl Session {
         let Some(ws) = &self.window_surface else {
             return Ok(false);
         };
+        let start = self.reports.stats.as_ref().map(|_| Instant::now());
         let Some(frame) = ws.acquire(&self.renderer)? else {
             return Ok(false);
         };
         self.renderer
             .render(&self.scene, &self.published_grids, frame.view())?;
         frame.present(&self.renderer);
+        if let (Some(stats), Some(start)) = (&mut self.reports.stats, start) {
+            stats.frame(start);
+        }
         if !self.content_shown && !self.published_grids.grids.is_empty() {
             self.content_shown = true;
             tracing::info!(
@@ -737,7 +754,11 @@ impl Session {
             },
             PendingRequest::Attach => {
                 match res {
-                    Ok(snapshot) => self.apply_attach_snapshot(&snapshot),
+                    Ok(snapshot) => {
+                        self.apply_attach_snapshot(&snapshot);
+                        let info = self.renderer.device().adapter_info();
+                        self.reply("local c=require('nvgui.sync').get_caps() if c then c.adapter,c.backend=... end",vec![info.name.into(),format!("{:?}",info.backend).into()]);
+                    }
                     Err(err) => {
                         tracing::error!(error = ?err, "require('nvgui')._attach başarısız; düz UI ile devam ediliyor");
                     }
@@ -768,7 +789,7 @@ impl Session {
 
     fn apply_attach_snapshot(&mut self, snapshot: &Value) {
         let Some(map) = snapshot.as_map() else {
-            tracing::warn!(?snapshot, "attach snapshot harita değil");
+            tracing::warn!("attach snapshot harita değil");
             return;
         };
         if let Some(uis) = map_get(map, "uis").and_then(Value::as_array) {
@@ -808,9 +829,12 @@ impl Session {
             if argv.is_empty() {
                 continue;
             }
+            let Some(env) = nvgui_nvim::lua::parse_env(entry) else {
+                continue;
+            };
             match kind {
-                "canvas" => self.create_canvas_surface(buf, argv, cwd),
-                "wayland" => self.spawn_wayland_surface(buf, argv, cwd),
+                "canvas" => self.create_canvas_surface(buf, argv, cwd, env),
+                "wayland" => self.spawn_wayland_surface(buf, argv, cwd, env),
                 other => tracing::debug!(kind = other, "snapshot'ta bilinmeyen surface türü"),
             }
         }
@@ -845,11 +869,68 @@ impl Session {
                 self.ui_attached = false;
                 self.should_exit = true;
             }
-            LuaEvent::SpawnWayland { buf, argv, cwd } => {
-                self.spawn_wayland_surface(buf, argv, cwd);
+            LuaEvent::SpawnWayland {
+                buf,
+                argv,
+                cwd,
+                env,
+            } => {
+                self.spawn_wayland_surface(buf, argv, cwd, env);
             }
-            LuaEvent::CreateCanvas { buf, argv, cwd } => {
-                self.create_canvas_surface(buf, argv, cwd);
+            LuaEvent::CreateCanvas {
+                buf,
+                argv,
+                cwd,
+                env,
+            } => {
+                self.create_canvas_surface(buf, argv, cwd, env);
+            }
+            LuaEvent::Restart {
+                buf,
+                argv,
+                cwd,
+                env,
+            } => {
+                let Some(old) = self.table.surface_for_buf(buf) else {
+                    return;
+                };
+                let Some(kind) = self.table.entry(old.id).map(|e| e.kind) else {
+                    return;
+                };
+                self.stop_surface(old);
+                if self.table.entry(old.id).is_some_and(|e| {
+                    matches!(
+                        e.state,
+                        SurfaceState::Ready | SurfaceState::Initializing | SurfaceState::Suspended
+                    )
+                }) {
+                    let _ = self.table.transition(old, SurfaceState::Disconnected);
+                }
+                let Ok(sref) = self.table.restart(old.id) else {
+                    return;
+                };
+                match kind {
+                    SurfaceKind::Canvas => self.start_canvas(sref, buf, argv, cwd, env),
+                    SurfaceKind::Wayland => self.start_wayland(sref, buf, argv, cwd, env),
+                }
+                self.sync_surfaces();
+                self.mark_scene_dirty_or_rebuild();
+            }
+            LuaEvent::Log { buf, request } => {
+                self.reply(
+                    "require('nvgui.manager').on_log(...)",
+                    vec![request.into(), buf.0.into(), self.reports.text(buf).into()],
+                );
+            }
+            LuaEvent::Stats { request, active } => {
+                if active {
+                    let data = self
+                        .reports
+                        .response(request, &self.table, &self.published_grids);
+                    self.reply("require('nvgui.stats').update(...)", vec![data]);
+                } else {
+                    self.reports.stats = None;
+                }
             }
             LuaEvent::Fullscreen(on) => self.fullscreen_request = Some(on),
             LuaEvent::Font { family, size } => self.apply_font(&family, size),
@@ -1051,22 +1132,30 @@ impl Session {
         }
     }
 
-    fn create_canvas_surface(&mut self, buf: BufId, argv: Vec<String>, cwd: String) {
-        if let Some(existing) = self.table.surface_for_buf(buf)
-            && let Some(entry) = self.table.entry(existing.id)
-            && matches!(
-                entry.state,
-                SurfaceState::Initializing | SurfaceState::Ready | SurfaceState::Suspended
-            )
-        {
-            tracing::debug!(?buf, ?existing, "canvas zaten aktif, yeniden başlatılmadı");
+    fn create_canvas_surface(
+        &mut self,
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+        env: Environment,
+    ) {
+        if self.table.surface_for_buf(buf).is_some() {
             return;
         }
-
         let sref = self.table.allocate(SurfaceKind::Canvas, buf);
-        self.router.set_surface_kind(sref.id, SurfaceKind::Canvas);
-        self.notify_lua_state(buf, "Initializing", Value::Map(Vec::new()));
+        self.start_canvas(sref, buf, argv, cwd, env);
+    }
 
+    fn start_canvas(
+        &mut self,
+        sref: SurfaceRef,
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+        env: Environment,
+    ) {
+        self.reports.begin(buf, &env);
+        self.router.set_surface_kind(sref.id, SurfaceKind::Canvas);
         let socket_path = match self.canvas_server.as_ref() {
             Some(srv) => match srv.open(sref) {
                 Ok(path) => path,
@@ -1079,7 +1168,7 @@ impl Session {
             None => return,
         };
 
-        let proc = match CanvasProcess::spawn(sref, &argv, &cwd, &socket_path) {
+        let proc = match CanvasProcess::spawn(sref, &argv, &cwd, &socket_path, &env) {
             Ok(p) => p,
             Err(err) => {
                 if let Some(srv) = &self.canvas_server {
@@ -1090,6 +1179,9 @@ impl Session {
             }
         };
 
+        self.reports
+            .started(buf, proc.pid(), proc.output.log.clone());
+        self.notify_lua_state(buf, "Initializing", Value::Map(vec![]));
         self.canvas_meta.insert(
             sref,
             CanvasMeta {
@@ -1108,7 +1200,7 @@ impl Session {
             },
         );
         self.init_poll_at = Some(Instant::now() + INIT_POLL_INTERVAL);
-        tracing::info!(?buf, ?sref, ?argv, "canvas üreticisi başlatıldı");
+        tracing::info!(?buf, ?sref, "canvas üreticisi başlatıldı");
     }
 
     fn fail_canvas_surface(&mut self, sref: SurfaceRef, buf: BufId, msg: String) {
@@ -1134,18 +1226,30 @@ impl Session {
         self.mark_scene_dirty_or_rebuild();
     }
 
-    fn spawn_wayland_surface(&mut self, buf: BufId, argv: Vec<String>, cwd: String) {
-        if let Some(existing) = self.table.surface_for_buf(buf)
-            && let Some(entry) = self.table.entry(existing.id)
-            && matches!(
-                entry.state,
-                SurfaceState::Initializing | SurfaceState::Ready | SurfaceState::Suspended
-            )
-        {
-            tracing::debug!(?buf, ?existing, "wayland surface zaten aktif");
+    fn spawn_wayland_surface(
+        &mut self,
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+        env: Environment,
+    ) {
+        if self.table.surface_for_buf(buf).is_some() {
             return;
         }
+        let sref = self.table.allocate(SurfaceKind::Wayland, buf);
+        self.start_wayland(sref, buf, argv, cwd, env);
+    }
 
+    fn start_wayland(
+        &mut self,
+        sref: SurfaceRef,
+        buf: BufId,
+        argv: Vec<String>,
+        cwd: String,
+        env: Environment,
+    ) {
+        self.reports.begin(buf, &env);
+        self.router.set_surface_kind(sref.id, SurfaceKind::Wayland);
         let Some((program, rest)) = argv.split_first() else {
             tracing::warn!(?buf, "boş wayland argv");
             return;
@@ -1156,10 +1260,6 @@ impl Session {
         let mut resolved_argv = Vec::with_capacity(argv.len());
         resolved_argv.push(resolved_prog);
         resolved_argv.extend_from_slice(rest);
-
-        let sref = self.table.allocate(SurfaceKind::Wayland, buf);
-        self.router.set_surface_kind(sref.id, SurfaceKind::Wayland);
-        self.notify_lua_state(buf, "Initializing", Value::Map(Vec::new()));
 
         let spawn_size = self.sizing_window_size(sref.id).unwrap_or(self.output_size);
         let spawn_size = Size {
@@ -1173,7 +1273,7 @@ impl Session {
                 SpawnSpec {
                     argv: resolved_argv,
                     cwd,
-                    env: Vec::new(),
+                    env: env.0,
                     size: spawn_size,
                 },
             ));
@@ -1222,6 +1322,13 @@ impl Session {
             return;
         };
 
+        self.reports.close(buf);
+        self.stop_surface(sref);
+        self.notify_lua_state(buf, "Closing", Value::Map(Vec::new()));
+        self.mark_scene_dirty_or_rebuild();
+    }
+
+    fn stop_surface(&mut self, sref: SurfaceRef) {
         self.release_surface_resources(sref);
 
         if let Some(mut meta) = self.canvas_meta.remove(&sref) {
@@ -1238,9 +1345,6 @@ impl Session {
         {
             wl.send(WaylandCmd::Close(sref));
         }
-
-        self.notify_lua_state(buf, "Closing", Value::Map(Vec::new()));
-        self.mark_scene_dirty_or_rebuild();
     }
 
     fn release_surface_resources(&mut self, sref: SurfaceRef) {
@@ -1314,6 +1418,9 @@ impl Session {
                     width: frame.layout.width,
                     height: frame.layout.height,
                 };
+                if let Some(stats) = &mut self.reports.stats {
+                    stats.surface(sref);
+                }
                 self.image_sizes.insert(frame.key, frame_size);
                 let visible = if let Some(meta) = self.canvas_meta.get_mut(&sref) {
                     meta.buf_size = Some(frame_size);
@@ -1438,6 +1545,17 @@ impl Session {
 
     fn handle_wayland_event(&mut self, event: WaylandEvent) {
         match event {
+            WaylandEvent::Started(sref, pid, log) => {
+                if let Some(meta) = self.wayland_meta.get(&sref) {
+                    let buf = meta.buf;
+                    self.reports.started(buf, pid, log);
+                    self.notify_lua_state(
+                        buf,
+                        "Initializing",
+                        size_info_value(meta.last_sent_size),
+                    );
+                }
+            }
             WaylandEvent::Mapped(sref) => {
                 if !self.table.is_current(sref) {
                     return;
@@ -1523,6 +1641,11 @@ impl Session {
                     width: layout.width,
                     height: layout.height,
                 };
+                if key.part == PartId(0)
+                    && let Some(stats) = &mut self.reports.stats
+                {
+                    stats.surface(sref);
+                }
                 self.image_sizes.insert(key, size);
                 let visible = if let Some(meta) = self.wayland_meta.get_mut(&sref) {
                     meta.has_frame = true;
@@ -1547,11 +1670,11 @@ impl Session {
                 }
                 self.mark_scene_dirty_or_rebuild();
             }
-            WaylandEvent::Title(sref, title) => {
+            WaylandEvent::Title(sref, _) => {
                 if !self.table.is_current(sref) {
                     return;
                 }
-                tracing::debug!(?sref, %title, "wayland başlık değişti");
+                tracing::debug!(?sref, "wayland başlık değişti");
             }
             WaylandEvent::Cursor(name) => self.cursor_update = Some(name),
             WaylandEvent::Exited { surface, code } => {
@@ -1577,6 +1700,9 @@ impl Session {
                 let Some(meta) = self.wayland_meta.remove(&surface) else {
                     return;
                 };
+                if let Some(wl) = &self.wayland {
+                    wl.send(WaylandCmd::Close(surface));
+                }
                 self.release_surface_resources(surface);
                 let _ = self
                     .table
@@ -2441,8 +2567,35 @@ impl Session {
 
     fn poll_processes(&mut self, now: Instant) {
         let mut finished = Vec::new();
-        self.closing_producers
-            .retain_mut(|proc| !proc.tick_close(now));
+        let mut ended = Vec::new();
+        self.closing_producers.retain_mut(|proc| {
+            if proc.tick_close(now) {
+                ended.push(proc.surface);
+                false
+            } else {
+                true
+            }
+        });
+        for sr in ended {
+            if let Some(entry) = self.table.entry(sr.id)
+                && entry.surface == sr
+                && matches!(
+                    entry.state,
+                    SurfaceState::Disconnected | SurfaceState::Failed(_)
+                )
+            {
+                let state = if entry.state == SurfaceState::Disconnected {
+                    "Disconnected"
+                } else {
+                    "Failed"
+                };
+                self.notify_lua_state(
+                    entry.owner,
+                    state,
+                    Value::Map(vec![("update".into(), true.into())]),
+                );
+            }
+        }
 
         let mut any_initializing = false;
         let refs: Vec<SurfaceRef> = self.canvas_meta.keys().copied().collect();
@@ -2543,7 +2696,21 @@ impl Session {
         }
     }
 
-    fn notify_lua_state(&self, buf: BufId, state: &str, info: Value) {
+    fn reply(&self, script: &str, args: Vec<Value>) {
+        if let Some(nvim) = &self.nvim
+            && let Err(e) = nvim.notify("nvim_exec_lua", vec![script.into(), Value::Array(args)])
+        {
+            tracing::warn!(error=%e,"Lua yanıtı gönderilemedi");
+        }
+    }
+
+    fn notify_lua_state(&mut self, buf: BufId, state: &str, mut info: Value) {
+        self.reports.info(buf, state, &mut info);
+        if let Some(sr) = self.table.surface_for_buf(buf)
+            && let Value::Map(fields) = &mut info
+        {
+            fields.push(("generation".into(), sr.generation.into()));
+        }
         let Some(nvim) = &self.nvim else {
             return;
         };

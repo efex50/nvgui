@@ -805,6 +805,15 @@ fn run_live(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--check") {
+        return match Library::load() {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("PDFium yüklenemedi: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = match parse_args(env::args().skip(1)) {
         Ok(a) => a,
         Err(msg) => {

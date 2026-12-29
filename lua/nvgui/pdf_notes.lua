@@ -151,6 +151,11 @@ function M.reset(s)
 end
 
 function M.loaded(s, fingerprint)
+  if s.restarted then
+    -- Yeniden başlatılan yüzey sürükleme ayarını unutur.
+    s.restarted = false
+    sync.notify("canvas_pointer", { buf = s.canvas.buf, drag = s.mode ~= nil })
+  end
   M.reset(s)
   s.fingerprint = fingerprint
   if type(fingerprint) ~= "string" then return end

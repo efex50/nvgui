@@ -506,7 +506,7 @@ function M.open(src_buf, opts)
   local create_ok, cv_or_err = pcall(canvas.new, {
     argv = argv,
     name = name,
-    placement = "vsplit",
+    placement = opts.placement or "vsplit",
     cwd = cwd,
   })
   vim.o.splitright = prev_splitright
@@ -541,6 +541,7 @@ function M.open(src_buf, opts)
     status = nil,
   }
   sessions[buf] = session
+  vim.b[cv.buf].nvgui_typst_path = abs_path
 
   cv:on("message", function(data)
     on_message(session, data)
@@ -549,54 +550,72 @@ function M.open(src_buf, opts)
     cleanup_session(session, false)
   end)
 
-  local augroup = vim.api.nvim_create_augroup("nvgui_typst_" .. buf, { clear = true })
-  session.augroup = augroup
+  local function watch()
+    local augroup = vim.api.nvim_create_augroup("nvgui_typst_" .. buf, { clear = true })
+    session.augroup = augroup
 
-  vim.api.nvim_buf_attach(buf, false, {
-    on_lines = function()
-      if session.closed then
-        return true
-      end
-      schedule_source(session)
-    end,
-    on_detach = function()
-      if not session.closed then
+    vim.api.nvim_buf_attach(buf, false, {
+      on_lines = function()
+        if session.closed then
+          return true
+        end
+        schedule_source(session)
+      end,
+      on_detach = function()
+        if not session.closed then
+          cleanup_session(session, true, true)
+        end
+      end,
+    })
+
+    vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+      group = augroup,
+      buffer = buf,
+      callback = function()
+        schedule_source(session)
+      end,
+    })
+
+    vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+      group = augroup,
+      buffer = buf,
+      callback = function()
+        schedule_cursor(session)
+      end,
+    })
+
+    vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
+      group = augroup,
+      buffer = buf,
+      callback = function()
         cleanup_session(session, true, true)
+      end,
+    })
+
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      group = augroup,
+      buffer = cv.buf,
+      callback = function()
+        cleanup_session(session, false)
+      end,
+    })
+  end
+  watch()
+
+  require("nvgui.lifecycle").on(cv.buf, "restart", function()
+    if not vim.api.nvim_buf_is_valid(buf) then
+      return
+    end
+    if session.closed then
+      if sessions[buf] and sessions[buf] ~= session then
+        return
       end
-    end,
-  })
-
-  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
-    group = augroup,
-    buffer = buf,
-    callback = function()
-      schedule_source(session)
-    end,
-  })
-
-  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
-    group = augroup,
-    buffer = buf,
-    callback = function()
-      schedule_cursor(session)
-    end,
-  })
-
-  vim.api.nvim_create_autocmd({ "BufDelete", "BufWipeout" }, {
-    group = augroup,
-    buffer = buf,
-    callback = function()
-      cleanup_session(session, true, true)
-    end,
-  })
-
-  vim.api.nvim_create_autocmd("BufWipeout", {
-    group = augroup,
-    buffer = cv.buf,
-    callback = function()
-      cleanup_session(session, false)
-    end,
-  })
+      session.closed = false
+      sessions[buf] = session
+      watch()
+    end
+    send_source(session)
+  end)
 
   -- Açılışta kaydedilmemiş içeriği hemen gönder.
   send_source(session)

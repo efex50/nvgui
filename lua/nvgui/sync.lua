@@ -54,6 +54,7 @@ end
 
 local function clear_channel()
   state.chan = nil
+  if package.loaded["nvgui.stats"] then require("nvgui.stats").close() end
   state.caps = nil
   state.win_buf = {}
   state.pending_close = {}

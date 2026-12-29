@@ -8,11 +8,10 @@ local pdf = require("nvgui.pdf")
 local sync = require("nvgui.sync")
 local typst = require("nvgui.typst")
 local video = require("nvgui.video")
-local wayland = require("nvgui.wayland")
 
 local M = {}
 
-local SUBCOMMANDS = { "open", "run", "remote", "canvas", "triangle", "typst", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen" }
+local SUBCOMMANDS = { "open", "run", "remote", "canvas", "triangle", "typst", "image", "svg", "synctex", "pdf", "music", "video", "list", "close", "zoom", "fullscreen", "restart", "manager", "stats", "workspace" }
 local MUSIC_SUBCOMMANDS = { "pause", "next", "prev", "stop", "volume", "seek" }
 
 local function notify_err(msg)
@@ -62,7 +61,7 @@ function M.execute(fargs, args)
       notify_err("kullanım: :Nvgui run <komut...>")
       return
     end
-    return wayland.spawn({ argv = argv })
+    return require("nvgui.profiles").run(argv, args)
   elseif sub == "remote" then
     if not ensure_attached() then
       return
@@ -75,6 +74,13 @@ function M.execute(fargs, args)
       return
     end
     return remote.open({ host = words[2], argv = slice_from(words, 3) })
+  elseif sub == "restart" then
+    return lifecycle.restart(fargs[2] and (tonumber(fargs[2]) or -1))
+  elseif sub == "workspace" then
+    return require("nvgui.workspace").command(fargs[2], fargs[3])
+  elseif sub == "stats" or sub == "manager" then
+    if ensure_attached() then return require("nvgui." .. sub).open() end
+    return
   elseif sub == "canvas" then
     if not ensure_attached() then
       return
@@ -228,6 +234,10 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
       matches[#matches + 1] = files[i]
     end
     return matches
+  elseif sub == "workspace" then
+    return require("nvgui.workspace").complete(arg_lead, arg_index, tokens[3])
+  elseif sub == "run" and arg_index == 3 and arg_lead:sub(1, 1) == "@" then
+    return require("nvgui.profiles").complete(arg_lead)
   elseif sub == "run" or sub == "canvas" then
     if arg_index == 3 then
       return safe_getcompletion(arg_lead, "shellcmd")
@@ -237,7 +247,7 @@ function M.complete(arg_lead, cmd_line, cursor_pos)
     return vim.tbl_filter(function(s)
       return vim.startswith(s, arg_lead)
     end, { "on", "off", "toggle" })
-  elseif sub == "close" then
+  elseif sub == "close" or sub == "restart" then
     local items = lifecycle.list()
     local matches = {}
     for i = 1, #items do

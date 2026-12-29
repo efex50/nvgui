@@ -36,6 +36,7 @@ pdf.sh
 gallery.sh
 pdf_notes.sh
 synctex.sh
+manage.sh
 "
 
 # Argüman verilirse yalnızca o senaryolar: all.sh popup workspace

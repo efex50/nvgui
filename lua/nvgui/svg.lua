@@ -12,6 +12,7 @@ function M.stop(s)
       s.source_timer:close()
       s.source_timer = nil
     end
+    s.on_restart = nil
     vim.api.nvim_del_augroup_by_id(s.source_group)
   end
 end
@@ -54,6 +55,8 @@ function M.watch(s, buf, send, fail)
       end)
     end,
   })
+  -- Süreç yeniden başlayınca kaydedilmemiş metin yeniden gönderilir.
+  s.on_restart = update
   update()
 end
 

@@ -482,6 +482,13 @@ function M.available()
   return bin_exists(config.cmd)
 end
 
+function M.workspace(win)
+  local s = sessions[win]
+  if s and not s.closed and vim.api.nvim_win_get_buf(win) == s.canvas.buf then
+    return { kind = "image", path = s.path, zoom = s.canvas:view(win).zoom, page = s.page }
+  end
+end
+
 function M.attach(win, path, opts)
   opts = opts or {}
   if not sync.is_attached() then
@@ -646,12 +653,20 @@ function M.attach(win, path, opts)
     group = augroup,
     callback = function() cleanup_session(session, true, false) end,
   })
+  require("nvgui.lifecycle").on(cv.buf, "restart", function()
+    if not session.closed then
+      session.dead = false
+      vim.bo[cv.buf].bufhidden = "hide"
+      if session.on_restart then session.on_restart() else send_open(session, session.path, session.label) end
+    end
+  end)
   if opts.source then
     require("nvgui.svg").watch(session, opts.source, send_msg, set_error)
   else
     send_open(session, abs_path, opts.label)
     if not opts.label and vim.api.nvim_win_get_config(win).relative == "" then gallery(session, 0) end
   end
+  if opts.zoom then cv:zoom(opts.zoom, win) end
   return handle
 end
 
