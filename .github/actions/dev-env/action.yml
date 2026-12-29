@@ -1,0 +1,29 @@
+name: nvgui geliştirme ortamı
+description: Cargo önbelleğini geri yükler ve containers/Containerfile.dev imajını kurar.
+inputs:
+  cache-key:
+    description: İş türüne göre hedef dizini önbelleği.
+    required: true
+runs:
+  using: composite
+  steps:
+    # scripts/dev bu değişkenlerle adlandırılmış birim yerine önbelleğe alınabilen dizinleri bağlar.
+    - shell: bash
+      run: |
+        {
+          echo "NVGUI_CARGO_VOLUME=$HOME/nvgui-cache/cargo"
+          echo "NVGUI_TARGET_VOLUME=$HOME/nvgui-cache/target"
+          echo "NVGUI_NO_DRI=1"
+        } >>"$GITHUB_ENV"
+        mkdir -p "$HOME/nvgui-cache/cargo" "$HOME/nvgui-cache/target"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/nvgui-cache/cargo
+          ~/nvgui-cache/target
+        key: ${{ inputs.cache-key }}-${{ hashFiles('containers/Containerfile.dev', 'Cargo.lock') }}-${{ github.sha }}
+        restore-keys: |
+          ${{ inputs.cache-key }}-${{ hashFiles('containers/Containerfile.dev', 'Cargo.lock') }}-
+          ${{ inputs.cache-key }}-
+    - shell: bash
+      run: timeout 1200 podman build -t nvgui-dev -f containers/Containerfile.dev containers

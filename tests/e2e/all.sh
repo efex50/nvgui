@@ -34,6 +34,7 @@ image.sh
 media.sh
 window.sh
 preview.sh
+telescope.sh
 pdf.sh
 gallery.sh
 pdf_notes.sh

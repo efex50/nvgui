@@ -245,7 +245,8 @@ impl Grids {
         let Some(total) = new_w.checked_mul(new_h) else {
             return;
         };
-        if total > MAX_GRID_CELLS {
+        // Boş alanlı dev grid (ör. 4 milyar x 0) da çizimde satır/sütun döngüsünü kilitler.
+        if total > MAX_GRID_CELLS || new_w > MAX_GRID_CELLS || new_h > MAX_GRID_CELLS {
             return;
         }
 
@@ -464,6 +465,15 @@ mod tests {
         });
         assert_eq!(grids.grids[&g1].width, 2);
         assert_eq!(grids.grids[&g1].height, 1);
+        // Alanı sıfır olan dev boyut da reddedilir: çizim satır döngüsünde kilitlenirdi.
+        for (width, height) in [(u32::MAX, 0), (0, u32::MAX)] {
+            grids.apply(&UiOp::GridResize {
+                grid: g1,
+                width,
+                height,
+            });
+            assert_eq!((grids.grids[&g1].width, grids.grids[&g1].height), (2, 1));
+        }
     }
 
     #[test]

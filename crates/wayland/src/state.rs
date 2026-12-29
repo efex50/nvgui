@@ -741,6 +741,12 @@ impl State {
         self.apply_layout_group(group);
     }
 
+    pub(crate) fn set_repeat_info(&mut self, rate: i32, delay: i32) {
+        if rate >= 0 && delay >= 0 {
+            self.keyboard.change_repeat_info(rate, delay);
+        }
+    }
+
     pub(crate) fn set_layout_group(&mut self, group: u32) {
         self.host_layout_group = group;
         self.apply_layout_group(group);

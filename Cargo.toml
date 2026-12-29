@@ -38,3 +38,9 @@ smithay = { version = "0.7.1", default-features = false, features = ["wayland_fr
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+# Eski Clippy aşağıdaki izni tanımaz; uyarı vermesin.
+unknown_lints = { level = "allow", priority = -2 }
+
+[workspace.lints.clippy]
+# MSRV (1.95) kodunda `chunks_exact` yerinde; yeni Clippy'nin `as_chunks` önerisi zorunlu değil.
+chunks_exact_to_as_chunks = "allow"

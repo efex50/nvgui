@@ -20,6 +20,10 @@ return #l == 1 and l[1].state == 'Ready'
 vkbd type i
 sleep 0.2
 
+# cat satırı parça parça yazabilir (yavaş makinede tuşlar kabuk kipini değiştirmeden gelir);
+# satır sonu yazılmadan okunmaz.
+line_done() { [ -f "$1" ] && [ "$(wc -l <"$1")" -ge 1 ]; }
+
 # 1) Grup 0 (tr): evdev 26, 27, 39 -> ğüş
 vkbd "type cat > $OUT/g0.txt"
 vkbd key Return
@@ -29,7 +33,7 @@ vkbd raw 27
 vkbd raw 39
 vkbd key Return
 vkbd key ctrl+d
-wait_for 5 test -s "$OUT/g0.txt"
+wait_for 5 line_done "$OUT/g0.txt"
 G0="$(cat "$OUT/g0.txt")"
 echo "grup 0='$G0'"
 assert_eq "$G0" "ğüş" "grup 0 (tr)"
@@ -46,7 +50,7 @@ vkbd raw 39
 vkbd key Return
 vkbd group 0
 vkbd key ctrl+d
-wait_for 5 test -s "$OUT/g1.txt"
+wait_for 5 line_done "$OUT/g1.txt"
 G1="$(cat "$OUT/g1.txt")"
 echo "grup 1='$G1'"
 assert_eq "$G1" "[];" "grup 1 (us)"
@@ -66,7 +70,7 @@ vkbd raw 27
 vkbd raw 39
 vkbd key Return
 vkbd key ctrl+d
-wait_for 5 test -s "$OUT/km_us.txt"
+wait_for 5 line_done "$OUT/km_us.txt"
 KM_US="$(cat "$OUT/km_us.txt")"
 echo "keymap us='$KM_US'"
 assert_eq "$KM_US" "[];" "keymap us"
@@ -82,7 +86,7 @@ vkbd raw 27
 vkbd raw 39
 vkbd key Return
 vkbd key ctrl+d
-wait_for 5 test -s "$OUT/km_tr.txt"
+wait_for 5 line_done "$OUT/km_tr.txt"
 KM_TR="$(cat "$OUT/km_tr.txt")"
 echo "keymap tr='$KM_TR'"
 assert_eq "$KM_TR" "ğüş" "keymap tr"

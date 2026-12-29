@@ -8,13 +8,28 @@ use crate::{
 };
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct GridCell {
     pub text: String,
     pub hl: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+// `clone_from` metin tamponlarını yeniden kullanır: her `flush` bütün hücreleri kopyalar.
+impl Clone for GridCell {
+    fn clone(&self) -> Self {
+        Self {
+            text: self.text.clone(),
+            hl: self.hl,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.text.clone_from(&source.text);
+        self.hl = source.hl;
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct Grid {
     pub width: u32,
     pub height: u32,
@@ -22,6 +37,24 @@ pub struct Grid {
     pub cells: Vec<GridCell>,
     /// İçerik her değiştiğinde artar; renderer önbelleği bununla geçersizlenir.
     pub revision: u64,
+}
+
+impl Clone for Grid {
+    fn clone(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            cells: self.cells.clone(),
+            revision: self.revision,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.width = source.width;
+        self.height = source.height;
+        self.cells.clone_from(&source.cells);
+        self.revision = source.revision;
+    }
 }
 
 /// Pencerenin metin dışı kenarları (winbar, float kenarlığı), hücre birimiyle.
@@ -62,7 +95,7 @@ pub struct CursorState {
     pub busy: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Grids {
     pub grids: HashMap<GridId, Grid>,
     pub placements: HashMap<GridId, Placement>,
@@ -72,6 +105,33 @@ pub struct Grids {
     pub cursor: CursorState,
     pub modes: Vec<ModeInfo>,
     pub title: String,
+}
+
+impl Clone for Grids {
+    fn clone(&self) -> Self {
+        let mut out = Self::default();
+        out.clone_from(self);
+        out
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.grids.retain(|id, _| source.grids.contains_key(id));
+        for (id, grid) in &source.grids {
+            match self.grids.get_mut(id) {
+                Some(own) => own.clone_from(grid),
+                None => {
+                    self.grids.insert(*id, grid.clone());
+                }
+            }
+        }
+        self.placements.clone_from(&source.placements);
+        self.margins.clone_from(&source.margins);
+        self.highlights.clone_from(&source.highlights);
+        self.colors = source.colors;
+        self.cursor = source.cursor;
+        self.modes.clone_from(&source.modes);
+        self.title.clone_from(&source.title);
+    }
 }
 
 impl Grids {
@@ -87,5 +147,45 @@ impl Grids {
             width: width as f32 * cell.width as f32,
             height: height as f32 * cell.height as f32,
         })
+    }
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use super::*;
+
+    #[test]
+    fn clone_from_matches_clone_after_changes_and_removals() {
+        let grid = |texts: &[&str], revision| Grid {
+            width: texts.len() as u32,
+            height: 1,
+            cells: texts
+                .iter()
+                .map(|t| GridCell {
+                    text: (*t).to_owned(),
+                    hl: revision,
+                })
+                .collect(),
+            revision,
+        };
+        let mut source = Grids::default();
+        source.grids.insert(GridId(1), grid(&["a", "漢"], 1));
+        source.grids.insert(GridId(2), grid(&["b"], 1));
+        let mut published = source.clone();
+        source.grids.remove(&GridId(2));
+        // Yok edilip yeniden kurulan grid aynı revizyonla gelebilir.
+        source
+            .grids
+            .insert(GridId(1), grid(&["uzun metin", "", "c"], 1));
+        source.grids.insert(GridId(3), grid(&["d"], 1));
+        source.title = "yeni".to_owned();
+        published.clone_from(&source);
+        assert_eq!(published.title, source.title);
+        assert_eq!(published.grids.len(), 2);
+        for (id, grid) in &source.grids {
+            let own = &published.grids[id];
+            assert_eq!((own.width, own.height), (grid.width, grid.height));
+            assert_eq!(own.cells, grid.cells, "{id:?}");
+        }
     }
 }

@@ -4,7 +4,8 @@ use crate::Endpoint;
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 pub(crate) enum TransportReader {
     Embed(ChildStdout),
@@ -62,6 +63,22 @@ pub(crate) enum TransportGuard {
 }
 
 impl TransportGuard {
+    /// Gömülü Neovim'in çıkış durumu; `wait` içinde bitmezse `Ok(None)`. Sokette süreç yoktur.
+    pub(crate) fn exit_status(&mut self, wait: Duration) -> Option<io::Result<Option<ExitStatus>>> {
+        let Self::Embed(child) = self else {
+            return None;
+        };
+        let deadline = Instant::now() + wait;
+        loop {
+            match child.try_wait() {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                other => return Some(other),
+            }
+        }
+    }
+
     pub(crate) fn terminate(&mut self) {
         match self {
             Self::Embed(child) => {
