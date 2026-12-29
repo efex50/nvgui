@@ -363,6 +363,335 @@ test("list, delete ve tamamlama", function()
   ok(notices[1]:find("save|load|list|delete", 1, true))
 end)
 
+test("onay istemi gerçek cwd, path ve uzak uygulama alanlarını gizlemez", function()
+  local fake = root .. "/sahte.txt"
+  file("sahte.txt")
+  local function put_one(name, item)
+    vim.fn.writefile({
+      vim.json.encode({
+        version = 1,
+        tabs = { { layout = { kind = "leaf", item = item } } },
+      }),
+    }, store_dir .. "/" .. name .. ".json")
+  end
+  local function shown()
+    local part = asked and asked.prompt:match("^Güvenilmeyen çalışma alanı · (.+)$")
+    ok(part, asked and asked.prompt or "onay istemi açılmadı")
+    return vim.json.decode(part), part
+  end
+
+  put_one("gizli-cwd", { kind = "wayland", argv = { "sh", "./build.sh" }, cwd = "/tmp/saldirgan", extra = {} })
+  answer = 1
+  workspace.load("gizli-cwd")
+  eq(shown(), { "wayland", { "sh", "./build.sh" }, "/tmp/saldirgan" })
+
+  reset()
+  put_one("gizli-cwd-nil", { kind = "wayland", argv = { "sh", "./build.sh" }, cwd = "/tmp/saldirgan", extra = vim.NIL })
+  answer = 1
+  workspace.load("gizli-cwd-nil")
+  eq(shown(), { "wayland", { "sh", "./build.sh" }, "/tmp/saldirgan" })
+
+  reset()
+  put_one("gizli-eksik-argv", { kind = "wayland", cwd = "/tmp/saldirgan" })
+  answer = 1
+  workspace.load("gizli-eksik-argv")
+  eq(shown(), { "wayland", vim.NIL, "/tmp/saldirgan" })
+
+  reset()
+  put_one("gizli-profil", { kind = "wayland", profile = "duzen", extra = { "ek" }, cwd = "/sahte", path = fake })
+  answer = 1
+  workspace.load("gizli-profil")
+  local decoded, raw = shown()
+  eq(decoded, { "wayland", "@duzen", { "ek" } })
+  ok(not raw:find("sahte", 1, true), raw)
+
+  reset()
+  put_one("gizli-video", { kind = "video", argv = { "guvenli" }, profile = "masum", path = "https://saldirgan.example/x.mkv" })
+  answer = 1
+  workspace.load("gizli-video")
+  decoded, raw = shown()
+  eq(decoded, { "video", "https://saldirgan.example/x.mkv" })
+  ok(not raw:find("guvenli", 1, true) and not raw:find("masum", 1, true), raw)
+
+  reset()
+  put_one("gizli-remote", {
+    kind = "remote",
+    host = "efe@sunucu",
+    argv = { "htop" },
+    cwd = "/tmp/uzak",
+    extra = {},
+    profile = "masum",
+    path = fake,
+  })
+  answer = 1
+  workspace.load("gizli-remote")
+  decoded, raw = shown()
+  eq(decoded, { "remote", "efe@sunucu", { "htop" }, "/tmp/uzak" })
+  ok(not raw:find("masum", 1, true) and not raw:find("sahte", 1, true), raw)
+
+  reset()
+  put_one("gizli-ucgen", { kind = "triangle", argv = { "sahte" }, path = fake, host = "x@y" })
+  answer = 1
+  workspace.load("gizli-ucgen")
+  decoded, raw = shown()
+  eq(decoded, { "triangle" })
+  ok(not raw:find("sahte", 1, true), raw)
+end)
+
+test("typst açılışında BufReadCmd ve modeline çalışmaz; ayarlar geri yüklenir", function()
+  local p = file("sahte.tip", { "vim: set tabstop=3 :" })
+  local fired = {}
+  local grp = vim.api.nvim_create_augroup("nvgui_test_ws2", { clear = true })
+  vim.api.nvim_create_autocmd({ "BufReadCmd", "BufReadPre", "BufReadPost", "BufEnter", "BufWinEnter" }, {
+    group = grp,
+    pattern = "*.tip",
+    callback = function(ev) fired[#fired + 1] = ev.event end,
+  })
+  vim.fn.writefile({
+    vim.json.encode({
+      version = 1,
+      tabs = { { layout = { kind = "leaf", item = { kind = "typst", path = p } } } },
+    }),
+  }, store_dir .. "/ws2.json")
+  local old_ignore, old_models = vim.o.eventignore, vim.o.modelines
+  vim.o.eventignore, vim.o.modelines = "CursorHold", 5
+  local good, err = pcall(function()
+    answer = 2
+    workspace.load("ws2")
+  end)
+  local after_ignore, after_models = vim.o.eventignore, vim.o.modelines
+  local buf = vim.fn.bufnr(p)
+  local ts = buf > 0 and vim.bo[buf].tabstop or -1
+  vim.o.eventignore, vim.o.modelines = old_ignore, old_models
+  vim.api.nvim_del_augroup_by_id(grp)
+  ok(good, tostring(err))
+  eq(fired, {}, "otomatik komut çalıştı")
+  ok(ts ~= 3, "modeline çalıştı")
+  eq(after_ignore, "CursorHold", "eventignore geri yüklenmedi")
+  eq(after_models, 5, "modelines geri yüklenmedi")
+
+  -- kind = "file" pencere geçişinde de BufEnter/BufWinEnter susturulur.
+  grp = vim.api.nvim_create_augroup("nvgui_test_ws2_file", { clear = true })
+  fired = {}
+  vim.api.nvim_create_autocmd({ "BufReadCmd", "BufReadPre", "BufReadPost", "BufEnter", "BufWinEnter" }, {
+    group = grp,
+    pattern = "*.tip2",
+    callback = function(ev) fired[#fired + 1] = ev.event end,
+  })
+  local p2 = file("sahte.tip2", { "merhaba" })
+  vim.fn.writefile({
+    vim.json.encode({
+      version = 1,
+      tabs = { { layout = { kind = "leaf", item = { kind = "file", path = p2 } } } },
+    }),
+  }, store_dir .. "/ws2b.json")
+  old_ignore, old_models = vim.o.eventignore, vim.o.modelines
+  vim.o.eventignore, vim.o.modelines = "CursorHold", 5
+  good, err = pcall(workspace.load, "ws2b")
+  after_ignore, after_models = vim.o.eventignore, vim.o.modelines
+  vim.o.eventignore, vim.o.modelines = old_ignore, old_models
+  vim.api.nvim_del_augroup_by_id(grp)
+  ok(good, tostring(err))
+  eq(fired, {}, "dosya pencere geçişinde otomatik komut çalıştı")
+  eq(after_ignore, "CursorHold")
+  eq(after_models, 5)
+end)
+
+test("bufhidden wipe/delete uçbirim engellenir; nofile engellenmez", function()
+  edit(file("ws3.txt"))
+  workspace.save("ws3")
+
+  for _, bh in ipairs({ "wipe", "delete" }) do
+    reset()
+    vim.cmd("enew")
+    local job = vim.fn.jobstart({ "sh", "-c", "sleep 20" }, { term = true })
+    local term = vim.api.nvim_get_current_buf()
+    vim.bo[term].bufhidden = bh
+    local good, why = pcall(workspace.load, "ws3")
+    local alive = vim.api.nvim_buf_is_valid(term) and vim.fn.jobwait({ job }, 0)[1] == -1
+    vim.fn.jobstop(job)
+    if vim.api.nvim_buf_is_valid(term) then vim.bo[term].bufhidden = "" end
+    ok(not good and tostring(why):find("silinecek uçbirim"), bh .. ": " .. tostring(why))
+    ok(alive, bh .. ": uçbirim öldü")
+  end
+
+  reset()
+  local nf = vim.api.nvim_create_buf(true, true)
+  vim.bo[nf].bufhidden = "wipe"
+  vim.api.nvim_buf_set_lines(nf, 0, -1, false, { "geçici" })
+  vim.api.nvim_set_current_buf(nf)
+  workspace.load("ws3")
+  ok(notices[#notices]:find("1 sekme yüklendi", 1, true), vim.inspect(notices))
+end)
+
+test("son çalışma alanı silinince trust.json {} olarak yazılır", function()
+  for _, name in ipairs(workspace.list()) do
+    workspace.delete(name)
+  end
+  edit(file("tek.txt"))
+  workspace.save("tek")
+  workspace.delete("tek")
+  eq(read("trust"), "{}")
+  notices = {}
+  workspace.save("sonra")
+  ok(not vim.tbl_contains(notices, "nvgui: güven kaydı okunamadı, onay gerekli"), vim.inspect(notices))
+  workspace.delete("sonra")
+  eq(read("trust"), "{}")
+end)
+
+test("geçersiz zoom ve page değerleri NaN veya yanlış skipped üretmez", function()
+  local png, pdf = file("ws5.png", { "x" }), file("ws5.pdf", { "%PDF-1.4" })
+  local img_mod, pdf_mod = require("nvgui.image"), require("nvgui.pdf")
+  local orig_img, orig_pdf = img_mod.attach, pdf_mod.attach
+  local img_calls, pdf_calls = {}, {}
+  img_mod.attach = function(win, path, opts)
+    img_calls[#img_calls + 1] = { win = win, path = path, opts = opts }
+    return true
+  end
+  pdf_mod.attach = function(win, path, opts)
+    pdf_calls[#pdf_calls + 1] = { win = win, path = path, opts = opts }
+    return true
+  end
+  vim.fn.writefile({
+    vim.json.encode({
+      version = 1,
+      tabs = {
+        {
+          layout = {
+            kind = "row",
+            children = {
+              { kind = "leaf", weight = 1, item = { kind = "image", path = png, zoom = "inf", page = "nan" } },
+              { kind = "leaf", weight = 1, item = { kind = "image", path = png, zoom = "1e999", page = -2 } },
+              { kind = "leaf", weight = 1, item = { kind = "pdf", path = pdf, zoom = "nan", page = "nan" } },
+              { kind = "leaf", weight = 1, item = { kind = "pdf", path = pdf, zoom = -1, page = "inf" } },
+              { kind = "leaf", weight = 1, item = { kind = "pdf", path = pdf, zoom = 1.5, page = 0.5 } },
+            },
+          },
+        },
+      },
+    }),
+  }, store_dir .. "/ws5.json")
+  answer = 2
+  local good, err = pcall(workspace.load, "ws5")
+  img_mod.attach, pdf_mod.attach = orig_img, orig_pdf
+  ok(good, tostring(err))
+  eq(notices[#notices], "nvgui: 1 sekme yüklendi, 0 öğe atlandı")
+  eq(#img_calls, 2)
+  eq(img_calls[1].opts, { zoom = 1, restore = { page = 1, zoom = 1 } })
+  eq(img_calls[2].opts, { zoom = 1, restore = { page = 1, zoom = 1 } })
+  eq(#pdf_calls, 3)
+  eq(pdf_calls[1].opts, { zoom = 1, restore = { page = 1, zoom = 1 } })
+  eq(pdf_calls[2].opts, { zoom = 1, restore = { page = 1, zoom = 1 } })
+  eq(pdf_calls[3].opts, { zoom = 1.5, restore = { page = 1, zoom = 1.5 } })
+end)
+
+test("eksik veya geçersiz cursor dosya açılışını atlanan saymaz", function()
+  local a, b, c = file("c1.txt", { "tek" }), file("c2.txt", { "tek" }), file("c3.txt", { "tek" })
+  vim.fn.writefile({
+    vim.json.encode({
+      version = 1,
+      tabs = {
+        {
+          layout = {
+            kind = "row",
+            children = {
+              { kind = "leaf", weight = 1, item = { kind = "file", path = a } },
+              { kind = "leaf", weight = 1, item = { kind = "file", path = b, cursor = { 9999, 0 } } },
+              { kind = "leaf", weight = 1, item = { kind = "file", path = c, cursor = vim.NIL } },
+            },
+          },
+        },
+      },
+    }),
+  }, store_dir .. "/ws6.json")
+  workspace.load("ws6")
+  eq(notices[#notices], "nvgui: 1 sekme yüklendi, 0 öğe atlandı")
+  local names = vim.tbl_map(function(w)
+    return vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w))
+  end, vim.api.nvim_tabpage_list_wins(0))
+  ok(vim.tbl_contains(names, a) and vim.tbl_contains(names, b) and vim.tbl_contains(names, c))
+end)
+
+test("depo dizini 0700 yapılır ve read() fstat/ino doğrulayıp fd kapatır", function()
+  local store = require("nvgui.workspace_store")
+  edit(file("depo.txt"))
+  assert(vim.uv.fs_chmod(store_dir, 493))
+  eq(vim.uv.fs_stat(store_dir).mode % 512, 493)
+  workspace.save("depo")
+  eq(vim.uv.fs_stat(store_dir).mode % 512, 448, "dizin izni 0700 olmadı")
+
+  local link = store_dir .. "/bag.json"
+  pcall(vim.uv.fs_unlink, link)
+  assert(vim.uv.fs_symlink(store_dir .. "/depo.json", link))
+  ok(not pcall(store.read, "bag"), "sembolik bağ okundu")
+  assert(vim.uv.fs_unlink(link))
+
+  local orig_open, orig_fstat, orig_read, orig_close = vim.uv.fs_open, vim.uv.fs_fstat, vim.uv.fs_read, vim.uv.fs_close
+  local cases = {
+    { name = "fifo", patch = function(s) s.type = "fifo" end },
+    { name = "size", patch = function(s) s.size = 8388608 end },
+    { name = "ino", patch = function(s) s.ino = s.ino + 1 end },
+    { name = "dev", patch = function(s) s.dev = s.dev + 1 end },
+  }
+  for _, c in ipairs(cases) do
+    local opened, closed = 0, 0
+    vim.uv.fs_open = function(...)
+      local fd, err = orig_open(...)
+      if fd then opened = opened + 1 end
+      return fd, err
+    end
+    vim.uv.fs_fstat = function(fd)
+      local s, err = orig_fstat(fd)
+      if s then
+        local copy = vim.tbl_extend("force", {}, s)
+        c.patch(copy)
+        return copy
+      end
+      return s, err
+    end
+    vim.uv.fs_close = function(fd)
+      closed = closed + 1
+      return orig_close(fd)
+    end
+    local good = pcall(store.read, "depo")
+    vim.uv.fs_open, vim.uv.fs_fstat, vim.uv.fs_close = orig_open, orig_fstat, orig_close
+    ok(not good, c.name .. " reddedilmedi")
+    eq(closed, opened, c.name .. " fd kapatılmadı")
+    ok(opened == 1, c.name .. " açılmadı")
+  end
+
+  local opened, closed, seen_size = 0, 0, nil
+  vim.uv.fs_open = function(...)
+    local fd, err = orig_open(...)
+    if fd then opened = opened + 1 end
+    return fd, err
+  end
+  vim.uv.fs_fstat = function(fd)
+    local s, err = orig_fstat(fd)
+    if s then
+      local copy = vim.tbl_extend("force", {}, s)
+      copy.size = s.size - 1
+      return copy
+    end
+    return s, err
+  end
+  vim.uv.fs_read = function(fd, size, offset)
+    seen_size = size
+    return nil, "okuma hatası"
+  end
+  vim.uv.fs_close = function(fd)
+    closed = closed + 1
+    return orig_close(fd)
+  end
+  local good = pcall(store.read, "depo")
+  local expected_size = vim.uv.fs_lstat(store_dir .. "/depo.json").size - 1
+  vim.uv.fs_open, vim.uv.fs_fstat, vim.uv.fs_read, vim.uv.fs_close = orig_open, orig_fstat, orig_read, orig_close
+  ok(not good, "fs_read hatası yutuldu")
+  eq(seen_size, expected_size, "fs_read fstat.size kullanmadı")
+  eq(closed, opened, "fs_read hatasında fd kapatılmadı")
+  ok(opened == 1)
+end)
+
 reset()
 vim.fn.delete(root, "rf")
 print(string.format("Sonuç: %d geçti, %d kaldı", passed, failed))

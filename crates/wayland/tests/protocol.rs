@@ -880,6 +880,83 @@ fn bad_shm_only_kills_offending_client() {
 }
 
 #[test]
+fn oversized_shm_only_fails_offending_surface() {
+    let tmp = TempDir::new("oversized-shm");
+    let rt = tmp.path().join("run");
+    let handle = start_compositor(&rt, None);
+
+    let good_sr = sref(70, 0);
+    let good_sock = spawn_socket(
+        &handle,
+        &rt,
+        good_sr,
+        Size {
+            width: 32,
+            height: 32,
+        },
+    );
+    let mut good = ConnectedClient::connect(&good_sock);
+    let (good_wl, _, _good_tl) = good.create_toplevel("good");
+
+    let bad_sr = sref(71, 0);
+    let bad_sock = spawn_socket(
+        &handle,
+        &rt,
+        bad_sr,
+        Size {
+            width: 32,
+            height: 32,
+        },
+    );
+    let mut bad = ConnectedClient::connect(&bad_sock);
+    let (bad_wl, _, _bad_tl) = bad.create_toplevel("huge");
+    let qh = bad.queue.handle();
+    let shm = bad.state.shm.clone().expect("wl_shm");
+
+    // 8192 * 8193 * 4 = 268_468_224 (> 256 MiB, <= i32::MAX) seyrek dosya.
+    let w = 8192i32;
+    let h = 8193i32;
+    let stride = w * 4;
+    let total = (stride as u64) * (h as u64);
+    let file = create_shm_file(tmp.path(), "huge.shm", &[]);
+    file.set_len(total).expect("seyrek shm dosyası");
+    let pool = shm.create_pool(file.as_fd(), total as i32, &qh, ());
+    let buf = pool.create_buffer(0, w, h, stride, Format::Argb8888, &qh, ());
+    bad_wl.attach(Some(&buf), 0, 0);
+    bad_wl.commit();
+    let _ = bad.queue.roundtrip(&mut bad.state);
+
+    let failed = recv_until(
+        &handle,
+        Duration::from_secs(3),
+        |ev| matches!(ev, WaylandEvent::Failed(s, _) if *s == bad_sr),
+    );
+    assert!(failed.is_some(), "aşırı büyük wl_shm Failed üretmeli");
+    assert!(handle.is_alive(), "compositor düşmemeli");
+
+    let bytes = solid_buffer(32, 32, [9, 20, 30, 255]);
+    let (_f, _p, gbuf) = good.create_buffer(
+        tmp.path(),
+        "good-after-huge.shm",
+        32,
+        32,
+        32 * 4,
+        0,
+        Format::Xrgb8888,
+        &bytes,
+    );
+    good_wl.attach(Some(&gbuf), 0, 0);
+    good_wl.commit();
+    good.roundtrip();
+    let frame = recv_until(
+        &handle,
+        Duration::from_secs(3),
+        |ev| matches!(ev, WaylandEvent::Frame(f) if f.key.owner == good_sr && f.pixels[0] == 9),
+    );
+    assert!(frame.is_some(), "iyi istemci kare almaya devam etmeli");
+}
+
+#[test]
 fn pixel_contents_exact_argb_and_xrgb() {
     let tmp = TempDir::new("pixels");
     let rt = tmp.path().join("run");

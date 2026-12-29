@@ -210,6 +210,28 @@ test("birden çok hedefte sorulur (son kullanılan önce); hedef yoksa ileti", f
   eq(lines(a)[1], "> alın tı", "eski istek hiçbir şey eklemez")
 end)
 
+test("tırnak içindeki } kaydı erken kesmez", function()
+  local e = c.parse('@article{k, title = "x } y", year = 2020, file = {kitap.pdf}}\n@book{sonraki, year = 2021}')
+  eq(keys(e), { "k", "sonraki" })
+  eq(e[1].fields.title, "x } y")
+  eq(e[1].fields.year, "2020")
+  eq(e[1].fields.file, "kitap.pdf")
+  eq(e[2].fields.year, "2021")
+  local e2 = c.parse('@article{k2, title = "x } @book{sahte, year=1}", year = 2022}')
+  eq(keys(e2), { "k2" })
+  eq(e2[1].fields.year, "2022")
+  local e3 = c.parse('@article{k3, title = "a \\" } b", year = 2023}')
+  eq(keys(e3), { "k3" })
+  eq(e3[1].fields.year, "2023")
+end)
+
+test("çok sayıda kapanmamış @a{ tarama bütçesiyle hızlı biter", function()
+  local t0 = uv.hrtime()
+  eq(c.parse(string.rep("@a{", 20000)), {})
+  local ms = (uv.hrtime() - t0) / 1e6
+  assert(ms < 1000, "çok uzun sürdü: " .. ms .. " ms")
+end)
+
 for _, t in ipairs(tests) do
   local good, err = pcall(t.fn)
   if good then

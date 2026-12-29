@@ -46,23 +46,24 @@ end
 
 -- Kabuk genişletmesi yapmadan yalnızca tırnakları ve kaçışları çöz.
 local function parse(raw)
-  local out, word, quote = {}, nil, nil
+  local out, word, quote, closed_quote = {}, nil, nil, false
   local i = 1
   while i <= #raw do
     local c = raw:sub(i, i)
     local next_char = raw:sub(i + 1, i + 1)
-    if c == "\\" and quote ~= "'" and next_char:match([[^[%s\"']$]]) then
-      word = (word or "") .. next_char
+    local esc = quote == '"' and '^[\\"]$' or '^[%s\\"\']$'
+    if c == "\\" and quote ~= "'" and next_char:match(esc) then
+      word, closed_quote = (word or "") .. next_char, false
       i = i + 1
     elseif quote and c == quote then
-      quote = nil
-    elseif not quote and (c == '"' or c == "'") and (not word or word:sub(-1) == "=") then
-      word, quote = word or "", c
+      quote, closed_quote = nil, true
+    elseif not quote and (c == '"' or c == "'") and (not word or word:sub(-1) == "=" or closed_quote) then
+      word, quote, closed_quote = word or "", c, false
     elseif not quote and c:match("%s") then
       if word then table.insert(out, word) end
-      word = nil
+      word, closed_quote = nil, false
     else
-      word = (word or "") .. c
+      word, closed_quote = (word or "") .. c, false
     end
     i = i + 1
   end
