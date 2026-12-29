@@ -20,12 +20,14 @@ Seçenekler:
                       Oturum yoksa başlatılır, varsa ona bağlanılır.
   --tty               --session ile: oturumu bu terminalde aç (nvim --remote-ui)
   --headless          --session ile: oturum sunucusunu ön planda çalıştır
+  --relay <sürüm>     --session ile: uzak pencere akışı (--connect kullanır)
   --start             --session ile: oturumu arka planda başlat, pencere açma
   --connect <sunucu> [oturum]
                       Uzak oturum: [kullanıcı@]sunucu[:port][/oturum] ya da ssh
                       takma adı; oturum verilmezse 0. Sunucuda yalnızca nvim varsa
                       düz Neovim penceresi açılır.
   --install           --connect ile: bu nvgui'yi sunucuya (~/opt/nvgui) kur, sonra bağlan
+  --audio             --connect ile: sunucudaki uygulamaların sesini bu bilgisayarda çal
   --dir <dizin>       --connect ile: yeni oturumun sunucudaki başlangıç dizini
   --remote-nvgui <y>  --connect ile: sunucudaki nvgui'nin yolu
   --ui-only           --connect ya da --server ile: yalnızca Neovim arayüzü,
@@ -51,13 +53,18 @@ pub struct CliArgs {
     pub fullscreen: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionMode {
     Window,
     Tty,
     Headless,
     Start,
     List,
+    /// Uzak pencerenin sunucu ucu; değer istemcinin akış sürümü.
+    Relay {
+        version: String,
+        audio: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +88,7 @@ pub struct ConnectArgs {
     pub install: bool,
     pub ui_only: bool,
     pub list: bool,
+    pub audio: bool,
     pub font_family: String,
     pub font_size: f32,
 }
@@ -108,6 +116,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
     let mut remote_nvgui: Option<String> = None;
     let mut dir: Option<String> = None;
     let mut install = false;
+    let mut audio = false;
     let mut ui_only = false;
     let mut fullscreen = false;
 
@@ -142,6 +151,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
             mode = m;
             continue;
         }
+        if let Some(val) = take_value(&arg, "--relay", &mut args)? {
+            mode = SessionMode::Relay {
+                version: val,
+                audio: false,
+            };
+            continue;
+        }
         if let Some(val) = take_value(&arg, "--connect", &mut args)? {
             connect = Some(parse_target(&val)?);
             continue;
@@ -152,6 +168,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
         }
         if let Some(val) = take_value(&arg, "--dir", &mut args)? {
             dir = Some(val);
+            continue;
+        }
+        if arg == "--audio" {
+            audio = true;
             continue;
         }
         if arg == "--install" {
@@ -224,6 +244,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
                 "--connect; --server, --clean, --tty, --headless ve --start ile kullanılamaz"
             );
         }
+        if ui_only && audio {
+            anyhow::bail!("--audio düz Neovim penceresinde kullanılamaz");
+        }
         if ui_only && (install || remote_nvgui.is_some()) {
             anyhow::bail!(
                 "--ui-only sunucudaki nvgui'yi kullanmaz; --install ve --remote-nvgui ile verilemez"
@@ -254,9 +277,15 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Result<Par
             install,
             ui_only,
             list,
+            audio,
             font_family,
             font_size,
         }));
+    }
+    match &mut mode {
+        SessionMode::Relay { audio: a, .. } => *a = audio,
+        _ if audio => anyhow::bail!("--audio için --connect gerekli"),
+        _ => {}
     }
     if remote_nvgui.is_some() || install || dir.is_some() {
         anyhow::bail!("--remote-nvgui, --install ve --dir için --connect gerekli");

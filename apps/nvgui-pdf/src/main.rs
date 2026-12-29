@@ -329,7 +329,14 @@ impl LiveState {
 
     fn handle_worker_event(&mut self, ev: WorkerEvent) -> Result<(), String> {
         match ev {
+            WorkerEvent::Tool { doc_gen, data } => {
+                if doc_gen == self.doc_gen && self.pending_open_id.is_none() {
+                    send_msg(&mut self.client, &OutboundMsg::Tool(data))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
             WorkerEvent::Loaded {
+                fingerprint,
                 id,
                 doc_gen,
                 path,
@@ -352,6 +359,7 @@ impl LiveState {
                 let _ = send_msg(
                     &mut self.client,
                     &OutboundMsg::Loaded {
+                        fingerprint,
                         id,
                         path,
                         pages,
@@ -530,6 +538,25 @@ impl LiveState {
 
     fn handle_inbound(&mut self, msg: InboundMsg) {
         match msg {
+            InboundMsg::Tool(data) => {
+                let reverse = data["action"].as_str() == Some("reverse");
+                let pos = data["u"]
+                    .as_f64()
+                    .zip(data["v"].as_f64())
+                    .or_else(|| reverse.then_some((0.5, 0.5)));
+                let hit = pos.and_then(|(u, v)| {
+                    self.layout.as_ref()?.hit_test(
+                        u as f32,
+                        v as f32,
+                        self.scroll_x,
+                        self.scroll_y,
+                        self.size.width,
+                        self.size.height,
+                    )
+                });
+                self.worker.tool(self.doc_gen, data, hit);
+                self.dirty = true;
+            }
             InboundMsg::Open { id, path, password } => {
                 self.pending_open_id = Some(id);
                 self.pending_goto = None;
@@ -778,6 +805,15 @@ fn run_live(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--check") {
+        return match Library::load() {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("PDFium yüklenemedi: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = match parse_args(env::args().skip(1)) {
         Ok(a) => a,
         Err(msg) => {

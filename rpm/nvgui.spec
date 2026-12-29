@@ -25,6 +25,7 @@ Requires:       /usr/bin/ffmpeg
 Requires:       /usr/bin/ffprobe
 Requires:       mpv
 Requires:       waypipe
+Recommends:     pulseaudio-utils
 Requires:       openssh-clients
 Requires:       tar
 Requires:       hicolor-icon-theme
@@ -40,6 +41,7 @@ Python Canvas SDK'sı %{_libdir}/nvgui/share/nvgui/python altındadır.
 %install
 install -d %{buildroot}%{_libdir}/nvgui %{buildroot}%{_bindir}
 cp -r %{nvgui_dist}/bin %{nvgui_dist}/lib %{nvgui_dist}/share %{buildroot}%{_libdir}/nvgui/
+for bin in nvgui-mpris nvgui-color nvgui-diff; do test -x %{buildroot}%{_libdir}/nvgui/bin/$bin; done
 ln -s ../%{_lib}/nvgui/bin/nvgui %{buildroot}%{_bindir}/nvgui
 install -Dm644 %{nvgui_src}/rpm/nvgui.desktop %{buildroot}%{_datadir}/applications/nvgui.desktop
 install -Dm644 %{nvgui_src}/rpm/nvgui.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/nvgui.svg

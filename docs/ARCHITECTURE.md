@@ -14,10 +14,10 @@ YEREL       nvgui ─ winit penceresi ─ Session ─┬─ nvim (RPC)
 KALICI      nvgui --headless ─ Session ─ offscreen kare ─ Unix soket
                                                               │
             nvgui-present ─ Wayland penceresi ────────────────┘
-            (aynı makinede doğrudan, uzakta waypipe üzerinden)
+            (aynı makinede doğrudan, uzakta ssh içindeki kare akışıyla)
 ```
 
-`nvgui --connect` SSH ve waypipe'ı başlatan ince kabuktur. Kalıcı oturumda uygulamalar sunucudaki Smithay'e bağlı olduğu için pencere veya SSH kapanınca ölmez.
+`nvgui --connect` pencereyi yerelde açar ve oturumla SSH içinden konuşur. Kalıcı oturumda uygulamalar sunucudaki Smithay'e bağlı olduğu için pencere veya SSH kapanınca ölmez.
 
 ## 2. Ölçümler
 
@@ -29,7 +29,7 @@ KALICI      nvgui --headless ─ Session ─ offscreen kare ─ Unix soket
 | GPU'dan CPU'ya kare kopyası (Radeon 660M/680M iGPU, medyan) | 1080p 0,41 + 0,90 ms, 1440p 0,74 + 2,72 ms, 4K 1,59 + 5,96 ms (readback + memcpy) |
 | glyphon + wgpu 31 | Uyuşmuyor; glyphon 0.12, wgpu 30'a bağlı. |
 
-Nvim 0.13.0 ile ölçüldü. Waypipe'ın ağ maliyeti henüz ölçülmedi.
+Nvim 0.13.0 ile ölçüldü. Uzak yolun ölçümü 6. bölümdedir.
 
 ## 3. Kararlar
 
@@ -40,7 +40,7 @@ Nvim 0.13.0 ile ölçüldü. Waypipe'ın ağ maliyeti henüz ölçülmedi.
 5. **Canvas memfd ile.** Sunucu oluşturur ve `F_SEAL_SHRINK | F_SEAL_GROW` ile mühürler, üretici soketten FD alır. `/dev/shm` yolu ve RPC üzerinden dosya adı yok.
 6. **Tokio yok.** RPC için bir okuyucu, bir yazıcı thread yeterli.
 7. **winit 0.30**, ana thread'de. SDL3/SCTK backend'leri ve genel pencere trait'leri yazılmaz; girdi `PlatformEvent`'e normalize edilir. İhtiyaç doğarsa sınır oradadır.
-8. **Uzak erişim önce waypipe.** Ek 3'ün H.264/Opus akışı, sessiz sürüm yetersiz kalırsa yapılır.
+8. **Uzak pencere yerelde açılır, kareler kayıpsız fark olarak akar.** Ek 3'ün H.264/Opus akışı, sessiz sürüm yetersiz kalırsa yapılır.
 9. **TTY takeover** (§6).
 10. **podman referans ortamdır.** Gerçek GPU ve kare zamanlaması testleri host'ta da koşar.
 
@@ -101,7 +101,13 @@ Terminal bağlıyken grafik pencere bunu yazıyla söyler ve girdi almaz. Kalıc
 
 **Kalıcı oturum:** `~/.local/state/nvgui/sessions/<ad>/` (0700; `$XDG_RUNTIME_DIR` çıkışta silindiği için kullanılmaz) içinde `lock`, `present.sock`, `nvim.sock`, `log`. Son bağlanan pencere kazanır, eskisi `Refused` alır; böylece donmuş bir bağlantı oturumu kilitlemez. Presenter kareyi kopyalar kopyalamaz slotu, gösterince `FrameDone` yollar; aynı anda tek kare yoldadır. Hasar, önceki kareyle satır karşılaştırmasından çıkar. Pencere yokken çizim ve frame callback yoktur.
 
-**Uzak oturum:** `--connect` önce ssh ile sunucuda waypipe ve nvgui'yi arar, oturumu waypipe ortamının dışında başlatır (`--start`), sonra aynı ControlMaster üzerinden `waypipe --no-gpu ssh … nvgui --session` çalıştırır. waypipe'ın ekranına yalnızca `nvgui-present` bağlanır. Canlılık denetimi 5 sn × 2; kopunca 1–15 sn aralıkla yeniden denenir. 40 ms gidiş dönüşte tuş→ekran ortancası 97 ms, tuş başına ~2,5 KiB ölçüldü (debug derleme, 1280x800).
+**Uzak oturum:** `nvgui-present` kullanıcının bilgisayarında çalışır ve `bridge.rs`'in yerel soketine bağlanır; bu sunucuda daha önce tam oturum açıldıysa ssh beklenmeden açılır. Köprü tek ssh komutuyla betiği çalıştırır, betik sunucuda `nvgui --session … --relay <sürüm>` başlatır. `relay.rs` oturuma sıradan bir pencere gibi bağlanır, karenin değişen dikdörtgenlerini bağlantı boyunca süren tek zstd akışıyla (`crates/ipc/src/stream.rs`, 16 MiB pencere) yollar; kaydırılan metin önceki karelerden kopyalanır. `FrameDone` istemciyi beklemeden, en sık 16 ms'de bir ve yoldaki bayt ölçülen hıza sığdıkça verilir; yavaş hatta ara kareler hiç çizilmez.
+
+**Uzak ses** (`--audio`, `audio.rs`): sunucuda oturuma özel boş bir çıkış kurulur (`nvgui-<ad>`; oturum süreçleri `PULSE_SINK`/`PIPEWIRE_NODE` ile ona yönlenir), `parec` kaydı aynı akışta ham PCM olarak gelir, istemcide `pacat` çalar. Sessizlik taşınmaz; tıkanınca eski ses atılır. Yerel ses soketi uzağa açılmaz, çünkü o mikrofonu da verirdi. 40 ms gidiş dönüşte ses görüntüden ortanca 19 ms sonra gelir (`tests/e2e/audio.sh`).
+
+Akış ya da pencere protokolünün sürümü farklıysa eski yola düşülür: `waypipe --no-gpu ssh … nvgui --session`. ControlMaster aynı sunucuya açılan pencerelerce paylaşılır ve 10 dakika yaşar; 3 sn içinde ses vermeyen paylaşılan bağlantı ölü sayılıp yenilenir. Canlılık denetimi 5 sn × 2; kopunca pencere açık kalır ve 1–15 sn aralıkla yeniden denenir.
+
+40 ms gidiş dönüşte (yayın derlemesi, 1280x800, `tests/e2e/connect_time.sh`): pencere 978 → 25 ms, ilk içerik 1158 → 258 ms; tuş→ekran ortancası 97 → 65 ms, tuş başına ~0,35 KiB.
 
 Aynı anda iki görünüm sunulmaz: ölçümde float konumları kaybolduğu için güvenilir yapılamıyor.
 

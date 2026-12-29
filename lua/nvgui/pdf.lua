@@ -33,6 +33,12 @@ local HELP_LINES = {
   "  f                       sayfadaki bağlantılar",
   "  t / yy                  sayfa metni / sayfa metnini kayda yaz",
   "  r / q / g?              yeniden yükle / kapat / yardım",
+  "  v / D, <Esc>            metin seçme / çizim kipi, çık (1-4 renk, </> kalınlık)",
+  "  H / y                   seçimi vurgula / kopyala",
+  "  c / gc                  seçimi alıntıla / kaynağı elle seç",
+  "  m{harf} / `{harf}, M    yer imi koy / git, notlar listesi (dd siler)",
+  "  X / u                   imleç altındaki notu sil / geri al",
+  "  Ctrl+tık, gs            LaTeX kaynağına git (SyncTeX)",
 }
 
 local config = {
@@ -50,6 +56,7 @@ local remember_seq = {}
 local remember_path = nil
 local remember_dirty = false
 local seq_counter = 0
+local last_edit_win = nil
 local save_counter = 0
 
 local function notify_err(msg)
@@ -288,6 +295,10 @@ local function format_winbar(session)
     local short = h.sanitize_text(session.error, MAX_WINBAR_ERR)
     parts[#parts + 1] = "[Hata: " .. h.escape_winbar(short) .. "]"
     return table.concat(parts, "  ")
+  end
+
+  if session.mode then
+    parts[#parts + 1] = session.mode == "draw" and "[çizim]" or "[seçim]"
   end
 
   local meta = session.meta
@@ -548,10 +559,20 @@ local function ensure_watcher(session, abs_path)
     schedule_reload(session)
   end)
   if not ok then
+    -- inotify sınırı dolu olabilir; dosya yarım saniyede bir yoklanır.
     stop_handle(fs_ev)
-    session.watch_dir = nil
-    session.watch_name = nil
-    return
+    fs_ev = uv.new_fs_poll()
+    if not fs_ev or not fs_ev:start(abs_path, 500, function(err)
+      if not err and not session.closed then
+        schedule_reload(session)
+      end
+    end) then
+      stop_handle(fs_ev)
+      fs_ev, session.watch_dir, session.watch_name = nil, nil, nil
+    else
+      -- Yoklama tek dosyaya bağlıdır; başka dosya açılınca yeniden kurulmalı.
+      session.watch_dir = nil
+    end
   end
   session.fs_event = fs_ev
 end
@@ -580,6 +601,9 @@ open_path = function(session, abs_path, opts)
     session.outline_items = nil
     session.pw_attempts = 0
     close_outline_window(session)
+    if session.notes then
+      require("nvgui.pdf_notes").reset(session)
+    end
     clear_error(session)
     session.canvas:reset(session.win)
   elseif not is_reload and not opts.keep_pw_attempts then
@@ -591,8 +615,8 @@ open_path = function(session, abs_path, opts)
 
   session.last_open_id = session.last_open_id + 1
   local id = session.last_open_id
-  local restore = nil
-  if not is_reload and session.remember and config.remember then
+  local restore = opts.restore
+  if not restore and not is_reload and session.remember and config.remember then
     restore = store_get(abs_path)
   end
   session.pending_open = {
@@ -950,6 +974,12 @@ local function on_message(session, data)
       end
     end
     apply_winbar(session)
+    if session.notes then
+      require("nvgui.pdf_notes").loaded(session, msg.fingerprint)
+    end
+    if session.forward_request then
+      require("nvgui.synctex").send(session)
+    end
   elseif kind == "error" then
     local id = sync.to_int(msg.id)
     if not id or id ~= session.last_open_id then
@@ -1063,6 +1093,8 @@ local function on_message(session, data)
     else
       session.canvas:fit(session.win)
     end
+  elseif session.notes then
+    require("nvgui.pdf_notes").message(session, msg)
   end
 end
 
@@ -1082,6 +1114,9 @@ local function cleanup_session(session, close_canvas, defer_close, keep_error)
 
   stop_watcher(session)
   session.passwords = {}
+  if session.notes then
+    require("nvgui.pdf_notes").close(session)
+  end
 
   if session.augroup then
     pcall(vim.api.nvim_del_augroup_by_id, session.augroup)
@@ -1187,8 +1222,10 @@ local function install_pdf_keymaps(session, opts)
     end
   end, "önceki eşleşme")
   map("<Esc>", function()
-    clear_search(session)
-  end, "aramayı temizle")
+    if not (session.notes and require("nvgui.pdf_notes").escape(session)) then
+      clear_search(session)
+    end
+  end, "kipten çık / aramayı temizle")
 
   map("o", function()
     session.pending_outline = true
@@ -1211,7 +1248,10 @@ local function install_pdf_keymaps(session, opts)
   end, "sayfa metnini kayda yaz")
 
   map("r", function()
-    if session.path then
+    local lifecycle = require("nvgui.lifecycle")
+    if lifecycle.is_exited(buf) then
+      lifecycle.restart(buf)
+    elseif session.path then
       open_path(session, session.path, { is_reload = session.loaded })
     end
   end, "yeniden yükle")
@@ -1221,6 +1261,11 @@ local function install_pdf_keymaps(session, opts)
   map("g?", function()
     vim.notify(table.concat(HELP_LINES, "\n"), vim.log.levels.INFO)
   end, "yardım")
+
+  -- Telescope önizlemesi salt okunur: not ve kaynak tuşları yok.
+  if not session.preview then
+    require("nvgui.pdf_notes").install(session, map, goto_page, apply_winbar)
+  end
 end
 
 local function auto_open(buf)
@@ -1259,6 +1304,19 @@ local function setup_autocmds()
   autocmds_ready = true
 
   local group = vim.api.nvim_create_augroup(AUTOCMD_GROUP, { clear = true })
+  -- SyncTeX geri araması "son düzenleme penceresi"ne gider.
+  vim.api.nvim_create_autocmd("WinLeave", {
+    group = group,
+    callback = function()
+      local win = vim.api.nvim_get_current_win()
+      if vim.bo.buftype == "" and vim.api.nvim_win_get_config(win).relative == "" then
+        last_edit_win = win
+        for _, session in pairs(sessions) do
+          session.edit_win = win
+        end
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd("BufReadPost", {
     group = group,
     callback = function(ev)
@@ -1324,6 +1382,13 @@ function M.available()
     return false
   end
   return h.bin_exists(config.cmd)
+end
+
+function M.workspace(win)
+  local s = sessions[win]
+  if s and not s.closed and vim.api.nvim_win_get_buf(win) == s.canvas.buf then
+    return { kind = "pdf", path = s.path, zoom = s.canvas:view(win).zoom, page = s.page }
+  end
 end
 
 function M.attach(win, path, opts)
@@ -1424,6 +1489,8 @@ function M.attach(win, path, opts)
     closed = false,
     augroup = nil,
     handle = nil,
+    preview = preview,
+    edit_win = last_edit_win,
   }
 
   local handle = {
@@ -1480,42 +1547,76 @@ function M.attach(win, path, opts)
     end
   end)
 
-  local augroup = vim.api.nvim_create_augroup("nvgui_pdf_win_" .. win, { clear = true })
-  session.augroup = augroup
+  local function watch()
+    local augroup = vim.api.nvim_create_augroup("nvgui_pdf_win_" .. win, { clear = true })
+    session.augroup = augroup
 
-  vim.api.nvim_create_autocmd("WinClosed", {
-    group = augroup,
-    callback = function(ev)
-      if tonumber(ev.match) == session.win then
-        cleanup_session(session, true, false, false)
-      end
-    end,
-  })
+    vim.api.nvim_create_autocmd("WinClosed", {
+      group = augroup,
+      callback = function(ev)
+        if tonumber(ev.match) == session.win then
+          cleanup_session(session, true, false, false)
+        end
+      end,
+    })
 
-  vim.api.nvim_create_autocmd("BufWipeout", {
-    group = augroup,
-    buffer = cv.buf,
-    callback = function()
-      cleanup_session(session, false, false, false)
-    end,
-  })
+    vim.api.nvim_create_autocmd("BufWipeout", {
+      group = augroup,
+      buffer = cv.buf,
+      callback = function()
+        cleanup_session(session, false, false, false)
+      end,
+    })
 
-  vim.api.nvim_create_autocmd("BufWinEnter", {
-    group = augroup,
-    callback = function()
-      if session.closed then
+    vim.api.nvim_create_autocmd("BufWinEnter", {
+      group = augroup,
+      callback = function()
+        if session.closed then
+          return
+        end
+        if h.is_showing_canvas(session) then
+          apply_winbar(session)
+        else
+          h.restore_winbar(session)
+        end
+      end,
+    })
+  end
+  watch()
+
+  -- Yeniden başlayan üreticinin belgesi yoktur; kalınan yer yeniden açtırılır.
+  require("nvgui.lifecycle").on(cv.buf, "restart", function()
+    if session.closed then
+      if sessions[win] and sessions[win] ~= session or not vim.api.nvim_win_is_valid(win) then
         return
       end
-      if h.is_showing_canvas(session) then
-        apply_winbar(session)
-      else
-        h.restore_winbar(session)
-      end
-    end,
-  })
+      session.closed = false
+      sessions[win] = session
+      watch()
+    end
+    clear_error(session)
+    local restore = session.loaded and { page = session.page, zoom = cv:view(win).zoom } or nil
+    session.loaded, session.meta, session.outline_items = false, nil, nil
+    session.restarted = true
+    open_path(session, session.path, { restore = restore })
+  end)
 
-  open_path(session, abs_path)
+  open_path(session, abs_path, {restore = opts.restore})
   return handle
+end
+
+--- `.tex` imleç konumunu PDF'te gösterir (SyncTeX ileri arama).
+function M.forward()
+  if not sync.is_attached() then
+    notify_err("GUI bağlı değil")
+    return nil
+  end
+  return require("nvgui.synctex").forward(sessions, M.attach)
+end
+
+--- `win` içinde gösterilen dosya.
+function M.path(win)
+  return sessions[win] and sessions[win].path
 end
 
 function M.open(path, opts)

@@ -281,14 +281,18 @@ impl ActiveMedia {
                 if now < dl {
                     return Ok(false);
                 }
-                match stream.advance()? {
-                    Some(frame) => {
+                match stream.advance() {
+                    Ok(Some(frame)) => {
                         *next_deadline = Some(now + frame.delay);
                         Ok(true)
                     }
-                    None => {
+                    Ok(None) => {
                         *next_deadline = None;
                         Ok(false)
+                    }
+                    Err(err) => {
+                        *next_deadline = None;
+                        Err(err)
                     }
                 }
             }
@@ -394,9 +398,12 @@ fn run_live(args: &Args) -> Result<(), String> {
     let mut view = ViewState::new(size);
     let mut keys = KeyTranslator::new();
     let mut active: Option<ActiveMedia> = None;
+    let mut active_source: Option<(u64, String)> = None;
     let mut last_content_size: Option<Size> = None;
     let mut dirty = true;
 
+    let mut source = Vec::new();
+    let mut source_id = None;
     let mut accepted_lua_id: Option<u64> = None;
     if let Some(initial) = args.file.as_deref() {
         let path = absolutize(initial).unwrap_or_else(|_| initial.to_path_buf());
@@ -408,19 +415,28 @@ fn run_live(args: &Args) -> Result<(), String> {
         // Sonucu almadan ÖNCE okunur: iş ikisinin arasında biterse kısa bekleyip yeniden bakarız.
         let decoding = worker.has_pending();
         if let Some(outcome) = worker.try_recv_latest() {
+            if accepted_lua_id.is_some_and(|id| id != outcome.client_id) {
+                continue;
+            }
             match outcome.result {
                 Ok(loaded) => {
+                    let path = outcome.path.to_string_lossy().into_owned();
                     let loaded_msg = OutboundMsg::Loaded {
                         id: outcome.client_id,
-                        path: outcome.path.to_string_lossy().into_owned(),
+                        path: path.clone(),
                         width: loaded.width,
                         height: loaded.height,
                         format: loaded.format.as_str().to_owned(),
                         frames: loaded.frames,
                         ms: loaded.ms,
                     };
-                    let metrics = view.set_image(loaded.width, loaded.height);
+                    let metrics = if outcome.live {
+                        view.update_image(loaded.width, loaded.height)
+                    } else {
+                        view.set_image(loaded.width, loaded.height)
+                    };
                     active = Some(ActiveMedia::from_loaded(loaded, Instant::now()));
+                    active_source = Some((outcome.client_id, path));
                     if last_content_size != Some(metrics.content_size) {
                         let _ = client.content_size(metrics.content_size);
                         last_content_size = Some(metrics.content_size);
@@ -430,11 +446,14 @@ fn run_live(args: &Args) -> Result<(), String> {
                     dirty = true;
                 }
                 Err(message) => {
-                    active = None;
-                    let metrics = view.clear_image();
-                    if last_content_size != Some(metrics.content_size) {
-                        let _ = client.content_size(metrics.content_size);
-                        last_content_size = Some(metrics.content_size);
+                    if !outcome.live {
+                        active = None;
+                        active_source = None;
+                        let metrics = view.clear_image();
+                        if last_content_size != Some(metrics.content_size) {
+                            let _ = client.content_size(metrics.content_size);
+                            last_content_size = Some(metrics.content_size);
+                        }
                     }
                     let _ = send_msg(
                         &mut client,
@@ -449,11 +468,24 @@ fn run_live(args: &Args) -> Result<(), String> {
             }
         }
 
-        if visible
-            && let Some(media) = active.as_mut()
-            && let Ok(true) = media.tick(Instant::now())
-        {
-            dirty = true;
+        if visible && let Some(media) = active.as_mut() {
+            match media.tick(Instant::now()) {
+                Ok(true) => dirty = true,
+                Ok(false) => {}
+                Err(message) => {
+                    // Hata tek kez bildirilir; `active` silinmez ki son kare ekranda kalsın.
+                    if let Some((id, path)) = active_source.as_ref() {
+                        let _ = send_msg(
+                            &mut client,
+                            &OutboundMsg::Error {
+                                id: *id,
+                                path: path.clone(),
+                                message,
+                            },
+                        );
+                    }
+                }
+            }
         }
 
         if dirty && visible {
@@ -576,6 +608,48 @@ fn run_live(args: &Args) -> Result<(), String> {
                 }
             }
             Event::Message(raw) => match decode_inbound(&raw) {
+                Ok(InboundMsg::Prefetch { id, paths }) => {
+                    if accepted_lua_id == Some(id) {
+                        worker.prefetch(paths.map(PathBuf::from));
+                    }
+                }
+                Ok(InboundMsg::Source {
+                    id,
+                    path,
+                    text,
+                    offset,
+                    last,
+                }) => {
+                    if offset == 0 && accepted_lua_id.is_none_or(|prev| id > prev) {
+                        source.clear();
+                        source_id = Some(id);
+                        accepted_lua_id = Some(id);
+                    }
+                    if accepted_lua_id != Some(id) || source_id != Some(id) {
+                        continue;
+                    }
+                    if offset != source.len() as u64
+                        || offset.saturating_add(text.len() as u64) > nvgui_image::MAX_FILE_BYTES
+                    {
+                        source_id = None;
+                        source = Vec::new();
+                        send_msg(
+                            &mut client,
+                            &OutboundMsg::Error {
+                                id,
+                                path,
+                                message: "SVG parça sırası veya boyutu geçersiz".into(),
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                        continue;
+                    }
+                    source.extend_from_slice(text.as_bytes());
+                    if last {
+                        source_id = None;
+                        worker.submit_source(id, path.into(), Some(std::mem::take(&mut source)));
+                    }
+                }
                 Ok(InboundMsg::Open { path, id }) => {
                     if accepted_lua_id.is_some_and(|prev| id <= prev) {
                         continue;
@@ -628,5 +702,99 @@ fn main() -> ExitCode {
             eprintln!("nvgui-image: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn streaming_gif_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&1024u16.to_le_bytes());
+        out.extend_from_slice(&1024u16.to_le_bytes());
+        out.extend_from_slice(&[0x91, 0, 0]);
+        out.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0]);
+        // Sonsuz döngü uzantısı: son kare sonrası dosya yeniden açılsın.
+        out.extend_from_slice(&[0x21, 0xFF, 11]);
+        out.extend_from_slice(b"NETSCAPE2.0");
+        out.extend_from_slice(&[3, 1, 0, 0, 0]);
+
+        // 17 * 1024 * 1024 * 4 = 68 MiB > ANIM_CACHE_BUDGET_BYTES (64 MiB).
+        let codes = [4u32, 0, 4, 0, 4, 0, 4, 0, 5];
+        let mut bits = 0u32;
+        for (i, c) in codes.iter().enumerate() {
+            bits |= c << (i * 3);
+        }
+        for _ in 0..17 {
+            out.extend_from_slice(&[0x21, 0xF9, 4, 0x04]);
+            out.extend_from_slice(&10u16.to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.push(0x2C);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&[0, 2, 4]);
+            out.extend_from_slice(&bits.to_le_bytes());
+            out.push(0);
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[test]
+    fn streaming_anim_error_clears_deadline_and_keeps_last_frame() {
+        let dir = std::env::temp_dir().join(format!("nvgui-image-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("anim.gif");
+        let loaded = fs::write(&path, streaming_gif_bytes())
+            .map_err(|e| e.to_string())
+            .and_then(|()| load_image_from_path(&path));
+        // Dosya silinir: açık FD mevcut kareleri bitirince döngü başında yeniden açma hata verir.
+        let _ = fs::remove_dir_all(&dir);
+        let loaded = loaded.unwrap();
+        assert!(matches!(loaded.payload, LoadedPayload::Streaming(_)));
+
+        let mut now = Instant::now();
+        let size = Size {
+            width: 1024,
+            height: 1024,
+        };
+        let mut view = ViewState::new(size);
+        view.set_image(loaded.width, loaded.height);
+        let mut media = ActiveMedia::from_loaded(loaded, now);
+
+        let mut errors = 0usize;
+        for _ in 0..32 {
+            let Some(deadline) = media.next_deadline() else {
+                break;
+            };
+            now = deadline;
+            match media.tick(now) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    errors += 1;
+                    break;
+                }
+            }
+        }
+
+        assert_eq!(errors, 1);
+        assert_eq!(media.next_deadline(), None);
+        assert_eq!(media.tick(now + Duration::from_secs(10)), Ok(false));
+        media.resume_animation(now + Duration::from_secs(10));
+        assert_eq!(media.next_deadline(), None);
+        assert_eq!(media.tick(now + Duration::from_secs(20)), Ok(false));
+
+        let mut renderer = Renderer::new();
+        let stride = size.width * 4;
+        let mut buf = vec![0u8; stride as usize * size.height as usize];
+        media.render(&mut renderer, &view, &mut buf, stride);
+        assert_eq!(&buf[..4], &[255, 0, 0, 255]);
     }
 }

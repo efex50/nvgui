@@ -9,6 +9,7 @@ use nvgui_wayland::WaylandEvent;
 use std::time::Instant;
 
 mod canvas;
+mod reports;
 mod session;
 
 #[cfg(test)]

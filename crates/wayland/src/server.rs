@@ -222,6 +222,10 @@ pub(crate) fn run_loop(
                         state.close_surface(sref);
                         arm_timer = true;
                     }
+                    WaylandCmd::Terminate(sref) => {
+                        state.terminate_surface(sref);
+                        arm_timer = true;
+                    }
                     WaylandCmd::Shutdown => {
                         needs_shutdown = true;
                     }

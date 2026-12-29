@@ -26,6 +26,7 @@ local AUTO_OPEN_EXCLUDED = {
 
 local config = {
   auto_open = true,
+  wrap = true,
   telescope = true,
   cmd = "nvgui-image",
 }
@@ -120,7 +121,7 @@ local function format_winbar(session)
   if name == "" then
     name = "image"
   end
-  parts[#parts + 1] = escape_winbar(sanitize_text(name))
+  parts[#parts + 1] = (session.position and session.position .. " " or "") .. escape_winbar(sanitize_text(name))
 
   if session.error then
     local short = sanitize_text(session.error, MAX_WINBAR_ERR)
@@ -220,6 +221,8 @@ end
 
 local function send_open(session, abs_path, label)
   clear_error(session)
+  if session.source then require("nvgui.svg").stop(session) end
+  session.scanning, session.delta, session.position = nil, 0, nil
   session.label = label
   session.last_id = session.last_id + 1
   session.path = abs_path
@@ -233,6 +236,29 @@ local function send_open(session, abs_path, label)
     path = abs_path,
     id = session.last_id,
   })
+end
+
+local function gallery(session, delta)
+  require("nvgui.gallery").move(session, delta, config.wrap, SUPPORTED_EXTS, function(path, label, prev, next_path)
+    local pending = session.delta
+    if path ~= session.path then
+      if not send_open(session, path) then return set_error(session, "resim isteği gönderilemedi") end
+      session.delta = pending
+    end
+    session.position = label
+    apply_winbar(session)
+    if pending == 0 and not send_msg(session, { type = "prefetch", id = session.last_id, prev = prev, next = next_path }) then
+      set_error(session, "ön yükleme isteği gönderilemedi")
+    end
+  end)
+end
+
+function M.move(delta)
+  local s = sessions[vim.api.nvim_get_current_win()]
+  if not s or not is_showing_canvas(s) or s.dead or s.source then
+    return notify_err("resim görüntüleyicisi açık değil")
+  end
+  gallery(s, delta)
 end
 
 local function has_canvas_keymap(buf, opts)
@@ -261,6 +287,10 @@ local function install_image_keymaps(session, opts)
   local buf = session.canvas.buf
   if not has_canvas_keymap(buf, opts) then
     return
+  end
+  for key, step in pairs({ ["]"] = 1, ["["] = -1, n = 1, p = -1 }) do
+    vim.keymap.set("n", key, function() M.move(step * vim.v.count1) end,
+      { buffer = buf, silent = true, nowait = true, desc = "nvgui image: dizinde gez" })
   end
   vim.keymap.set("n", "1", function()
     local view = session.view
@@ -314,7 +344,7 @@ local function on_message(session, data)
     if type(msg.path) == "string" and msg.path ~= "" then
       session.path = msg.path
     end
-    session.meta = nil
+    if not session.source then session.meta = nil end
     set_error(session, msg.message)
   elseif kind == "view" then
     local zoom = is_finite(msg.zoom) and msg.zoom > 0 and msg.zoom or nil
@@ -336,6 +366,7 @@ local function cleanup_session(session, close_canvas, defer_close)
   if session.closed then
     return
   end
+  if session.source then require("nvgui.svg").stop(session) end
   session.closed = true
   if sessions[session.win] == session then
     sessions[session.win] = nil
@@ -422,6 +453,7 @@ function M.setup(opts)
     error("nvgui image: setup() tablo argümanı bekler", 2)
   end
   opts = opts or {}
+  if opts.wrap ~= nil then config.wrap = opts.wrap == true end
   if opts.auto_open ~= nil then
     config.auto_open = opts.auto_open == true
   end
@@ -448,6 +480,13 @@ function M.available()
     return false
   end
   return bin_exists(config.cmd)
+end
+
+function M.workspace(win)
+  local s = sessions[win]
+  if s and not s.closed and vim.api.nvim_win_get_buf(win) == s.canvas.buf then
+    return { kind = "image", path = s.path, zoom = s.canvas:view(win).zoom, page = s.page }
+  end
 end
 
 function M.attach(win, path, opts)
@@ -478,6 +517,7 @@ function M.attach(win, path, opts)
       sync.sync_wins()
     end
     send_open(existing, abs_path, opts.label)
+    if not opts.label and vim.api.nvim_win_get_config(win).relative == "" then gallery(existing, 0) end
     return existing.handle
   end
 
@@ -565,6 +605,7 @@ function M.attach(win, path, opts)
       local detail = (info and (info.error or info.message)) or state
       set_error(session, detail)
     end
+    if session.source then require("nvgui.svg").stop(session) end
     session.dead = true
     if is_showing_canvas(session) then
       -- Hata okunsun, pencere başka bir buffer'a geçince tuval silinsin.
@@ -608,8 +649,30 @@ function M.attach(win, path, opts)
     end,
   })
 
-  send_open(session, abs_path, opts.label)
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = augroup,
+    callback = function() cleanup_session(session, true, false) end,
+  })
+  require("nvgui.lifecycle").on(cv.buf, "restart", function()
+    if not session.closed then
+      session.dead = false
+      vim.bo[cv.buf].bufhidden = "hide"
+      if session.on_restart then session.on_restart() else send_open(session, session.path, session.label) end
+    end
+  end)
+  if opts.source then
+    require("nvgui.svg").watch(session, opts.source, send_msg, set_error)
+  else
+    send_open(session, abs_path, opts.label)
+    if not opts.label and vim.api.nvim_win_get_config(win).relative == "" then gallery(session, 0) end
+  end
+  if opts.zoom then cv:zoom(opts.zoom, win) end
   return handle
+end
+
+--- `win` içinde gösterilen dosya.
+function M.path(win)
+  return sessions[win] and sessions[win].path
 end
 
 function M.open(path, opts)

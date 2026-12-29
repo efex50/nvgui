@@ -37,8 +37,24 @@ pub enum ViewMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundMsg {
-    Open { path: String, id: u64 },
-    View { mode: ViewMode },
+    Open {
+        path: String,
+        id: u64,
+    },
+    Source {
+        id: u64,
+        path: String,
+        offset: u64,
+        text: String,
+        last: bool,
+    },
+    Prefetch {
+        id: u64,
+        paths: [String; 2],
+    },
+    View {
+        mode: ViewMode,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +126,22 @@ pub fn decode_inbound(bytes: &[u8]) -> Result<InboundMsg, ProtocolError> {
             let id = req_u64(entries, "id")?;
             Ok(InboundMsg::Open { path, id })
         }
+        "prefetch" => Ok(InboundMsg::Prefetch {
+            id: req_u64(entries, "id")?,
+            paths: [
+                req_str(entries, "prev")?.into(),
+                req_str(entries, "next")?.into(),
+            ],
+        }),
+        "source" => Ok(InboundMsg::Source {
+            id: req_u64(entries, "id")?,
+            path: req_str(entries, "path")?.into(),
+            offset: req_u64(entries, "offset")?,
+            text: req_str(entries, "text")?.into(),
+            last: find_field(entries, "final")
+                .and_then(Value::as_bool)
+                .ok_or(ProtocolError::InvalidField("final"))?,
+        }),
         "view" => {
             let mode = match req_str(entries, "mode")? {
                 "fit" => ViewMode::Fit,

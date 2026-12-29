@@ -1,0 +1,15 @@
+[package]
+name = "nvgui-color"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nvgui-core.workspace = true
+nvgui-ipc.workspace = true
+serde_json = "1"

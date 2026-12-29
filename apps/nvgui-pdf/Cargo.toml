@@ -16,3 +16,6 @@ nvgui-core.workspace = true
 nvgui-ipc.workspace = true
 rmpv.workspace = true
 thiserror.workspace = true
+flate2 = "1"
+sha2 = "0.10"
+tiny-skia = "0.12"

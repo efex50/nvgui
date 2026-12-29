@@ -36,6 +36,16 @@ function WaylandSurface:close()
   return lifecycle.close(self.buf)
 end
 
+--- GUI'ye süreci başlattırır. Ertelenmiş (`deferred`) surface'te bir kez çağrılır.
+function WaylandSurface:start(argv)
+  return sync.notify("spawn_wayland", {
+    buf = self.buf,
+    argv = copy_list(argv),
+    cwd = self.cwd,
+    env = (lifecycle.get(self.buf) or {}).env,
+  })
+end
+
 function WaylandSurface:on(event, fn)
   if not VALID_EVENTS[event] then
     error("nvgui: geçersiz wayland olayı: " .. tostring(event), 2)
@@ -49,6 +59,7 @@ local function install_keymaps(obj)
     return
   end
   local buf = obj.buf
+  lifecycle.map_restart(buf)
   vim.keymap.set("n", "i", function()
     obj:focus()
   end, {
@@ -89,6 +100,7 @@ function M.spawn(opts)
     argv = argv,
     name = opts.name,
     cwd = opts.cwd,
+    env = opts.env, profile = opts.profile, extra = opts.extra,
   })
 
   local obj = setmetatable({
@@ -102,13 +114,19 @@ function M.spawn(opts)
 
   install_keymaps(obj)
 
-  sync.notify("spawn_wayland", {
-    buf = entry.buf,
-    argv = copy_list(entry.argv),
-    cwd = entry.cwd,
-  })
+  if not opts.deferred then
+    local ok, err = obj:start(entry.argv)
+    if not ok then
+      lifecycle.close(entry.buf)
+      error("nvgui: GUI bağlı değil" .. (err and (": " .. tostring(err)) or ""), 2)
+    end
+  end
 
-  local win = lifecycle.place(entry.buf, placement)
+  local placed, win = pcall(lifecycle.place, entry.buf, placement)
+  if not placed then
+    lifecycle.close(entry.buf)
+    error(win, 0)
+  end
   obj.win = win
   sync.sync_wins()
 

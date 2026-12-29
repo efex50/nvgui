@@ -213,6 +213,7 @@ local function show_result(session, res)
     if img then
       session.image = img
       session.handle.buf = img.buf
+      if session.on_buf then session.on_buf(img.buf) end
       return
     end
   end
@@ -421,7 +422,7 @@ function M.available()
 end
 
 --- Dosyanın önizlemesini `win` içine çizer. `handle.buf` gösterilen buffer'dır ve yükleme bitince değişebilir.
-function M.attach(win, path)
+function M.attach(win, path, opts)
   local kind = M.kind(path)
   if not kind or not sync.is_attached() or type(win) ~= "number" or not vim.api.nvim_win_is_valid(win) then
     return nil
@@ -471,6 +472,7 @@ function M.attach(win, path)
     })
     sessions[win] = session
   end
+  session.on_buf = opts and opts.on_buf
   open_path(session, kind, path)
   return session.handle
 end

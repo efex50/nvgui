@@ -153,6 +153,7 @@ type FnPageToDevice = unsafe extern "C" fn(
 type FnTextLoadPage = unsafe extern "C" fn(FpdfPage) -> FpdfTextPage;
 type FnTextClosePage = unsafe extern "C" fn(FpdfTextPage);
 type FnTextCountChars = unsafe extern "C" fn(FpdfTextPage) -> c_int;
+type FnCharAt = unsafe extern "C" fn(FpdfTextPage, c_double, c_double, c_double, c_double) -> c_int;
 type FnTextGetText = unsafe extern "C" fn(FpdfTextPage, c_int, c_int, *mut c_ushort) -> c_int;
 type FnTextGetBoundedText = unsafe extern "C" fn(
     FpdfTextPage,
@@ -242,6 +243,7 @@ pub struct PdfiumApi {
     text_load_page: FnTextLoadPage,
     text_close_page: FnTextClosePage,
     text_count_chars: FnTextCountChars,
+    char_at: FnCharAt,
     text_get_text: FnTextGetText,
     text_get_bounded_text: FnTextGetBoundedText,
     text_find_start: FnTextFindStart,
@@ -349,6 +351,7 @@ fn load_api_from(candidates: &[OsString]) -> Result<&'static PdfiumApi, String> 
             text_load_page: load_sym(&lib, b"FPDFText_LoadPage\0")?,
             text_close_page: load_sym(&lib, b"FPDFText_ClosePage\0")?,
             text_count_chars: load_sym(&lib, b"FPDFText_CountChars\0")?,
+            char_at: load_sym(&lib, b"FPDFText_GetCharIndexAtPos\0")?,
             text_get_text: load_sym(&lib, b"FPDFText_GetText\0")?,
             text_get_bounded_text: load_sym(&lib, b"FPDFText_GetBoundedText\0")?,
             text_find_start: load_sym(&lib, b"FPDFText_FindStart\0")?,
@@ -658,6 +661,12 @@ impl PdfiumApi {
         // GEREKÇE: `tp` canlı bir `FPDF_TEXTPAGE` tutamacıdır.
         let n = unsafe { (self.text_count_chars)(tp) };
         if n <= 0 { 0 } else { n as usize }
+    }
+
+    pub fn char_at(&self, tp: FpdfTextPage, x: f64, y: f64) -> Option<usize> {
+        // Güvenlik: TextPage çağrı boyunca açık, koordinatlar PDFium sayfa uzayında.
+        let i = unsafe { (self.char_at)(tp, x, y, 12., 12.) };
+        usize::try_from(i).ok()
     }
 
     pub fn text_get_range(&self, tp: FpdfTextPage, start: usize, count: usize) -> String {

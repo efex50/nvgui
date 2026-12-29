@@ -34,10 +34,40 @@ timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/t
 echo "==> tests/lua/test_pdf.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_pdf.lua"
 
+echo "==> tests/lua/test_pdf_notes.lua"
+timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_pdf_notes.lua"
+
+echo "==> tests/lua/test_citations.lua"
+timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_citations.lua"
+
 echo "==> tests/lua/test_mpv.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_mpv.lua"
 
 echo "==> tests/lua/test_canvas.lua"
 timeout 30 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_canvas.lua"
+echo "==> tests/lua/test_remote.lua"
+timeout 60 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_remote.lua"
+for t in apps workspace health; do
+  echo "==> tests/lua/test_$t.lua"
+  timeout 45 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_$t.lua"
+done
+echo "==> tests/lua/test_color.lua"
+timeout 60 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_color.lua"
+
+echo "==> tests/lua/test_diff.lua"
+timeout 60 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_diff.lua"
+
+echo "==> tests/lua/test_integrations.lua"
+timeout 60 nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_integrations.lua"
+
+echo "==> tests/lua/test_mpris.lua"
+# Gerçek D-Bus ve derlenmiş nvgui-mpris ister; biri yoksa nedeni yazılır.
+MPRIS_BIN="${NVGUI_BIN_DIR:-${CARGO_TARGET_DIR:-$ROOT/target}/debug}"
+if command -v dbus-run-session >/dev/null && [ -x "$MPRIS_BIN/nvgui-mpris" ]; then
+  PATH="$MPRIS_BIN:$PATH" timeout 60 dbus-run-session -- \
+    nvim --clean -n --headless -u NONE --cmd "set rtp+=$ROOT" -l "$ROOT/tests/lua/test_mpris.lua"
+else
+  echo "ATLANDI: dbus-run-session ya da $MPRIS_BIN/nvgui-mpris yok (scripts/host cargo build -p nvgui-mpris)"
+fi
 
 echo "==> Tüm Lua testleri geçti"

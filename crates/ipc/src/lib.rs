@@ -4,9 +4,11 @@
 
 pub mod canvas;
 pub mod client;
+pub mod panel;
 pub mod present;
 pub mod server;
 pub mod shm;
+pub mod stream;
 pub mod wire;
 
 pub const PROTOCOL_VERSION: u32 = 1;
