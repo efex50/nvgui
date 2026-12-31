@@ -12,7 +12,7 @@ pub struct Hit {
     pub local: Point,
 }
 
-/// `Fill`, `Border`, `Cursor` girdi almaz; `mouse = false` float'lar geçirgendir.
+/// `Fill`, `Border`, `Cursor`, `Embed` girdi almaz; `mouse = false` float'lar geçirgendir.
 pub fn hit_test(scene: &Scene, grids: &Grids, cell: Size, p: Point) -> Option<Hit> {
     if !p.x.is_finite() || !p.y.is_finite() {
         return None;
@@ -23,7 +23,9 @@ pub fn hit_test(scene: &Scene, grids: &Grids, cell: Size, p: Point) -> Option<Hi
             continue;
         }
         match &node.draw {
-            Draw::Fill { .. } | Draw::Border { .. } | Draw::Cursor { .. } => continue,
+            Draw::Fill { .. } | Draw::Border { .. } | Draw::Cursor { .. } | Draw::Embed { .. } => {
+                continue;
+            }
             Draw::Grid { grid, origin } => {
                 let Some(placement) = grids.placements.get(grid) else {
                     continue;
@@ -173,6 +175,7 @@ mod tests {
             },
             parts: &parts,
             image_sizes: &image_sizes,
+            embeds: &crate::embed::Embeds::new(),
             passthrough: Some(surf.id),
         });
 
@@ -278,6 +281,7 @@ mod tests {
             },
             parts: &parts,
             image_sizes: &image_sizes,
+            embeds: &crate::embed::Embeds::new(),
             passthrough: None,
         });
 
@@ -343,6 +347,93 @@ mod tests {
         assert_eq!(
             hit_test(&overlay_only, &grids, cell, Point { x: 10.0, y: 10.0 }),
             None
+        );
+    }
+
+    #[test]
+    fn hit_test_skips_embed_and_targets_underlying_grid() {
+        let mut grids = Grids::default();
+        let cell = Size {
+            width: 10,
+            height: 20,
+        };
+        grids.apply(&UiOp::GridResize {
+            grid: GridId(2),
+            width: 10,
+            height: 6,
+        });
+        grids.apply(&UiOp::WinPos {
+            grid: GridId(2),
+            win: WinId(1),
+            row: 0,
+            col: 0,
+            width: 10,
+            height: 6,
+        });
+        for r in 1..4 {
+            for c in 2..6 {
+                grids.apply(&UiOp::GridLine {
+                    grid: GridId(2),
+                    row: r,
+                    col: c,
+                    cells: vec![crate::ui::Cell {
+                        text: crate::embed::encode(1, r - 1, c - 2).expect("mark"),
+                        hl: 0,
+                        repeat: 1,
+                    }],
+                });
+            }
+        }
+        let mut table = SurfaceTable::new();
+        let surf = table.allocate(SurfaceKind::Canvas, BufId(10));
+        table.transition(surf, SurfaceState::Ready).expect("ready");
+        table.set_win_buf(WinId(1), BufId(2));
+        let mut embeds = crate::embed::Embeds::new();
+        assert!(embeds.set(
+            BufId(2),
+            1,
+            crate::embed::EmbedSpec {
+                source: BufId(10),
+                rows: 3,
+                cols: 4,
+            },
+        ));
+        let key = ImageKey {
+            owner: surf,
+            part: PartId(0),
+        };
+        let scene = build_scene(&SceneInput {
+            grids: &grids,
+            table: &table,
+            embeds: &embeds,
+            cell,
+            output: Size {
+                width: 200,
+                height: 200,
+            },
+            parts: &HashMap::new(),
+            image_sizes: &HashMap::from([(
+                key,
+                Size {
+                    width: 40,
+                    height: 60,
+                },
+            )]),
+            passthrough: None,
+        });
+        assert!(
+            scene
+                .nodes
+                .iter()
+                .any(|n| matches!(n.draw, Draw::Embed { image, .. } if image == key))
+        );
+        // Embed düğümü atlanır; tıklama altındaki uygulama ızgarasına düşer.
+        assert_eq!(
+            hit_test(&scene, &grids, cell, Point { x: 35.0, y: 50.0 }),
+            Some(Hit {
+                target: InputTarget::Grid(GridId(2)),
+                local: Point { x: 3.5, y: 2.5 },
+            })
         );
     }
 }

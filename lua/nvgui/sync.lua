@@ -12,6 +12,7 @@ local state = {
   win_buf = {},
   pending_close = {},
   autocmds_ready = false,
+  listeners = {},
   hooks = {
     on_win_closed = nil,
     on_buf_wiped = nil,
@@ -52,12 +53,52 @@ local function safe_hook(fn, ...)
   end
 end
 
+local function emit_event(event, chan)
+  local snapshot = {}
+  for i = 1, #state.listeners do
+    snapshot[i] = state.listeners[i]
+  end
+  for i = 1, #snapshot do
+    local ok, err = pcall(snapshot[i], event, chan)
+    if not ok then
+      vim.schedule(function()
+        vim.notify("nvgui: sync listener error: " .. tostring(err), vim.log.levels.ERROR)
+      end)
+    end
+  end
+end
+
+--- Bağlanma/ayrılma ve yabancı UI (TTY takeover) olaylarına abone olur.
+function M.subscribe(fn)
+  if type(fn) ~= "function" then
+    error("nvgui: sync.subscribe fonksiyon bekler", 2)
+  end
+  state.listeners[#state.listeners + 1] = fn
+  local active = true
+  return function()
+    if not active then
+      return
+    end
+    active = false
+    for i = 1, #state.listeners do
+      if state.listeners[i] == fn then
+        table.remove(state.listeners, i)
+        break
+      end
+    end
+  end
+end
+
 local function clear_channel()
+  local had_chan = state.chan ~= nil
   state.chan = nil
   if package.loaded["nvgui.stats"] then require("nvgui.stats").close() end
   state.caps = nil
   state.win_buf = {}
   state.pending_close = {}
+  if had_chan then
+    emit_event("detach")
+  end
 end
 
 local function list_ui_chans()
@@ -301,6 +342,7 @@ function M.setup_autocmds()
         return
       end
       M.notify("ui_enter", { chan = chan })
+      emit_event("ui_enter", chan)
     end,
   })
 
@@ -312,6 +354,7 @@ function M.setup_autocmds()
         return
       end
       M.notify("ui_leave", { chan = chan })
+      emit_event("ui_leave", chan)
     end,
   })
 end
@@ -342,6 +385,7 @@ function M._attach(chan, caps)
       state.caps = caps
     end
     M.sync_wins()
+    emit_event("attach", valid)
     return attach_response()
   end
 
@@ -351,6 +395,7 @@ function M._attach(chan, caps)
   state.pending_close = {}
 
   M.sync_wins()
+  emit_event("attach", valid)
   return attach_response()
 end
 

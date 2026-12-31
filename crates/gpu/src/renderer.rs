@@ -426,7 +426,7 @@ impl Renderer for WgpuRenderer {
                         );
                     }
                 }
-                Draw::Image { image, transform } => {
+                Draw::Image { image, transform } | Draw::Embed { image, transform } => {
                     let Some(tex) = self.textures.get(&image) else {
                         continue;
                     };

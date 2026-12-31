@@ -183,6 +183,10 @@ return preview_file
 - Aynı pencerede yeni seçim için tekrar `attach` çağırın. Medya yüklenince `handle.buf` değişebilir. Önizleme modundan çıkarken son `handle:close()` çağrısı önceki buffer’ı geri getirir. Pencere kapanışında sağlayıcı kendi kaynaklarını bırakır.
 - Video karesi ve müzik kapağı için `ffmpeg` ve `ffprobe` gerekir. Telescope kullanıyorsanız [hazır uzantıyı](../lua/telescope/_extensions/nvgui.lua) `require("telescope").load_extension("nvgui")` ile yükleyebilirsiniz.
 
+## Tek buffer’da uygulama
+
+Kendi pencerelerini ve tuşlarını yöneten tam ekran eklentiler için [uygulama kitini](APP_KIT.md) (`nvgui.app`) kullanın.
+
 ## Alt modüller
 
 Aşağıdaki işlevler ilgili `require("nvgui.…")` modülünden çağrılır. Modül işlevlerinde nokta, dönen nesnelerin yöntemlerinde iki nokta kullanın.

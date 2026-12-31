@@ -1,6 +1,7 @@
 //! `rpcnotify(chan, "nvgui", kind, payload_map)` bildirimlerini `LuaEvent`'e çevirir.
 
 use nvgui_core::{
+    embed::{MAX_ID, is_valid_spec},
     id::{BufId, WinId},
     ui::{Environment, InputConfig, LuaEvent},
 };
@@ -88,6 +89,31 @@ pub fn parse_lua_notification(params: &[Value]) -> Option<LuaEvent> {
         "uncover_surface" => LuaEvent::UncoverSurface {
             buf: BufId(get_i64(payload, "buf")?),
         },
+        "embed" => {
+            let app = BufId(get_i64(payload, "app")?);
+            let id = u8::try_from(get_u64(payload, "id")?).ok()?;
+            let source = BufId(get_i64(payload, "source")?);
+            let rows = u32::try_from(get_u64(payload, "rows")?).ok()?;
+            let cols = u32::try_from(get_u64(payload, "cols")?).ok()?;
+            if !is_valid_spec(id, rows, cols) {
+                return None;
+            }
+            LuaEvent::Embed {
+                app,
+                id,
+                source,
+                rows,
+                cols,
+            }
+        }
+        "embed_remove" => {
+            let app = BufId(get_i64(payload, "app")?);
+            let id = u8::try_from(get_u64(payload, "id")?).ok()?;
+            if !(1..=MAX_ID).contains(&id) {
+                return None;
+            }
+            LuaEvent::EmbedRemove { app, id }
+        }
         "fullscreen" => match map_get(payload, "state")?.as_str()? {
             "toggle" => LuaEvent::Fullscreen(None),
             state => LuaEvent::Fullscreen(Some(state == "on")),
@@ -567,5 +593,117 @@ mod tests {
                 isolated: true,
             })
         );
+    }
+
+    #[test]
+    fn parses_embed_and_embed_remove_with_bounds() {
+        let embed = |fields| parse_lua_notification(&[Value::from("embed"), map(fields)]);
+        let remove = |fields| parse_lua_notification(&[Value::from("embed_remove"), map(fields)]);
+
+        assert_eq!(
+            embed(vec![
+                ("app", 2.into()),
+                ("id", 1.into()),
+                ("source", 9.into()),
+                ("rows", 1.into()),
+                ("cols", 1.into()),
+            ]),
+            Some(LuaEvent::Embed {
+                app: BufId(2),
+                id: 1,
+                source: BufId(9),
+                rows: 1,
+                cols: 1,
+            })
+        );
+        assert_eq!(
+            embed(vec![
+                ("app", 2.into()),
+                ("id", 111.into()),
+                ("source", 9.into()),
+                ("rows", 112.into()),
+                ("cols", 2000.into()),
+            ]),
+            Some(LuaEvent::Embed {
+                app: BufId(2),
+                id: 111,
+                source: BufId(9),
+                rows: 112,
+                cols: 2000,
+            })
+        );
+        // Sınır dışı değerler ve eksik alanlar reddedilir.
+        for bad in [
+            vec![
+                ("app", 2.into()),
+                ("id", 0.into()),
+                ("source", 9.into()),
+                ("rows", 4.into()),
+                ("cols", 5.into()),
+            ],
+            vec![
+                ("app", 2.into()),
+                ("id", 112.into()),
+                ("source", 9.into()),
+                ("rows", 4.into()),
+                ("cols", 5.into()),
+            ],
+            vec![
+                ("app", 2.into()),
+                ("id", 1.into()),
+                ("source", 9.into()),
+                ("rows", 0.into()),
+                ("cols", 5.into()),
+            ],
+            vec![
+                ("app", 2.into()),
+                ("id", 1.into()),
+                ("source", 9.into()),
+                ("rows", 113.into()),
+                ("cols", 5.into()),
+            ],
+            vec![
+                ("app", 2.into()),
+                ("id", 1.into()),
+                ("source", 9.into()),
+                ("rows", 4.into()),
+                ("cols", 0.into()),
+            ],
+            vec![
+                ("app", 2.into()),
+                ("id", 1.into()),
+                ("source", 9.into()),
+                ("rows", 4.into()),
+                ("cols", 2001.into()),
+            ],
+            vec![
+                ("app", 2.into()),
+                ("id", 1.5.into()),
+                ("source", 9.into()),
+                ("rows", 4.into()),
+                ("cols", 5.into()),
+            ],
+            vec![
+                ("app", 2.into()),
+                ("id", (-1).into()),
+                ("source", 9.into()),
+                ("rows", 4.into()),
+                ("cols", 5.into()),
+            ],
+            vec![("app", 2.into()), ("id", 1.into()), ("source", 9.into())],
+        ] {
+            assert_eq!(embed(bad), None);
+        }
+
+        assert_eq!(
+            remove(vec![("app", 2.into()), ("id", 111.into())]),
+            Some(LuaEvent::EmbedRemove {
+                app: BufId(2),
+                id: 111,
+            })
+        );
+        assert_eq!(remove(vec![("app", 2.into()), ("id", 0.into())]), None);
+        assert_eq!(remove(vec![("app", 2.into()), ("id", 112.into())]), None);
+        assert_eq!(remove(vec![("app", 2.into())]), None);
     }
 }

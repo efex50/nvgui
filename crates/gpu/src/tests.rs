@@ -1199,3 +1199,167 @@ fn overflowing_glyph_covers_next_cell_but_stays_in_grid() {
     };
     assert!(count(&grids, true, 1, [0xFF, 0xFF, 0xFF, 0xFF]) > 0);
 }
+
+#[test]
+fn placeholder_cell_suppresses_glyph_and_embed_clips_to_run() {
+    let Some(mut renderer) = make_renderer(wgpu::TextureFormat::Rgba8Unorm) else {
+        return;
+    };
+    let cell = renderer.cell_size();
+    let size = Size {
+        width: cell.width * 4,
+        height: cell.height * 2,
+    };
+    let off = Offscreen::new(&renderer, size).expect("offscreen");
+
+    let key = ImageKey {
+        owner: SurfaceRef {
+            id: SurfaceId(91),
+            generation: 1,
+        },
+        part: PartId(0),
+    };
+    let frame = solid_frame(
+        key,
+        1,
+        cell.width * 2,
+        cell.height,
+        PixelFormat::Rgba8,
+        AlphaMode::Opaque,
+        [255, 0, 0, 255],
+        vec![],
+    );
+    renderer.upload(&frame).expect("upload");
+
+    let bg = 0x10_20_30;
+    let fg = 0xEE_EE_EE;
+    let (gid, mut grids) = make_grid(4, 2, bg, fg);
+    let g = grids.grids.get_mut(&gid).expect("grid");
+    let mark = nvgui_core::embed::encode(1, 0, 0).expect("mark");
+    // Satır 0: normal 'A' (0), bozuk yer tutucu (1), geçerli yer tutucu (2), boş (3).
+    // Satır 1: geçerli yer tutucu (0..2), normal boşluk (2..4).
+    g.cells[0].text = "A".to_owned();
+    g.cells[1].text = "\u{10EEEE}bozuk".to_owned();
+    g.cells[2].text = mark.clone();
+    g.cells[4].text = mark;
+    g.cells[5].text = nvgui_core::embed::encode(1, 0, 1).expect("mark");
+    g.revision += 1;
+
+    // İmleç bozuk yer tutucunun üzerindeyken de yer tutucu yazısı çizilmemeli.
+    let embed_clip = Rect {
+        x: 0.0,
+        y: cell.height as f32,
+        width: (cell.width * 2) as f32,
+        height: cell.height as f32,
+    };
+    let scene = Scene {
+        nodes: vec![
+            RenderNode {
+                z: 0,
+                order: 0,
+                clip: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: size.width as f32,
+                    height: size.height as f32,
+                },
+                draw: Draw::Grid {
+                    grid: gid,
+                    origin: Point::default(),
+                },
+            },
+            RenderNode {
+                z: 0,
+                order: 1,
+                clip: embed_clip,
+                draw: Draw::Embed {
+                    image: key,
+                    transform: SurfaceTransform {
+                        origin: Point {
+                            x: 0.0,
+                            y: cell.height as f32,
+                        },
+                        scale: 1.0,
+                        scroll: Point::default(),
+                    },
+                },
+            },
+        ],
+    };
+
+    renderer.render(&scene, &grids, off.view()).expect("render");
+    let rgba = off.read_rgba(&renderer).expect("readback");
+    let bg_px = [0x10, 0x20, 0x30, 0xFF];
+
+    // Yer tutucu hücrelerin tüm pikselleri saf zemin olmalı (tofu/yazı yok).
+    for col in [1, 2] {
+        for y in 0..cell.height {
+            for x in (col * cell.width)..((col + 1) * cell.width) {
+                assert_eq!(
+                    px_at(&rgba, size.width, x, y),
+                    bg_px,
+                    "yer tutucu hücrede yazı çizildi: col={col} ({x},{y})"
+                );
+            }
+        }
+    }
+    // Satır 1, sütun 0..2: Draw::Embed kırmızı çizer.
+    assert_eq!(
+        px_at(
+            &rgba,
+            size.width,
+            cell.width / 2,
+            cell.height + cell.height / 2
+        ),
+        [255, 0, 0, 255]
+    );
+    // Satır 1, sütun 2: kırpma dışında, zemin renginde kalır.
+    assert_eq!(
+        px_at(
+            &rgba,
+            size.width,
+            cell.width * 2 + cell.width / 2,
+            cell.height + cell.height / 2
+        ),
+        bg_px
+    );
+
+    // İmleç geçerli yer tutucunun üzerindeyken de yer tutucu yazısı çizilmemeli.
+    grids.cursor = CursorState {
+        grid: Some(gid),
+        row: 0,
+        col: 2,
+        mode: ModeInfo {
+            shape: CursorShape::Block,
+            percentage: 0,
+            attr_id: 0,
+        },
+        busy: false,
+    };
+    let mut cursor_scene = scene;
+    cursor_scene.nodes.push(RenderNode {
+        z: 1,
+        order: 0,
+        clip: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: size.width as f32,
+            height: size.height as f32,
+        },
+        draw: Draw::Cursor { grid: gid },
+    });
+    renderer
+        .render(&cursor_scene, &grids, off.view())
+        .expect("render cursor");
+    let rgba = off.read_rgba(&renderer).expect("readback cursor");
+    let cursor_bg = [0xEE, 0xEE, 0xEE, 0xFF];
+    for y in 0..cell.height {
+        for x in (cell.width * 2)..(cell.width * 3) {
+            assert_eq!(
+                px_at(&rgba, size.width, x, y),
+                cursor_bg,
+                "imleç altındaki yer tutucu hücrede yazı çizildi: ({x},{y})"
+            );
+        }
+    }
+}

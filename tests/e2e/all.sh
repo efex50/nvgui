@@ -37,6 +37,7 @@ clipboard_remote.sh
 image.sh
 media.sh
 ffvideo.sh
+app.sh
 window.sh
 preview.sh
 telescope.sh

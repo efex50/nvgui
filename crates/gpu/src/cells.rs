@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use nvgui_core::embed::is_placeholder;
 use nvgui_core::geometry::{Point, Size};
 use nvgui_core::grid::{DefaultColors, Grid, Grids};
 use nvgui_core::id::GridId;
@@ -175,7 +176,7 @@ fn build_grid(
             let cx = col as f32 * cell_w;
             let slot_w = cell_span as f32 * cell_w;
 
-            if !cell.text.is_empty() && cell.text != " " {
+            if !cell.text.is_empty() && cell.text != " " && !is_placeholder(&cell.text) {
                 let fg_rgba = rgb_to_rgba(fg);
                 let mut drew_box = false;
                 let mut chars = cell.text.chars();
@@ -359,7 +360,7 @@ pub(crate) fn emit_cursor(
                 cell_h,
                 rgb_to_rgba(cursor_bg),
             ));
-            if !cell.text.is_empty() && cell.text != " " {
+            if !cell.text.is_empty() && cell.text != " " && !is_placeholder(&cell.text) {
                 let fg_rgba = rgb_to_rgba(cursor_fg);
                 let mut drew_box = false;
                 let mut chars = cell.text.chars();
@@ -411,7 +412,8 @@ pub(crate) fn emit_cursor(
                 let mut chars = near.text.chars();
                 let is_box = matches!((chars.next(), chars.next()), (Some(ch), None)
                     if emit_box_or_block(ch, 0.0, 0.0, cell_w, cell_h, [0.0; 4], &mut Vec::new()));
-                if near.text.is_empty() || near.text == " " || is_box {
+                if near.text.is_empty() || near.text == " " || is_box || is_placeholder(&near.text)
+                {
                     continue;
                 }
                 let attr = grids.highlights.get(&near.hl).copied().unwrap_or_default();

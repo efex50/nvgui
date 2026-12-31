@@ -80,7 +80,7 @@ end
 
 local function save(self, finished)
   local path = self._resume.path
-  if not path or not self.loaded then return end
+  if self._no_history or not path or not self.loaded then return end
   local rows, dest = history()
   local pos = self.props["time-pos"]
   local out = {}
@@ -148,7 +148,7 @@ function Player:load(index, restart)
   self.index = index
   self._resume.path = item.filename
   local pos = 0
-  if not restart then
+  if not restart and not self._no_history then
     for _, row in ipairs(history()) do
       if row.path == item.filename then pos = row.pos break end
     end
@@ -400,12 +400,14 @@ end
 function M.new(opts)
   local self = setmetatable({
     state = "baslatiliyor", _resume = {}, id = 0, seq = 0, received = 0, entry = 0,
+    _no_history = opts.no_history == true,
     queue = {}, listeners = {},
     props = { playlist = {}, volume = math.min(opts.volume or require("nvgui.mpv").get_config().volume or 100, 130),
-      mute = false, speed = 1, ["sub-visibility"] = true, ["loop-file"] = "no", ["loop-playlist"] = "no" },
+      mute = false, speed = 1, pause = opts.paused == true, ["sub-visibility"] = true, ["loop-file"] = "no", ["loop-playlist"] = "no" },
   }, Player)
   self.surface = canvas.new({ name = opts.name, placement = opts.placement,
-    argv = { "nvgui-video", "--hwaccel", opts.hwaccel or "none" } })
+    hidden = opts.hidden,
+    argv = { opts.cmd or "nvgui-video", "--hwaccel", opts.hwaccel or "none" } })
   require("nvgui.lifecycle").on(self.surface.buf, "restart", function()
     if self.state == "kapali" then return end
     local restore = {

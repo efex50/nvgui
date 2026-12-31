@@ -2520,3 +2520,222 @@ fn private_paste_cleared_before_focus_change_and_on_expiry() {
     ));
     assert!(read_pipe_timeout(r).is_empty());
 }
+
+#[test]
+fn embed_canvas_tracks_visibility_size_font_zoom_and_wipe() {
+    use nvgui_ipc::canvas::ToProducer;
+
+    let (mut session, _tmp) = new_test_session("embed-canvas");
+    wait_ready_ui(&mut session);
+    session.exec_lua_for_test(r#"require("nvgui").canvas({ argv = { "sleep", "30" } })"#);
+    pump_until(&mut session, TIMEOUT, |s| only_surface(s).is_some());
+    let sref = only_surface(&session).expect("canvas");
+    let source_buf = only_buf(&session);
+
+    let sock_path = session
+        .runtime_dir()
+        .join(format!("c{}-{}.sock", sref.id.0, sref.generation));
+    let (stream, mut reader) = connect_v2_canvas(&sock_path);
+
+    let mut last_visible = None;
+    let mut last_size = None;
+    type WaitPred<'a> = dyn Fn(&Session, Option<bool>, Option<Size>) -> bool + 'a;
+    fn wait_until(
+        session: &mut Session,
+        stream: &std::os::unix::net::UnixStream,
+        reader: &mut nvgui_ipc::wire::FrameReader,
+        last_visible: &mut Option<bool>,
+        last_size: &mut Option<Size>,
+        pred: &WaitPred<'_>,
+        label: &str,
+    ) {
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            session.pump();
+            while let Some(msg) = recv_producer_msg(stream, reader, Duration::from_millis(10)) {
+                match msg {
+                    ToProducer::Visible(v) => *last_visible = Some(v),
+                    ToProducer::Resized { size, .. } => *last_size = Some(size),
+                    _ => {}
+                }
+            }
+            if pred(session, *last_visible, *last_size) {
+                return;
+            }
+        }
+        panic!(
+            "{label} zaman aşımına uğradı (last_visible={last_visible:?}, last_size={last_size:?})\n{}",
+            grid_dump(session),
+        );
+    }
+
+    // Bağlantı kurulduktan sonra üreticinin başlangıç durumunu almasını bekle.
+    let deadline = Instant::now() + TIMEOUT;
+    let mut got_viewport = false;
+    while Instant::now() < deadline && !got_viewport {
+        session.pump();
+        while let Some(msg) = recv_producer_msg(&stream, &mut reader, Duration::from_millis(10)) {
+            match msg {
+                ToProducer::Viewport(_) => got_viewport = true,
+                ToProducer::Visible(v) => last_visible = Some(v),
+                ToProducer::Resized { size, .. } => last_size = Some(size),
+                _ => {}
+            }
+        }
+    }
+    assert!(got_viewport, "ilk Viewport gelmedi");
+
+    // Kaynak buffer'ı yeni sekmeye geçerek gizle; uygulama buffer'ı yeni sekmede açılsın.
+    session.exec_lua_for_test(
+        r#"
+        vim.cmd("tabnew")
+        local app = vim.api.nvim_create_buf(false, true)
+        vim.g.nvgui_test_app = app
+        vim.api.nvim_win_set_buf(0, app)
+        "#,
+    );
+    wait_until(
+        &mut session,
+        &stream,
+        &mut reader,
+        &mut last_visible,
+        &mut last_size,
+        &|s, vis, _| {
+            vis == Some(false)
+                && !s
+                    .scene()
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.draw, Draw::Image { image, .. } if image.owner == sref))
+        },
+        "kaynak gizlenince Visible(false)",
+    );
+
+    let cell = session.cell_size();
+    let expected = Size {
+        width: cell.width * 6,
+        height: cell.height * 4,
+    };
+
+    // Önce embed kaydı gönder, ardından 4x6 yer tutucu işaretlerini uygulama buffer'ına yaz.
+    session.exec_lua_for_test(&format!(
+        r#"
+        local app = vim.g.nvgui_test_app
+        require("nvgui.sync").notify("embed", {{
+            app = app, id = 1, source = {}, rows = 4, cols = 6,
+        }})
+        local lines = {{}}
+        for r = 0, 3 do
+            local row = {{}}
+            for c = 0, 5 do
+                row[#row + 1] = vim.fn.nr2char(0x10EEEE)
+                    .. vim.fn.nr2char(0x0300 + 1)
+                    .. vim.fn.nr2char(0x0300 + r)
+                    .. vim.fn.nr2char(0x0300 + math.floor(c / 112))
+                    .. vim.fn.nr2char(0x0300 + (c % 112))
+            end
+            lines[#lines + 1] = table.concat(row)
+        end
+        vim.api.nvim_buf_set_lines(app, 0, -1, false, lines)
+        "#,
+        source_buf.0
+    ));
+
+    wait_until(
+        &mut session,
+        &stream,
+        &mut reader,
+        &mut last_visible,
+        &mut last_size,
+        &|_, vis, sz| vis == Some(true) && sz == Some(expected),
+        "embed işaretleri sonrası Resized ve Visible(true)",
+    );
+
+    // Üretici kare yollayınca sahnede Draw::Embed olmalı ve imleç korunmalı.
+    let layout = PixelLayout {
+        width: expected.width,
+        height: expected.height,
+        stride: expected.width * 4,
+        format: PixelFormat::Rgba8,
+        alpha: AlphaMode::Premultiplied,
+    };
+    let frame = CpuFrame {
+        key: ImageKey {
+            owner: sref,
+            part: PartId(0),
+        },
+        seq: 1,
+        layout,
+        pixels: Arc::from(vec![0u8; (expected.width * expected.height * 4) as usize]),
+        damage: Vec::new(),
+    };
+    session.canvas_event_for_test(CanvasEvent::Frame(frame));
+    pump_until(&mut session, TIMEOUT, |s| {
+        s.scene()
+            .nodes
+            .iter()
+            .any(|n| matches!(n.draw, Draw::Embed { image, .. } if image.owner == sref))
+    });
+    assert!(
+        !session
+            .scene()
+            .nodes
+            .iter()
+            .any(|n| matches!(n.draw, Draw::Image { image, .. } if image.owner == sref))
+    );
+    assert!(
+        session
+            .scene()
+            .nodes
+            .iter()
+            .any(|n| matches!(n.draw, Draw::Cursor { .. }))
+    );
+
+    // Yazı boyutu değişince yeni hücre boyutuna göre Resized yeniden gönderilmeli.
+    session.lua_event_for_test(LuaEvent::FontZoom(4.0));
+    let zoomed_cell = session.cell_size();
+    let zoomed_size = Size {
+        width: zoomed_cell.width * 6,
+        height: zoomed_cell.height * 4,
+    };
+    assert_ne!(zoomed_size, expected);
+    wait_until(
+        &mut session,
+        &stream,
+        &mut reader,
+        &mut last_visible,
+        &mut last_size,
+        &|_, _, sz| sz == Some(zoomed_size),
+        "font_zoom sonrası Resized",
+    );
+
+    // İşaretler silinince Visible(false) gider ve Draw::Embed sahneden kalkar.
+    session.exec_lua_for_test(
+        r#"vim.api.nvim_buf_set_lines(vim.g.nvgui_test_app, 0, -1, false, { "temiz" })"#,
+    );
+    wait_until(
+        &mut session,
+        &stream,
+        &mut reader,
+        &mut last_visible,
+        &mut last_size,
+        &|s, vis, _| {
+            vis == Some(false)
+                && !s
+                    .scene()
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.draw, Draw::Embed { .. }))
+        },
+        "işaret silinince Visible(false)",
+    );
+
+    drop(stream);
+    session.exec_lua_for_test(r#"vim.cmd("bwipeout! " .. vim.g.nvgui_test_app)"#);
+    session.send_command_for_test(&format!("bwipeout! {}", source_buf.0));
+    pump_until(&mut session, TIMEOUT, |s| {
+        only_surface(s).is_none()
+            && !s.has_closing_producers_for_test()
+            && !s.has_pending_disconnects_for_test()
+    });
+}

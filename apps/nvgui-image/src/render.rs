@@ -8,10 +8,21 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Düz koyu gri zemin rengi (opak RGBA8).
 pub const BG_COLOR: [u8; 4] = [0x2b, 0x2b, 0x2b, 0xff];
+static BACKGROUND: OnceLock<[u8; 4]> = OnceLock::new();
+
+/// Gömülü kullanım: kenarlar ve saydam alanlar bu renkte (dama deseni yok). Süreç başına bir kez.
+pub fn set_background(rgb: [u8; 3]) {
+    let _ = BACKGROUND.set([rgb[0], rgb[1], rgb[2], 0xff]);
+}
+
+fn background() -> [u8; 4] {
+    BACKGROUND.get().copied().unwrap_or(BG_COLOR)
+}
+
 /// Saydam alan dama deseni koyu karesi.
 pub const CHECKER_DARK: [u8; 4] = [0x40, 0x40, 0x40, 0xff];
 /// Saydam alan dama deseni açık karesi.
@@ -54,7 +65,7 @@ impl Renderer {
     /// Tüm tamponu düz zemin rengiyle (`BG_COLOR`) doldurur.
     pub fn render_blank(&mut self, buf: &mut [u8], size: Size, stride: u32) {
         self.mip_cache = None;
-        fill_solid(buf, size.width, size.height, stride, BG_COLOR);
+        fill_solid(buf, size.width, size.height, stride, background());
     }
 
     /// Raster görüntünün yalnızca görünen bölgesini dama deseni üzerine premultiplied çizer.
@@ -66,7 +77,7 @@ impl Renderer {
         buf: &mut [u8],
         stride: u32,
     ) {
-        fill_solid(buf, win_size.width, win_size.height, stride, BG_COLOR);
+        fill_solid(buf, win_size.width, win_size.height, stride, background());
         let Some((dx0, dy0, dx1, dy1)) = visible_bounds(rect, win_size) else {
             return;
         };
@@ -138,7 +149,7 @@ impl Renderer {
         stride: u32,
     ) {
         self.mip_cache = None;
-        fill_solid(buf, win_size.width, win_size.height, stride, BG_COLOR);
+        fill_solid(buf, win_size.width, win_size.height, stride, background());
         let Some((dx0, dy0, dx1, dy1)) = visible_bounds(rect, win_size) else {
             return;
         };
@@ -566,6 +577,9 @@ fn read_premul_f32(src: &[u8], width: usize, x: usize, y: usize) -> [f32; 4] {
 
 #[inline]
 fn checker_color(screen_x: u32, screen_y: u32, origin_x: f32, origin_y: f32) -> [u8; 4] {
+    if let Some(color) = BACKGROUND.get() {
+        return *color;
+    }
     let lx = ((screen_x as f32 - origin_x).max(0.0) as u32) / CHECKER_SIZE;
     let ly = ((screen_y as f32 - origin_y).max(0.0) as u32) / CHECKER_SIZE;
     if (lx + ly) & 1 == 0 {

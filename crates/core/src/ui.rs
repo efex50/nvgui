@@ -271,6 +271,18 @@ pub enum LuaEvent {
     UncoverSurface {
         buf: BufId,
     },
+    /// Uygulama buffer'ındaki yerel id'yi gizli yüzey buffer'ına bağlar.
+    Embed {
+        app: BufId,
+        id: u8,
+        source: BufId,
+        rows: u32,
+        cols: u32,
+    },
+    EmbedRemove {
+        app: BufId,
+        id: u8,
+    },
     /// `None`: durumu tersine çevir.
     Fullscreen(Option<bool>),
     /// Boş aile ya da 0 boyut: başlangıç değeri.

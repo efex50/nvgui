@@ -338,6 +338,7 @@ fn check(grids: &Grids, table: &SurfaceTable, sizes: &HashMap<ImageKey, Size>, r
     let scene = build_scene(&SceneInput {
         grids,
         table,
+        embeds: &nvgui_core::embed::Embeds::new(),
         cell,
         output,
         parts: &parts,

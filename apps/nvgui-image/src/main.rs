@@ -90,9 +90,19 @@ fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> Result<Args, String> {
                 }
                 zoom = parsed;
             }
+            "--background" => {
+                let val = args.next().unwrap_or_default();
+                let rgb = val
+                    .strip_prefix('#')
+                    .filter(|v| v.len() == 6)
+                    .and_then(|v| u32::from_str_radix(v, 16).ok())
+                    .ok_or_else(|| "--background için #RRGGBB gerekli".to_owned())?;
+                let [_, r, g, b] = rgb.to_be_bytes();
+                nvgui_image::set_background([r, g, b]);
+            }
             "--help" | "-h" => {
                 return Err(
-                    "kullanım: nvgui-image [dosya] [--ppm <çıktı> --size WxH [--zoom z]]".into(),
+                    "kullanım: nvgui-image [dosya] [--ppm <çıktı> --size WxH [--zoom z]] [--background #RRGGBB]".into(),
                 );
             }
             other if other.starts_with('-') => {

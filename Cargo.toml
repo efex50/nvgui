@@ -2,10 +2,10 @@
 resolver = "3"
 members = ["crates/*", "apps/*", "examples/*", "tests/e2e/vkbd"]
 # Rust paketi olmayan örnekler.
-exclude = ["examples/python-canvas", "examples/lua-plugin", "examples/markdown"]
+exclude = ["examples/python-canvas", "examples/lua-plugin", "examples/markdown", "examples/app-kit"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false

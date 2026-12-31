@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use nvgui_core::build::{SceneInput, build_scene};
+use nvgui_core::embed::{EmbedSpec, Embeds, scan_into};
 use nvgui_core::escape::{default_sequences, parse_sequence};
 use nvgui_core::geometry::{Point, Rect, Size};
 use nvgui_core::grid::Grids;
@@ -167,6 +168,11 @@ struct WaylandMeta {
     last_sent_visible: Option<bool>,
 }
 
+struct EmbedSync {
+    visible: bool,
+    size: Option<Size>,
+}
+
 struct PendingDisconnect {
     sref: SurfaceRef,
     buf: BufId,
@@ -213,6 +219,7 @@ pub struct Session {
 
     pub(crate) reports: crate::reports::Reports,
     table: SurfaceTable,
+    embeds: Embeds,
     pending_mappings: Vec<PendingMapping>,
     router: InputRouter,
     /// Sürüklenen canvas'ın Neovim penceresi.
@@ -494,6 +501,7 @@ impl Session {
             scene: Scene::default(),
             reports: Default::default(),
             table: SurfaceTable::new(),
+            embeds: Embeds::new(),
             pending_mappings: Vec::new(),
             router: InputRouter::new(),
             canvas_drag_win: None,
@@ -1196,6 +1204,28 @@ impl Session {
                     self.lift_cover(sref);
                 }
             }
+            LuaEvent::Embed {
+                app,
+                id,
+                source,
+                rows,
+                cols,
+            } => {
+                if self.embeds.set(app, id, EmbedSpec { source, rows, cols }) {
+                    if !self.in_redraw_batch {
+                        self.sync_surfaces();
+                    }
+                    self.mark_scene_dirty_or_rebuild();
+                }
+            }
+            LuaEvent::EmbedRemove { app, id } => {
+                if self.embeds.remove(app, id) {
+                    if !self.in_redraw_batch {
+                        self.sync_surfaces();
+                    }
+                    self.mark_scene_dirty_or_rebuild();
+                }
+            }
             LuaEvent::Config(config) => self.apply_input_config(&config),
         }
     }
@@ -1499,7 +1529,10 @@ impl Session {
         resolved_argv.push(resolved_prog);
         resolved_argv.extend_from_slice(rest);
 
-        let spawn_size = self.sizing_window_size(sref.id).unwrap_or(self.output_size);
+        let spawn_size = self
+            .sizing_window_size(sref.id)
+            .or_else(|| self.initial_embed_size(buf))
+            .unwrap_or(self.output_size);
         let spawn_size = Size {
             width: spawn_size.width.max(1),
             height: spawn_size.height.max(1),
@@ -1565,13 +1598,21 @@ impl Session {
             self.producer_viewports.remove(&w);
         }
 
+        let embeds_changed = self.embeds.buf_wiped(buf);
         let Some(sref) = self.table.buf_wiped(buf) else {
+            if embeds_changed {
+                self.sync_surfaces();
+                self.mark_scene_dirty_or_rebuild();
+            }
             return;
         };
 
         self.reports.close(buf);
         self.stop_surface(sref, false);
         self.notify_lua_state(buf, "Closing", Value::Map(Vec::new()));
+        if embeds_changed {
+            self.sync_surfaces();
+        }
         self.mark_scene_dirty_or_rebuild();
     }
 
@@ -1726,14 +1767,21 @@ impl Session {
                 if !self.table.is_current(sref) {
                     return;
                 }
+                let Some(buf) = self.canvas_meta.get(&sref).map(|m| m.buf) else {
+                    return;
+                };
+                let embed_sync = (!self.embeds.is_empty())
+                    .then(|| self.collect_embed_sync().remove(&buf))
+                    .flatten();
+                let vis = !self
+                    .table
+                    .visible_windows(sref.id, &self.published_grids)
+                    .is_empty()
+                    || embed_sync.as_ref().is_some_and(|e| e.visible);
                 let Some(meta) = self.canvas_meta.get_mut(&sref) else {
                     return;
                 };
                 meta.connected = true;
-                let vis = !self
-                    .table
-                    .visible_windows(sref.id, &self.published_grids)
-                    .is_empty();
                 meta.visible = vis;
                 if self
                     .canvas_server
@@ -1745,6 +1793,12 @@ impl Session {
                 let sizing_win = self.table.sizing_window(sref.id);
                 let size = sizing_win
                     .and_then(|w| self.window_pixel_size(w))
+                    .or_else(|| {
+                        embed_sync.and_then(|e| e.size).or_else(|| {
+                            self.embeds
+                                .max_size_for_source(buf, self.renderer.cell_size())
+                        })
+                    })
                     .unwrap_or(self.output_size);
                 let scale = self.output_scale;
                 let vp = sizing_win
@@ -2299,13 +2353,103 @@ impl Session {
         self.mark_scene_dirty_or_rebuild();
     }
 
+    fn collect_embed_sync(&self) -> HashMap<BufId, EmbedSync> {
+        let mut out: HashMap<BufId, EmbedSync> = HashMap::new();
+        if self.embeds.is_empty() {
+            return out;
+        }
+        let cell = self.renderer.cell_size();
+        let mut runs_buf = Vec::new();
+        for (grid_id, placement) in &self.published_grids.placements {
+            if !placement.visible {
+                continue;
+            }
+            let Some(win) = placement.win else {
+                continue;
+            };
+            let Some(app_buf) = self.table.buf_for_win(win) else {
+                continue;
+            };
+            if !self.embeds.has_app(app_buf) {
+                continue;
+            }
+            let Some(grid) = self.published_grids.grids.get(grid_id) else {
+                continue;
+            };
+            let m = self
+                .published_grids
+                .margins
+                .get(grid_id)
+                .copied()
+                .unwrap_or_default();
+            let c_left = m.left;
+            let c_top = m.top;
+            let c_right = grid.width.saturating_sub(m.right);
+            let c_bottom = grid.height.saturating_sub(m.bottom);
+            if c_right <= c_left || c_bottom <= c_top {
+                continue;
+            }
+            scan_into(grid, &mut runs_buf);
+            for run in &runs_buf {
+                let Some(spec) = self.embeds.get(app_buf, run.id) else {
+                    continue;
+                };
+                let valid_w = spec.cols.saturating_sub(run.src_col).min(run.width);
+                let valid_h = spec.rows.saturating_sub(run.src_row).min(run.height);
+                if valid_w == 0 || valid_h == 0 {
+                    continue;
+                }
+                let r_right = run.grid_col.saturating_add(valid_w);
+                let r_bottom = run.grid_row.saturating_add(valid_h);
+                if r_right <= c_left
+                    || run.grid_col >= c_right
+                    || r_bottom <= c_top
+                    || run.grid_row >= c_bottom
+                {
+                    continue;
+                }
+                let entry = out.entry(spec.source).or_insert(EmbedSync {
+                    visible: false,
+                    size: None,
+                });
+                entry.visible = true;
+                if cell.width > 0 && cell.height > 0 {
+                    let px = Size {
+                        width: spec.cols.saturating_mul(cell.width),
+                        height: spec.rows.saturating_mul(cell.height),
+                    };
+                    if px.width > 0 && px.height > 0 {
+                        entry.size = Some(match entry.size {
+                            Some(prev) => Size {
+                                width: prev.width.max(px.width),
+                                height: prev.height.max(px.height),
+                            },
+                            None => px,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn initial_embed_size(&self, buf: BufId) -> Option<Size> {
+        if self.embeds.is_empty() {
+            return None;
+        }
+        let cell = self.renderer.cell_size();
+        self.collect_embed_sync()
+            .get(&buf)
+            .and_then(|e| e.size)
+            .or_else(|| self.embeds.max_size_for_source(buf, cell))
+    }
+
     fn sync_surfaces(&mut self) {
+        let embed_sync = self.collect_embed_sync();
         let canvas_refs: Vec<SurfaceRef> = self.canvas_meta.keys().copied().collect();
         for sref in canvas_refs {
             let vis_wins = self.table.visible_windows(sref.id, &self.published_grids);
-            let visible = !vis_wins.is_empty();
             let sizing_win = self.table.sizing_window(sref.id);
-            let sizing_size = sizing_win.and_then(|w| self.window_pixel_size(w));
 
             let (buf, connected, prev_visible, prev_size, prev_scale, last_vis_sent, buf_size) =
                 match self.canvas_meta.get(&sref) {
@@ -2320,6 +2464,11 @@ impl Session {
                     ),
                     None => continue,
                 };
+            let embed = embed_sync.get(&buf);
+            let visible = !vis_wins.is_empty() || embed.is_some_and(|e| e.visible);
+            let sizing_size = sizing_win
+                .and_then(|w| self.window_pixel_size(w))
+                .or_else(|| embed.and_then(|e| e.size));
 
             if let Some(m) = self.canvas_meta.get_mut(&sref) {
                 m.visible = visible;
@@ -2369,11 +2518,6 @@ impl Session {
         let wayland_refs: Vec<SurfaceRef> = self.wayland_meta.keys().copied().collect();
         for sref in wayland_refs {
             let vis_wins = self.table.visible_windows(sref.id, &self.published_grids);
-            let visible = !vis_wins.is_empty();
-            let sizing_size = self
-                .table
-                .sizing_window(sref.id)
-                .and_then(|w| self.window_pixel_size(w));
 
             let (buf, prev_visible, prev_size, last_vis_sent, buf_size) =
                 match self.wayland_meta.get(&sref) {
@@ -2386,6 +2530,13 @@ impl Session {
                     ),
                     None => continue,
                 };
+            let embed = embed_sync.get(&buf);
+            let visible = !vis_wins.is_empty() || embed.is_some_and(|e| e.visible);
+            let sizing_size = self
+                .table
+                .sizing_window(sref.id)
+                .and_then(|w| self.window_pixel_size(w))
+                .or_else(|| embed.and_then(|e| e.size));
 
             if let Some(m) = self.wayland_meta.get_mut(&sref) {
                 m.visible = visible;
@@ -3263,6 +3414,7 @@ impl Session {
         self.scene = build_scene(&SceneInput {
             grids: &self.published_grids,
             table: &self.table,
+            embeds: &self.embeds,
             cell: self.renderer.cell_size(),
             output: self.output_size,
             parts: &self.parts,

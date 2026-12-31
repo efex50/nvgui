@@ -452,6 +452,7 @@ function M.new(opts)
     name = name,
     cwd = opts.cwd,
     env = opts.env, profile = opts.profile, extra = opts.extra,
+    hidden = opts.hidden == true or nil,
   })
   viewports[entry.buf] = {}
 

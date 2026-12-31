@@ -18,6 +18,8 @@ pub use keys::{KeyAction, KeyTranslator};
 pub use protocol::{
     InboundMsg, OutboundMsg, ProtocolError, ViewMode, decode_inbound, encode_outbound,
 };
-pub use render::{BG_COLOR, CHECKER_DARK, CHECKER_LIGHT, CHECKER_SIZE, Renderer, write_ppm};
+pub use render::{
+    BG_COLOR, CHECKER_DARK, CHECKER_LIGHT, CHECKER_SIZE, Renderer, set_background, write_ppm,
+};
 pub use view::{ImageRect, ViewMetrics, ViewState};
 pub use worker::{DecodeOutcome, DecodeWorker};

@@ -707,6 +707,134 @@ function M.open(path, opts)
   return M.attach(vim.api.nvim_get_current_win(), abs_path, opts)
 end
 
+--- Pencere açmadan gizli resim kaynağı oluşturur (gömülü yüzeyler için).
+function M.source(path, opts)
+  opts = opts or {}
+  if not sync.is_attached() then
+    return nil, "GUI bağlı değil"
+  end
+  local abs_path = normalize_path(path)
+  if not abs_path then
+    return nil, "geçerli bir dosya yolu gerekli"
+  end
+  local cmd = (type(opts.cmd) == "string" and opts.cmd ~= "") and opts.cmd or config.cmd
+  if not bin_exists(cmd) then
+    return nil, cmd .. " bulunamadı"
+  end
+  local name = vim.fn.fnamemodify(abs_path, ":t")
+  local cwd = opts.cwd or vim.fn.fnamemodify(abs_path, ":h")
+  local argv = { cmd }
+  if opts.background then
+    vim.list_extend(argv, { "--background", opts.background })
+  end
+  local ok, cv = pcall(canvas.new, {
+    argv = argv,
+    name = name,
+    placement = "hidden",
+    hidden = true,
+    cwd = cwd,
+  })
+  if not ok or not cv then
+    return nil, tostring(cv or "canvas oluşturulamadı")
+  end
+  if vim.api.nvim_buf_is_valid(cv.buf) then
+    vim.bo[cv.buf].buflisted = false
+  end
+
+  local session = {
+    canvas = cv,
+    path = abs_path,
+    last_id = 0,
+    closed = false,
+    dead = false,
+  }
+  local function report_err(msg)
+    if type(opts.on_error) == "function" then
+      pcall(opts.on_error, tostring(msg or "resim hatası"))
+    end
+  end
+  local function open_path(target_abs)
+    session.last_id = session.last_id + 1
+    session.path = target_abs
+    return send_msg(session, {
+      type = "open",
+      path = target_abs,
+      id = session.last_id,
+    })
+  end
+
+  cv:on("message", function(data)
+    if session.closed or type(data) ~= "string" then
+      return
+    end
+    local dec_ok, msg = pcall(vim.mpack.decode, data)
+    if not dec_ok or type(msg) ~= "table" then
+      return
+    end
+    if msg.type == "loaded" then
+      local id = sync.to_int(msg.id)
+      if id and id == session.last_id and type(opts.on_loaded) == "function" then
+        pcall(opts.on_loaded, msg)
+      end
+    elseif msg.type == "error" then
+      local id = sync.to_int(msg.id)
+      if id and id == session.last_id then
+        report_err(msg.message)
+      end
+    end
+  end)
+  cv:on("state", function(state, info)
+    if session.closed then
+      return
+    end
+    if type(state) == "string" and state:lower() == "failed" then
+      session.dead = true
+      report_err(info and (info.error or info.message) or "üretici başlatılamadı")
+    end
+  end)
+  cv:on("exit", function(state, info)
+    if session.closed then
+      return
+    end
+    session.dead = true
+    local failed = type(state) == "string" and state:lower() == "failed"
+    local bad_code = info and type(info.code) == "number" and info.code ~= 0
+    if failed or bad_code then
+      report_err((info and (info.error or info.message)) or state)
+    end
+  end)
+
+  local handle = {
+    buf = cv.buf,
+    canvas = cv,
+  }
+  function handle:set(next_path)
+    if session.closed or session.dead or not vim.api.nvim_buf_is_valid(cv.buf) then
+      return false
+    end
+    local next_abs = normalize_path(next_path)
+    if not next_abs then
+      return false
+    end
+    return open_path(next_abs)
+  end
+  function handle:close()
+    if session.closed then
+      return
+    end
+    session.closed = true
+    if vim.api.nvim_buf_is_valid(cv.buf) then
+      cv:close()
+    end
+  end
+
+  if not open_path(abs_path) then
+    handle:close()
+    return nil, "resim isteği gönderilemedi"
+  end
+  return handle
+end
+
 M._helpers = {
   is_finite = is_finite,
   normalize_path = normalize_path,

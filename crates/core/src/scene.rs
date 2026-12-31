@@ -19,6 +19,11 @@ pub enum Draw {
         image: ImageKey,
         transform: SurfaceTransform,
     },
+    /// Hücreye gömülü yüzey; `Image` gibi çizilir ama fare olayı almaz.
+    Embed {
+        image: ImageKey,
+        transform: SurfaceTransform,
+    },
     Cursor {
         grid: GridId,
     },
