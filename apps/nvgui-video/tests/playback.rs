@@ -254,6 +254,8 @@ fn colors_seek_resize_pause_and_corrupt() {
     assert!(pixel(&t.frame(), 120, 90)[2] > 240);
     assert!(!t.dir.path().join("kabuk").exists());
     thread::sleep(MS * 150);
+    // Son sarma ve boyutlanmanın gecikmiş iletileri; ölçülen, bundan sonraki sessizlik.
+    while t.server.try_recv().is_some() {}
     let pid = t.child.id();
     let total = || ticks(pid) + children(pid).into_iter().map(ticks).sum::<u64>();
     let start = total();
