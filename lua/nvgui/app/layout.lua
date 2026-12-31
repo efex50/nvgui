@@ -256,6 +256,22 @@ local function split_sizes(total, specs, gap)
   for i = 1, n do
     sizes[i] = max(0, floor(sizes[i] or 0))
   end
+
+  -- Alan yetmiyorsa taşma olmaz: önce alt sınırın üstündeki pay, sonra alt sınırlar sondan kısılır.
+  local over = -avail
+  for i = 1, n do
+    over = over + sizes[i]
+  end
+  for _, floors in ipairs({ mins, {} }) do
+    for i = n, 1, -1 do
+      if over <= 0 then
+        return sizes
+      end
+      local cut = min(over, max(0, sizes[i] - (floors[i] or 0)))
+      sizes[i] = sizes[i] - cut
+      over = over - cut
+    end
+  end
   return sizes
 end
 
