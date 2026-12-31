@@ -38,6 +38,7 @@ image.sh
 media.sh
 ffvideo.sh
 app.sh
+app_term.sh
 window.sh
 preview.sh
 telescope.sh

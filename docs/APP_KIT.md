@@ -65,6 +65,12 @@ Olaylar: `key {key, text}`, `paste {text}`, `mouse {kind, button, row, col, win,
 
 `source`, var olan bir canvas ya da Wayland yüzeyinin buffer numarasıdır. Boyut verilmezse pencerenin içi kaplanır. İçerik oranı korunarak ortalanır. `move`, `resize`, `set_rect`, `set_z`, `show`, `hide`, `set_image(yol)`, `play`, `pause`, `remove`. Görünmeyen yüzeyin üreticisi çizmez. Tıklamalar yüzeye değil uygulamaya gelir. Uygulama başına en çok 111 yüzey.
 
+## Rust, Python ve öteki terminal programları
+
+`require("nvgui.app").run({ "program", "argüman" }, { title, placement = "tab", cwd, env, on_exit, enter = true })` programı kabuksuz bir terminal buffer'ında açar; kipler ve leader yukarıdaki gibidir. `{ buf, job, close(), closed() }` ya da `nil, hata` döndürür. Program 0 ile çıkınca buffer kapanır, hata koduyla çıkınca okunabilsin diye açık kalır.
+
+Program resim ve video göstermek için [ratatui-nvgui](../bindings/ratatui-nvgui/README.md) ya da [textual-nvgui](../bindings/textual-nvgui/README.md) kullanır; elle açılmış `:terminal` içinde de çalışırlar. Başka diller `$NVIM` soketinden `require("nvgui.embed")` işlevlerini (`hello`, `set`, `video`, `remove`, `bye`) çağırıp aşağıdaki hücreleri yazabilir. En küçük örnek: [`tests/e2e/app_term.sh`](../tests/e2e/app_term.sh) içindeki `program.py`. tmux içinden çalışmaz.
+
 ## Nasıl çalışır
 
 Yüzeyin göründüğü her hücreye bir yer tutucu yazılır: `U+10EEEE` ve ardından `U+0300 + n` ile kodlanmış kimlik, satır, sütun/112, sütun%112. nvgui kayıtlı uygulamanın hücrelerinde bu işareti görünce resmin o parçasını çizer. Metin ve resim aynı ızgarada olduğu için örtme, kaydırma, bölme ve sekme değişimi kendiliğinden doğrudur. Kayıt `embed {app, id, source, rows, cols}` ve `embed_remove {app, id}` bildirimleriyle yapılır; kaydı olmayan buffer'daki işaretler (ör. `cat` ile basılan dosya) hiçbir şey göstermez.

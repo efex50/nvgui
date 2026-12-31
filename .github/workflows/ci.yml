@@ -55,6 +55,12 @@ jobs:
       - name: Lua testleri
         timeout-minutes: 8
         run: scripts/dev bash tests/lua/run.sh
+      - name: textual-nvgui testleri
+        timeout-minutes: 5
+        run: |
+          python3 -m venv /tmp/textual
+          /tmp/textual/bin/pip -q install textual==8.2.8 pytest==9.2.0
+          /tmp/textual/bin/python -m pytest -q bindings/textual-nvgui
 
   # ubuntu-latest'te GPU yok; senaryolar lavapipe ile koşar. Bunlar matris dışı, çünkü
   # dmabuf, media ve video_pool /dev/dri olmadan geçmiyor (elle, GPU'lu makinede `scripts/dev tests/e2e/all.sh dmabuf media video_pool`):
@@ -80,7 +86,7 @@ jobs:
           - group: belge
             scenarios: markdown jupyter gallery pdf_notes synctex gitdiff mpris
           - group: pano
-            scenarios: clipboard dnd float clipboard_remote remote_app ffvideo app
+            scenarios: clipboard dnd float clipboard_remote remote_app ffvideo app app_term
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

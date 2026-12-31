@@ -1,0 +1,18 @@
+[package]
+name = "ratatui-nvgui"
+description = "ratatui için nvgui resim ve video widget'ları"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[lints]
+workspace = true
+
+[dependencies]
+ratatui-core = "0.1"
+rmpv.workspace = true
+
+[dev-dependencies]
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }

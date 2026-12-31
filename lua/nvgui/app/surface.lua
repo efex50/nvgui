@@ -1,4 +1,6 @@
 -- Uygulama içi gömülü resim/video/yüzey nesnesi.
+local source = require("nvgui.app.source")
+
 local floor = math.floor
 local max = math.max
 
@@ -7,138 +9,32 @@ local M = {}
 local Surface = {}
 Surface.__index = Surface
 
-local function normalize_path(path)
-  if type(path) ~= "string" or path == "" then
-    return nil
-  end
-  return vim.fn.fnamemodify(path, ":p")
+local function image_bg(self)
+  return require("nvgui.app.screen").background(self._parent.bg)
 end
 
-local function bin_exists(cmd)
-  if type(cmd) ~= "string" or cmd == "" then
-    return false
-  end
-  if vim.fn.executable(cmd) == 1 then
-    return true
-  end
-  if not cmd:find("/", 1, true) then
-    local src = debug.getinfo(1, "S").source
-    if type(src) == "string" and vim.startswith(src, "@") then
-      local this_dir = vim.fn.fnamemodify(src:sub(2), ":p:h")
-      if this_dir:match("/share/nvgui/lua/nvgui/app$") then
-        local prefix = vim.fn.fnamemodify(this_dir, ":h:h:h:h:h")
-        if vim.fn.executable(prefix .. "/bin/" .. cmd) == 1 then
-          return true
-        end
-      end
-    end
-  end
-  return false
-end
-
-local function stop_owned(self)
-  if self._img_handle then
-    local h = self._img_handle
-    self._img_handle = nil
-    pcall(function()
-      h:close()
-    end)
-  end
-  if self._vid_player then
-    local p = self._vid_player
-    self._vid_player = nil
-    pcall(function()
-      p:close()
-    end)
-  end
-  self._dead = false
-end
-
-local function start_image(self, abs_path)
-  local ok_mod, image = pcall(require, "nvgui.image")
-  if not ok_mod then
-    self._error = "nvgui.image yüklenemedi"
-    return false
-  end
-  local handle, err = image.source(abs_path, {
+local function make_source(self, kind, abs_path)
+  return source.new({
+    kind = kind,
+    path = abs_path,
     cmd = self._cmd,
-    background = require("nvgui.app.screen").background(self._parent.bg),
-    on_loaded = function()
+    hwaccel = self._hwaccel,
+    volume = self._volume,
+    paused = self._paused,
+    on_ready = function()
       if self._removed then
         return
       end
       self._error = nil
       self._app:invalidate()
     end,
-    on_error = function(msg)
+    on_error = function()
       if self._removed then
         return
       end
-      self._error = tostring(msg or "resim hatası")
-      self._dead = true
       self._app:invalidate()
     end,
   })
-  if not handle then
-    self._error = tostring(err or "resim başlatılamadı")
-    return false
-  end
-  self._img_handle = handle
-  self._error = nil
-  self._dead = false
-  return true
-end
-
-local function start_video(self, abs_path)
-  local cmd = self._cmd or "nvgui-video"
-  if not bin_exists(cmd) then
-    self._error = cmd .. " bulunamadı"
-    return false
-  end
-  local ok_mod, ffvideo = pcall(require, "nvgui.ffvideo")
-  if not ok_mod then
-    self._error = "nvgui.ffvideo yüklenemedi"
-    return false
-  end
-  local ok, player = pcall(ffvideo.new, {
-    name = vim.fn.fnamemodify(abs_path, ":t"),
-    placement = "hidden",
-    hidden = true,
-    no_history = true,
-    cmd = cmd,
-    hwaccel = self._hwaccel or "none",
-    volume = self._volume or 100,
-    paused = self._paused,
-    files = { abs_path },
-  })
-  if not ok or not player then
-    self._error = tostring(player or "video başlatılamadı")
-    return false
-  end
-  self._vid_player = player
-  self._error = nil
-  self._dead = false
-  player:on("end-file", function(ev)
-    if self._removed then
-      return
-    end
-    if ev and ev.reason == "error" then
-      self._error = tostring(ev.file_error or "video hatası")
-      self._dead = true
-      self._app:invalidate()
-    end
-  end)
-  player:on("exit", function()
-    if self._removed then
-      return
-    end
-    self._dead = true
-    if not self._error then
-      self._error = "video üreticisi sonlandı"
-    end
-    self._app:invalidate()
-  end)
-  return true
 end
 
 function Surface:_ensure_producer()
@@ -147,29 +43,15 @@ function Surface:_ensure_producer()
   end
   if self._kind == "source" then
     return self._ext_source ~= nil and vim.api.nvim_buf_is_valid(self._ext_source)
-  elseif self._kind == "image" then
-    if self._img_handle and not self._dead and vim.api.nvim_buf_is_valid(self._img_handle.buf) then
-      return true
-    end
-    if self._path then
-      stop_owned(self)
-      return start_image(self, self._path)
-    end
-  elseif self._kind == "video" then
-    if self._vid_player and not self._dead and self._vid_player.surface
-      and vim.api.nvim_buf_is_valid(self._vid_player.surface.buf) then
-      return true
-    end
-    if self._path then
-      stop_owned(self)
-      return start_video(self, self._path)
-    end
+  elseif self._source then
+    local bg = self._kind == "image" and image_bg(self) or nil
+    return self._source:ensure(bg)
   end
   return false
 end
 
 function Surface:_source_buf()
-  if self._removed or self._dead or self._error then
+  if self._removed or self._error then
     return nil
   end
   if self._kind == "source" then
@@ -177,17 +59,8 @@ function Surface:_source_buf()
       return self._ext_source
     end
     return nil
-  elseif self._kind == "image" then
-    if self._img_handle and vim.api.nvim_buf_is_valid(self._img_handle.buf) then
-      return self._img_handle.buf
-    end
-    return nil
-  elseif self._kind == "video" then
-    if self._vid_player and self._vid_player.surface
-      and vim.api.nvim_buf_is_valid(self._vid_player.surface.buf) then
-      return self._vid_player.surface.buf
-    end
-    return nil
+  elseif self._source then
+    return self._source:buf()
   end
   return nil
 end
@@ -206,18 +79,20 @@ function Surface:_on_gui_state(event, chan_changed)
     return
   end
   if event == "detach" then
-    if self._kind ~= "source" then
-      stop_owned(self)
+    if self._source then
+      self._source:stop()
     end
   elseif event == "attach" then
-    if chan_changed and self._kind ~= "source" then
-      stop_owned(self)
+    if chan_changed and self._source then
+      self._source:stop()
     end
     self._error = nil
-    self._dead = false
+    if self._source then
+      self._source:clear_error()
+    end
     self:_ensure_producer()
   elseif event == "ui_leave" then
-    if not self._error then
+    if not self._error and not (self._source and self._source.error) then
       self:_ensure_producer()
     end
   end
@@ -283,7 +158,7 @@ function Surface:set_image(path)
   if self._removed then
     return self
   end
-  local abs_path = normalize_path(path)
+  local abs_path = source.normalize_path(path)
   if not abs_path then
     self._error = "geçersiz resim yolu"
     self._app:invalidate()
@@ -293,12 +168,14 @@ function Surface:set_image(path)
   self._ext_source = nil
   self._path = abs_path
   self._error = nil
-  self._dead = false
 
   -- Yeni kaynak: hazır olana kadar alan boş kalır, eski resim yeni içeriğin yanında görünmez.
-  stop_owned(self)
+  if self._source then
+    self._source:stop()
+  end
+  self._source = make_source(self, "image", abs_path)
   if self._app:_gui_active() then
-    start_image(self, abs_path)
+    self._source:start(image_bg(self))
   end
   self._app:invalidate()
   return self
@@ -306,20 +183,16 @@ end
 
 function Surface:play()
   self._paused = false
-  if self._vid_player and not self._dead then
-    pcall(function()
-      self._vid_player:set("pause", false)
-    end)
+  if self._source then
+    self._source:set_paused(false)
   end
   return self
 end
 
 function Surface:pause()
   self._paused = true
-  if self._vid_player and not self._dead then
-    pcall(function()
-      self._vid_player:set("pause", true)
-    end)
+  if self._source then
+    self._source:set_paused(true)
   end
   return self
 end
@@ -329,7 +202,10 @@ function Surface:remove()
     return
   end
   self._removed = true
-  stop_owned(self)
+  if self._source then
+    self._source:stop()
+    self._source = nil
+  end
   if self._parent and self._parent._children then
     local ch = self._parent._children
     for i = 1, #ch do
@@ -361,10 +237,10 @@ function M.new(app, parent, opts)
     ext_source = opts.source
   elseif opts.image ~= nil then
     kind = "image"
-    path = normalize_path(opts.image)
+    path = source.normalize_path(opts.image)
   elseif opts.video ~= nil then
     kind = "video"
-    path = normalize_path(opts.video)
+    path = source.normalize_path(opts.video)
   end
 
   local self = setmetatable({
@@ -382,10 +258,8 @@ function M.new(app, parent, opts)
     _auto_rows = auto_rows,
     _auto_cols = auto_cols,
     _removed = false,
-    _dead = false,
     _error = nil,
-    _img_handle = nil,
-    _vid_player = nil,
+    _source = nil,
     id = app:_alloc_embed_id(),
     row = row,
     col = col,
@@ -395,6 +269,10 @@ function M.new(app, parent, opts)
     hidden = opts.hidden == true,
     alt = opts.alt,
   }, Surface)
+
+  if kind == "image" or kind == "video" then
+    self._source = make_source(self, kind, path)
+  end
 
   parent._children[#parent._children + 1] = self
   app:_register_surface(self)

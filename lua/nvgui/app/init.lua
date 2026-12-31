@@ -55,6 +55,101 @@ local function open_placement(buf, placement)
   return win
 end
 
+local function create_app_buf(title)
+  local buf = vim.api.nvim_create_buf(true, true)
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].modeline = false
+  vim.bo[buf].undofile = false
+  vim.bo[buf].buflisted = true
+  pcall(vim.api.nvim_buf_set_name, buf, string.format("nvgui-app://%d/%s", buf, sanitize_title(title)))
+  return buf
+end
+
+local function apply_win_opts(saved_wo, win)
+  if not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  if not saved_wo[win] then
+    local saved = {}
+    for opt in pairs(WIN_OPTS) do
+      local ok, val = pcall(function()
+        return vim.wo[win][opt]
+      end)
+      if ok then
+        saved[opt] = val
+      end
+    end
+    saved_wo[win] = saved
+  end
+  for opt, val in pairs(WIN_OPTS) do
+    pcall(function()
+      vim.wo[win][0][opt] = val
+    end)
+  end
+end
+
+local function restore_win_opts(saved_wo, win)
+  local saved = saved_wo[win]
+  if not saved then
+    return
+  end
+  saved_wo[win] = nil
+  if not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  for opt, val in pairs(saved) do
+    pcall(function()
+      vim.wo[win][0][opt] = val
+    end)
+  end
+end
+
+local function restore_all_win_opts(saved_wo)
+  local wins = {}
+  for win in pairs(saved_wo) do
+    wins[#wins + 1] = win
+  end
+  for i = 1, #wins do
+    restore_win_opts(saved_wo, wins[i])
+  end
+end
+
+local function bind_win_opts_autocmds(augroup, buf, saved_wo, is_closed, on_change)
+  vim.api.nvim_create_autocmd({ "BufWinEnter", "BufEnter" }, {
+    group = augroup,
+    callback = function()
+      if is_closed() then
+        return
+      end
+      local wins = vim.api.nvim_list_wins()
+      for i = 1, #wins do
+        local w = wins[i]
+        if vim.api.nvim_win_is_valid(w) then
+          if vim.api.nvim_win_get_buf(w) == buf then
+            apply_win_opts(saved_wo, w)
+          elseif saved_wo[w] then
+            restore_win_opts(saved_wo, w)
+          end
+        end
+      end
+      if on_change then
+        on_change()
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = augroup,
+    callback = function(ev)
+      local closed_win = tonumber(ev.match)
+      if closed_win then
+        saved_wo[closed_win] = nil
+      end
+    end,
+  })
+end
+
 local function copy_list(list)
   local out = {}
   for i = 1, #list do
@@ -113,52 +208,15 @@ function App:_gui_active()
 end
 
 function App:_apply_win_opts(win)
-  if not vim.api.nvim_win_is_valid(win) then
-    return
-  end
-  if not self._saved_wo[win] then
-    local saved = {}
-    for opt in pairs(WIN_OPTS) do
-      local ok, val = pcall(function()
-        return vim.wo[win][opt]
-      end)
-      if ok then
-        saved[opt] = val
-      end
-    end
-    self._saved_wo[win] = saved
-  end
-  for opt, val in pairs(WIN_OPTS) do
-    pcall(function()
-      vim.wo[win][0][opt] = val
-    end)
-  end
+  apply_win_opts(self._saved_wo, win)
 end
 
 function App:_restore_win_opts(win)
-  local saved = self._saved_wo[win]
-  if not saved then
-    return
-  end
-  self._saved_wo[win] = nil
-  if not vim.api.nvim_win_is_valid(win) then
-    return
-  end
-  for opt, val in pairs(saved) do
-    pcall(function()
-      vim.wo[win][0][opt] = val
-    end)
-  end
+  restore_win_opts(self._saved_wo, win)
 end
 
 function App:_restore_all_win_opts()
-  local wins = {}
-  for win in pairs(self._saved_wo) do
-    wins[#wins + 1] = win
-  end
-  for i = 1, #wins do
-    self:_restore_win_opts(wins[i])
-  end
+  restore_all_win_opts(self._saved_wo)
 end
 
 function App:_find_host_win()
@@ -631,13 +689,7 @@ function M.new(opts)
     error("nvgui.app: on_error fonksiyon olmalı", 2)
   end
 
-  local buf = vim.api.nvim_create_buf(true, true)
-  vim.bo[buf].bufhidden = "hide"
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].modeline = false
-  vim.bo[buf].undofile = false
-  vim.bo[buf].buflisted = true
-  pcall(vim.api.nvim_buf_set_name, buf, string.format("nvgui-app://%d/%s", buf, sanitize_title(opts.title)))
+  local buf = create_app_buf(opts.title)
 
   local win = open_placement(buf, placement)
   local rows = math.max(1, vim.api.nvim_win_get_height(win))
@@ -693,36 +745,11 @@ function M.new(opts)
   local augroup = vim.api.nvim_create_augroup("nvgui_app_" .. buf, { clear = true })
   app._augroup = augroup
 
-  vim.api.nvim_create_autocmd({ "BufWinEnter", "BufEnter" }, {
-    group = augroup,
-    callback = function()
-      if app._closed then
-        return
-      end
-      local wins = vim.api.nvim_list_wins()
-      for i = 1, #wins do
-        local w = wins[i]
-        if vim.api.nvim_win_is_valid(w) then
-          if vim.api.nvim_win_get_buf(w) == buf then
-            app:_apply_win_opts(w)
-          elseif app._saved_wo[w] then
-            app:_restore_win_opts(w)
-          end
-        end
-      end
-      app:_check_resize()
-    end,
-  })
-
-  vim.api.nvim_create_autocmd("WinClosed", {
-    group = augroup,
-    callback = function(ev)
-      local closed_win = tonumber(ev.match)
-      if closed_win then
-        app._saved_wo[closed_win] = nil
-      end
-    end,
-  })
+  bind_win_opts_autocmds(augroup, buf, app._saved_wo, function()
+    return app._closed
+  end, function()
+    app:_check_resize()
+  end)
 
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = augroup,
@@ -784,6 +811,153 @@ function M.new(opts)
   end
 
   return app
+end
+
+--- Harici bir programı kabuksuz olarak :terminal buffer'ında çalıştırır.
+function M.run(cmd, opts)
+  if type(cmd) ~= "table" or not vim.islist(cmd) or #cmd == 0 then
+    return nil, "komut boş olmayan bir liste olmalı"
+  end
+  for i = 1, #cmd do
+    if type(cmd[i]) ~= "string" then
+      return nil, "komut elemanları metin olmalı"
+    end
+  end
+  local exe = cmd[1]
+  if exe == "" then
+    return nil, "komut adı boş olamaz"
+  end
+  if opts ~= nil and type(opts) ~= "table" then
+    return nil, "seçenekler tablo olmalı"
+  end
+  opts = opts or {}
+  local placement = opts.placement or "tab"
+  if not VALID_PLACEMENTS[placement] then
+    return nil, "geçersiz placement: " .. tostring(placement)
+  end
+  if opts.on_exit ~= nil and type(opts.on_exit) ~= "function" then
+    return nil, "on_exit fonksiyon olmalı"
+  end
+  if opts.cwd ~= nil and type(opts.cwd) ~= "string" then
+    return nil, "cwd metin olmalı"
+  end
+
+  local exe_ok = vim.fn.executable(exe) == 1
+  if not exe_ok and opts.cwd and opts.cwd ~= "" and exe:sub(1, 1) ~= "/" and exe:find("/", 1, true) then
+    exe_ok = vim.fn.executable(opts.cwd .. "/" .. exe) == 1
+  end
+  if not exe_ok then
+    return nil, "program çalıştırılabilir değil: " .. exe
+  end
+
+  local env = {}
+  if type(opts.env) == "table" then
+    for k, v in pairs(opts.env) do
+      env[k] = v
+    end
+  end
+  env.COLORTERM = "truecolor"
+
+  local title = sanitize_title(opts.title or exe)
+  local buf = create_app_buf(title)
+  local win = open_placement(buf, placement)
+  local own_win = placement ~= "current" and win or nil
+  local saved_wo = {}
+  apply_win_opts(saved_wo, win)
+
+  local closed = false
+  local exited = false
+  local job = nil
+  local augroup = nil
+
+  local function close_handle(wiping)
+    if closed then
+      return
+    end
+    closed = true
+    if augroup then
+      pcall(vim.api.nvim_del_augroup_by_id, augroup)
+      augroup = nil
+    end
+    if job and job > 0 and not exited then
+      pcall(vim.fn.jobstop, job)
+    end
+    restore_all_win_opts(saved_wo)
+    if own_win and vim.api.nvim_win_is_valid(own_win) and vim.api.nvim_win_get_buf(own_win) == buf then
+      pcall(vim.api.nvim_win_close, own_win, true)
+    end
+    if not wiping and vim.api.nvim_buf_is_valid(buf) then
+      pcall(vim.api.nvim_buf_delete, buf, { force = true })
+    end
+  end
+
+  local ok_job, started = pcall(vim.fn.jobstart, copy_list(cmd), {
+    term = true,
+    cwd = opts.cwd,
+    env = env,
+    on_exit = function(_, code)
+      exited = true
+      if code == 0 then
+        close_handle(false)
+      else
+        vim.notify(string.format("nvgui.app: %s çıkış kodu %d", title, code), vim.log.levels.ERROR)
+      end
+      if opts.on_exit then
+        pcall(opts.on_exit, code)
+      end
+    end,
+  })
+  if not ok_job or type(started) ~= "number" or started <= 0 then
+    close_handle(false)
+    return nil, "program başlatılamadı: " .. tostring(started)
+  end
+  job = started
+
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.bo[buf].buflisted = true
+    if opts.title then
+      local old_name = vim.api.nvim_buf_get_name(buf)
+      local new_name = string.format("nvgui-app://%d/%s", buf, title)
+      if old_name ~= new_name and pcall(vim.api.nvim_buf_set_name, buf, new_name) and old_name ~= "" then
+        -- Neovim yeniden adlandırmada eski term:// adını boş bir alt-buffer'a taşır; sızıntıyı sil.
+        for _, b in ipairs(vim.api.nvim_list_bufs()) do
+          if b ~= buf and vim.api.nvim_buf_is_valid(b)
+            and vim.api.nvim_buf_get_name(b) == old_name
+            and vim.bo[b].buftype == ""
+            and not vim.bo[b].buflisted then
+            pcall(vim.api.nvim_buf_delete, b, { force = true })
+          end
+        end
+      end
+    end
+  end
+
+  augroup = vim.api.nvim_create_augroup("nvgui_run_" .. buf, { clear = true })
+  bind_win_opts_autocmds(augroup, buf, saved_wo, function()
+    return closed
+  end)
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = augroup,
+    buffer = buf,
+    callback = function()
+      close_handle(true)
+    end,
+  })
+
+  if opts.enter ~= false and vim.api.nvim_buf_is_valid(buf) and not closed then
+    pcall(vim.cmd, "startinsert")
+  end
+
+  return {
+    buf = buf,
+    job = job,
+    close = function()
+      close_handle(false)
+    end,
+    closed = function()
+      return closed
+    end,
+  }
 end
 
 return M

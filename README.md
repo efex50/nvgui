@@ -45,6 +45,7 @@ target/release/nvgui --clean belge.typ
 | `:Nvgui remote <hedef> <komut...>` | Yalnız o uygulamayı sunucuda çalıştırıp yerel split'te gösterir |
 
 - [Uygulama kiti](docs/APP_KIT.md) — tek buffer’da kendi pencerelerini, tuşlarını, resim ve videosunu yöneten Lua uygulaması
+- [ratatui-nvgui](bindings/ratatui-nvgui/README.md) (Rust) ve [textual-nvgui](bindings/textual-nvgui/README.md) (Python) — terminal uygulamanıza resim ve video widget’ı
 - [Lua eklenti API’si](docs/LUA_API.md) — Wayland, Canvas, seçici önizlemeleri ve örnekler
 - [nvgui-lua agent skill](.agents/skills/nvgui-lua/SKILL.md) — `$nvgui-lua ile dosya seçicime PDF önizlemesi ekle.`
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — kararlar, sahiplik, protokoller
@@ -165,4 +166,4 @@ nvgui beklenmedik biçimde kapanırsa kısa bir tanı raporu `stdpath("state")/n
 
 ## Lisans
 
-[GPL-3.0-or-later](LICENSE). Pakette gelen PDFium kendi lisansıyla dağıtılır (`share/licenses/pdfium`).
+[GPL-3.0-or-later](LICENSE); `bindings/` altındaki ratatui ve Textual kütüphaneleri MIT. Pakette gelen PDFium kendi lisansıyla dağıtılır (`share/licenses/pdfium`).

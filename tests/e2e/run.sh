@@ -126,6 +126,33 @@ assert_eq() {
     exit 1
   fi
 }
+# Hücre dikdörtgenindeki renk oranı koşulu (CW, CH: hücre pikselleri) sağlanana kadar bekler: renk <ad> <satır> <sütun> <satır sayısı> <sütun sayısı> <r> <g> <b> <en az> <en çok>
+renk() {
+  python3 - "$E2E_DIR" "$OUT/$1.ppm" "$CW" "$CH" "$@" <<'PY'
+import subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+from ppm_check import load_ppm
+path, cw, ch, name = sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+r, c, rows, cols, R, G, B = map(int, sys.argv[6:13])
+low, high = map(float, sys.argv[13:15])
+end = time.monotonic() + 8
+while True:
+    subprocess.run(["grim", "-t", "ppm", path], check=True)
+    w, h, px = load_ppm(path)
+    n = good = 0
+    for y in range(r * ch + 1, (r + rows) * ch - 1, 3):
+        for x in range(c * cw + 1, (c + cols) * cw - 1, 3):
+            o = (y * w + x) * 3
+            n += 1
+            good += all(abs(px[o + i] - v) < 12 for i, v in enumerate((R, G, B)))
+    if low <= good / n <= high:
+        print(f"{name}: oran={good / n:.3f}")
+        break
+    if time.monotonic() > end:
+        sys.exit(f"BAŞARISIZ: {name} oran={good / n:.3f}, beklenen {low}..{high}")
+    time.sleep(0.1)
+PY
+}
 
 echo "=== E2E: $SCENARIO_NAME ==="
 . "$SCENARIO"
