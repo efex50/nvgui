@@ -163,9 +163,12 @@ E="$(last_buf)"
 wait_for 20 state_is "$E" Failed
 text_has "$E" 'bağlantı reddedildi' || fail "$(text "$E")"
 
+# waypipe kapanırken soketini siler; hata iletisi bundan önce gelebilir.
+no_sockets() { [ -z "$(ls /tmp/waypipe-server-* /tmp/waypipe-client-* 2>/dev/null)" ]; }
+
 # 7) Artık yok: uzak soket ve süreç, yerel waypipe. Son uygulama kapanınca ana bağlantı
 # ControlPersist süresince yaşar, sonra kendiliğinden kapanır.
-[ -z "$(ls /tmp/waypipe-server-* /tmp/waypipe-client-* 2>/dev/null)" ] || fail "soket kaldı: $(ls /tmp/waypipe-*)"
+wait_for 10 no_sockets || fail "soket kaldı: $(ls /tmp/waypipe-*)"
 CTL="$(lua "return (require('nvgui.remote').control_path('uzak:'))")"
 master() { pgrep -f "^ssh: $CTL \\[mux\\]" >/dev/null; }
 lua "require('nvgui').remote({ host = 'uzak', argv = { 'foot', 'sh', '-c', 'exec sleep 903' } })"
@@ -181,7 +184,7 @@ wait_for 75 sh -c "! pgrep -f '^ssh: $CTL \\[mux\\]' >/dev/null"
 idle=$(( $(date +%s) - closed ))
 echo "ana bağlantı son uygulamadan $idle s sonra kapandı"
 [ "$idle" -ge 50 ] || fail "ControlPersist süresi dolmadan kapandı"
-[ -z "$(ls /tmp/waypipe-server-* /tmp/waypipe-client-* 2>/dev/null)" ] || fail "soket kaldı: $(ls /tmp/waypipe-*)"
+wait_for 10 no_sockets || fail "soket kaldı: $(ls /tmp/waypipe-*)"
 
 nvim_cmd "$SOCK" "qa!"
 wait_for 10 sh -c "! kill -0 $gui 2>/dev/null"
